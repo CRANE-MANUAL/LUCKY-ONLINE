@@ -1,0 +1,176 @@
+import React from 'react';
+import { X } from 'lucide-react';
+import { AdminView } from './components/AdminView';
+import {
+  CoinHistoryView,
+  LoginView,
+  MyPageView,
+  NoticesView,
+  PlayHistoryView,
+  SupportView,
+} from './components/AccountViews';
+import { BottomNav } from './components/BottomNav';
+import { CameraPublisherView } from './components/CameraPublisherView';
+import { ErrorBoundary } from './components/ErrorBoundary';
+import { HomeAndBoothsView } from './components/HomeAndBoothsView';
+import { Logo } from './components/Logo';
+import { PlayView } from './components/PlayView';
+import { WinView } from './components/WinView';
+import { AppProvider, useApp } from './context/AppContext';
+import { RouteId } from './types';
+
+function ToastStack() {
+  const { toasts, dismissToast } = useApp();
+  if (toasts.length === 0) return null;
+  return (
+    <div className="fixed top-16 right-4 z-50 flex flex-col gap-2 max-w-sm pointer-events-none">
+      {toasts.map((t) => (
+        <div
+          key={t.id}
+          className={`pointer-events-auto rounded-xl px-4 py-3 text-xs font-medium shadow-xl border flex items-start justify-between gap-3 ${
+            t.type === 'error'
+              ? 'bg-red-950/95 border-red-500/40 text-red-100'
+              : t.type === 'success'
+                ? 'bg-[#282238]/95 border-violet-400/50 text-violet-100'
+                : 'bg-[#262630]/95 border-white/15 text-zinc-100'
+          }`}
+        >
+          <span className="leading-relaxed">{t.text}</span>
+          <button
+            type="button"
+            onClick={() => dismissToast(t.id)}
+            className="text-zinc-400 hover:text-white shrink-0"
+            aria-label="閉じる"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function AppShell() {
+  const { route, navigate, firebaseUser, profile, isAdmin, authReady } = useApp();
+
+  if (!authReady) {
+    return (
+      <div className="min-h-screen bg-[#18181c] flex items-center justify-center">
+        <div className="flex flex-col items-center gap-3">
+          <Logo size="md" />
+          <p className="text-xs text-zinc-400">読み込み中...</p>
+        </div>
+      </div>
+    );
+  }
+
+  // Fullscreen dedicated views (play & camera publisher)
+  if (route === 'play') {
+    return (
+      <>
+        <PlayView />
+        <ToastStack />
+      </>
+    );
+  }
+  if (route === 'camera') {
+    return (
+      <>
+        <CameraPublisherView />
+        <ToastStack />
+      </>
+    );
+  }
+
+  const navLinks: { id: RouteId; label: string }[] = [
+    { id: 'home', label: 'ホーム' },
+    { id: 'booths', label: '筐体一覧' },
+    { id: 'notices', label: 'お知らせ' },
+    { id: 'mypage', label: 'マイページ' },
+    { id: 'support', label: 'サポート' },
+  ];
+
+  return (
+    <div className="min-h-screen bg-[#18181c] text-[#f2f1f6] flex flex-col">
+      {/* Top Bar Contract: 1-line brand | 4-5 concise links | 1 primary action */}
+      <header className="sticky top-0 z-30 h-14 bg-[#1c1b22]/95 backdrop-blur-md border-b border-white/10">
+        <div className="max-w-7xl mx-auto h-full px-4 flex items-center justify-between gap-6">
+          <button
+            type="button"
+            onClick={() => navigate('home')}
+            className="flex items-center gap-2.5 whitespace-nowrap shrink-0"
+          >
+            <Logo size="sm" />
+            <span className="font-display text-base font-extrabold tracking-tight text-white">
+              LUCKY ONLINE
+            </span>
+          </button>
+
+          <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-zinc-400">
+            {navLinks.map((link) => (
+              <button
+                key={link.id}
+                type="button"
+                onClick={() => navigate(link.id)}
+                className={`whitespace-nowrap shrink-0 transition-colors hover:text-white ${
+                  route === link.id ? 'text-violet-400 font-semibold' : ''
+                }`}
+              >
+                {link.label}
+              </button>
+            ))}
+          </nav>
+
+          <div className="flex items-center shrink-0">
+            {firebaseUser ? (
+              <button
+                type="button"
+                onClick={() => navigate(isAdmin ? 'admin' : 'mypage')}
+                className="min-h-[38px] px-4 py-1.5 rounded-xl bg-violet-600 hover:bg-violet-500 text-white text-xs font-semibold whitespace-nowrap shrink-0 tabular-nums"
+              >
+                {isAdmin ? '管理者画面' : `${profile?.coins ?? 0} CP`}
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => navigate('login')}
+                className="min-h-[38px] px-4 py-1.5 rounded-xl bg-violet-600 hover:bg-violet-500 text-white text-xs font-semibold whitespace-nowrap shrink-0"
+              >
+                ログイン
+              </button>
+            )}
+          </div>
+        </div>
+      </header>
+
+      <main className="flex-1 w-full max-w-7xl mx-auto px-4 pt-5 pb-24 md:pb-12">
+        {(route === 'home' || route === 'booths') && <HomeAndBoothsView mode={route} />}
+        {route === 'mypage' && <MyPageView />}
+        {route === 'play_history' && <PlayHistoryView />}
+        {route === 'coin_history' && <CoinHistoryView />}
+        {route === 'notices' && <NoticesView />}
+        {route === 'support' && <SupportView />}
+        {route === 'admin' && <AdminView />}
+        {route === 'win' && <WinView />}
+        {route === 'login' && <LoginView />}
+      </main>
+
+      <footer className="hidden md:block border-t border-white/10 py-6 text-center text-xs text-zinc-500">
+        © LUCKY ONLINE — 実機連動オンラインクレーンゲーム
+      </footer>
+
+      <BottomNav />
+      <ToastStack />
+    </div>
+  );
+}
+
+export default function App() {
+  return (
+    <ErrorBoundary>
+      <AppProvider>
+        <AppShell />
+      </AppProvider>
+    </ErrorBoundary>
+  );
+}

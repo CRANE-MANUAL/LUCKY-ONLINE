@@ -1,0 +1,48 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Outfit", "Noto Sans JP", sans-serif;
+  --font-sans: "Noto Sans JP", sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
+  --color-canvas: #18181c;
+  --color-surface: #23232b;
+  --color-surface-elevated: #2c2c36;
+  --color-brand: #7c3aed;
+  --color-brand-soft: #a78bfa;
+  --color-brand-deep: #5b21b6;
+}
+
+@layer base {
+  html,
+  body {
+    background-color: #18181c;
+    color: #f2f1f6;
+    font-family: "Noto Sans JP", sans-serif;
+    overscroll-behavior: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  button,
+  a {
+    touch-action: manipulation;
+  }
+}
+
+/* Custom utility for subtle tabular numeric display */
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Safe area bottom padding for smartphones */
+.pb-safe {
+  padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
+}
+
+/* Tactile arcade button surface inspired by hardware decks, styled in original gray & purple */
+.arcade-deck-bg {
+  background: linear-gradient(155deg, #2b2638 0%, #23222b 48%, #342544 100%);
+}
+
+.arcade-trapezoid {
+  clip-path: polygon(6% 0%, 94% 0%, 100% 100%, 0% 100%);
+}

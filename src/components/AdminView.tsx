@@ -1,0 +1,1001 @@
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  Coins,
+  Cpu,
+  Gamepad2,
+  Megaphone,
+  OctagonAlert,
+  Package,
+  Plus,
+  Power,
+  Settings,
+  ShieldCheck,
+  Trash2,
+  Users,
+  Video,
+  VideoOff,
+  Zap,
+} from 'lucide-react';
+import {
+  collection,
+  deleteDoc,
+  doc,
+  limit,
+  onSnapshot,
+  query,
+  runTransaction,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+} from 'firebase/firestore';
+import { useApp } from '../context/AppContext';
+import {
+  db,
+  generateOrderCode,
+  handleFirestoreError,
+  OperationType,
+  sanitizeId,
+} from '../lib/firebase';
+import {
+  INITIAL_SERVER_MQTT_STATUS,
+  ServerMqttBridge,
+  ServerMqttStatus,
+} from '../lib/mqttClient';
+import { Booth, BoothStatus, NoticeCategory, UserProfile } from '../types';
+
+type AdminTab = 'booths' | 'prizes' | 'users' | 'notices' | 'relay' | 'settings';
+
+export function AdminView() {
+  const {
+    firebaseUser,
+    isAdmin,
+    booths,
+    prizes,
+    notices,
+    settings,
+    navigate,
+    showToast,
+  } = useApp();
+
+  const [tab, setTab] = useState<AdminTab>('booths');
+  const [users, setUsers] = useState<UserProfile[]>([]);
+  const [priceEditBooth, setPriceEditBooth] = useState<Booth | null>(null);
+  const [priceEditValue, setPriceEditValue] = useState<number>(100);
+
+  // Booth creation form
+  const [bCode, setBCode] = useState('');
+  const [bName, setBName] = useState('');
+  const [bCategory, setBCategory] = useState('標準');
+  const [bPrice, setBPrice] = useState(100);
+  const [bPrizeId, setBPrizeId] = useState('');
+  const [bTopicPrefix, setBTopicPrefix] = useState('lucky-online/booths/booth-01');
+  const [bMaxMoveMs, setBMaxMoveMs] = useState(5000);
+  const [bTurnSec, setBTurnSec] = useState(45);
+  const [bRule, setBRule] = useState('');
+
+  // Prize creation form
+  const [pTitle, setPTitle] = useState('');
+  const [pCategory, setPCategory] = useState('標準');
+  const [pSize, setPSize] = useState('');
+  const [pImageUrl, setPImageUrl] = useState('');
+  const [pStock, setPStock] = useState(1);
+  const [pDesc, setPDesc] = useState('');
+
+  // Notice creation form
+  const [nTitle, setNTitle] = useState('');
+  const [nCat, setNCat] = useState<NoticeCategory>('info');
+  const [nBody, setNBody] = useState('');
+
+  // Coin grant form
+  const [grantUid, setGrantUid] = useState('');
+  const [grantAmount, setGrantAmount] = useState(100);
+  const [grantKind, setGrantKind] = useState<'free' | 'paid'>('free');
+  const [grantReason, setGrantReason] = useState('管理者付与');
+
+  // Global settings form
+  const [sMaintenance, setSMaintenance] = useState(settings?.maintenanceMode ?? false);
+  const [sMaintMsg, setSMaintMsg] = useState(settings?.maintenanceMessage ?? '');
+  const [sWssUrl, setSWssUrl] = useState(settings?.mqttBrokerWssUrl ?? '');
+  const [sTopicRoot, setSTopicRoot] = useState(settings?.mqttTopicRoot ?? 'lucky-online');
+  const [sStunUrls, setSStunUrls] = useState(settings?.stunUrls ?? 'stun:stun.l.google.com:19302');
+  const [sDefaultTurn, setSDefaultTurn] = useState(settings?.defaultTurnTimeSec ?? 45);
+  const [sDefaultMaxMove, setSDefaultMaxMove] = useState(settings?.defaultMaxMoveMs ?? 5000);
+
+  // Server-proxied MQTT status bridge
+  const mqttRef = useRef<ServerMqttBridge | null>(null);
+  const [testBoothId, setTestBoothId] = useState('');
+  const [mqttStatus, setMqttStatus] = useState<ServerMqttStatus>(INITIAL_SERVER_MQTT_STATUS);
+
+  useEffect(() => {
+    if (settings) {
+      setSMaintenance(settings.maintenanceMode);
+      setSMaintMsg(settings.maintenanceMessage || '');
+      setSWssUrl(settings.mqttBrokerWssUrl || '');
+      setSTopicRoot(settings.mqttTopicRoot || 'lucky-online');
+      setSStunUrls(settings.stunUrls || 'stun:stun.l.google.com:19302');
+      setSDefaultTurn(settings.defaultTurnTimeSec);
+      setSDefaultMaxMove(settings.defaultMaxMoveMs);
+    }
+  }, [settings]);
+
+  useEffect(() => {
+    if (!testBoothId && booths.length > 0) setTestBoothId(booths[0].id);
+  }, [booths, testBoothId]);
+
+  useEffect(() => {
+    if (!isAdmin) return;
+    const unsub = onSnapshot(
+      query(collection(db, 'users'), limit(100)),
+      (snap) => {
+        setUsers(snap.docs.map((d) => d.data() as UserProfile));
+      },
+      (err) => {
+        console.warn('Admin users listener error:', err.message);
+      }
+    );
+    return unsub;
+  }, [isAdmin]);
+
+  useEffect(() => {
+    const bridge = new ServerMqttBridge((u) => setMqttStatus(u));
+    mqttRef.current = bridge;
+    bridge.startStream();
+    return () => {
+      bridge.dispose();
+      mqttRef.current = null;
+    };
+  }, []);
+
+  if (!firebaseUser) {
+    return (
+      <div className="max-w-md mx-auto py-10 text-center space-y-4">
+        <ShieldCheck className="w-10 h-10 text-violet-400 mx-auto" />
+        <p className="text-base font-bold text-white">管理者認証が必要です</p>
+        <button
+          type="button"
+          onClick={() => navigate('login')}
+          className="min-h-[44px] px-6 py-2.5 rounded-xl bg-violet-600 text-white text-sm font-semibold"
+        >
+          Googleでログイン
+        </button>
+      </div>
+    );
+  }
+
+  if (!isAdmin) {
+    return (
+      <div className="max-w-md mx-auto py-10 text-center space-y-3 bg-[#23232b] border border-red-500/30 rounded-2xl p-6">
+        <OctagonAlert className="w-10 h-10 text-red-400 mx-auto" />
+        <p className="text-base font-bold text-white">管理者権限がありません</p>
+        <p className="text-xs text-zinc-400">
+          現在のアカウント（{firebaseUser.email}）には管理者権限が付与されていません。
+        </p>
+      </div>
+    );
+  }
+
+  // Create Booth
+  const handleCreateBooth = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const id = sanitizeId(bCode || `booth-${Date.now()}`);
+    if (!id || !bName.trim() || !bTopicPrefix.trim()) {
+      showToast('コード・ブース名・MQTTトピックを入力してください。', 'error');
+      return;
+    }
+    const prize = prizes.find((p) => p.id === bPrizeId);
+    try {
+      await setDoc(doc(db, 'booths', id), {
+        id,
+        code: bCode.trim().slice(0, 24),
+        name: bName.trim().slice(0, 80),
+        category: bCategory.trim().slice(0, 40) || '標準',
+        status: 'stopped' as BoothStatus, // Honest default: stopped until operator turns it on
+        emergencyStopped: false,
+        priceCoins: Math.max(0, Math.round(bPrice)),
+        prizeId: prize?.id || '',
+        prizeName: prize?.title || '',
+        prizeImageUrl: prize?.imageUrl || '',
+        prizeDescription: prize?.description || '',
+        mqttTopicPrefix: bTopicPrefix.trim().slice(0, 120),
+        maxMoveMs: Math.min(Math.max(500, Math.round(bMaxMoveMs)), 15000),
+        turnTimeSec: Math.min(Math.max(15, Math.round(bTurnSec)), 180),
+        currentPlayerId: null,
+        currentPlayerName: null,
+        currentSessionId: null,
+        turnExpiresAt: null,
+        queueCount: 0,
+        esp32Online: false,
+        esp32LastSeenAt: null,
+        cameraOnline: false,
+        cameraLastSeenAt: null,
+        playRule: bRule.trim().slice(0, 600),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      setBCode('');
+      setBName('');
+      setBRule('');
+      showToast('ブースをデータベースに登録しました。', 'success');
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, `booths/${id}`);
+    }
+  };
+
+  const updateBoothField = async (boothId: string, fields: Record<string, unknown>, msg: string) => {
+    try {
+      await updateDoc(doc(db, 'booths', boothId), {
+        ...fields,
+        updatedAt: serverTimestamp(),
+      });
+      showToast(msg, 'success');
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `booths/${boothId}`);
+    }
+  };
+
+  const handleEmergencyStop = async (booth: Booth) => {
+    await mqttRef.current?.sendStop(booth.id, 'admin_estop');
+    await updateBoothField(
+      booth.id,
+      {
+        emergencyStopped: true,
+        status: 'stopped',
+        currentPlayerId: null,
+        currentPlayerName: null,
+        currentSessionId: null,
+        turnExpiresAt: null,
+      },
+      `${booth.name} にSTOPを送信し緊急停止しました。`
+    );
+  };
+
+  const handleDeleteBooth = async (boothId: string) => {
+    try {
+      await deleteDoc(doc(db, 'booths', boothId));
+      showToast('ブースを削除しました。', 'info');
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, `booths/${boothId}`);
+    }
+  };
+
+  // Create Prize
+  const handleCreatePrize = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!pTitle.trim()) {
+      showToast('景品名を入力してください。', 'error');
+      return;
+    }
+    const id = `prize_${Date.now()}`;
+    try {
+      await setDoc(doc(db, 'prizes', id), {
+        id,
+        title: pTitle.trim().slice(0, 100),
+        category: pCategory.trim().slice(0, 40) || '標準',
+        sizeText: pSize.trim().slice(0, 40),
+        imageUrl: pImageUrl.trim().slice(0, 500),
+        stock: Math.max(0, Math.round(pStock)),
+        description: pDesc.trim().slice(0, 600),
+        isNew: true,
+        isFeatured: false,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      setPTitle('');
+      setPSize('');
+      setPImageUrl('');
+      setPDesc('');
+      showToast('景品を登録しました。', 'success');
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, `prizes/${id}`);
+    }
+  };
+
+  // Grant Coins atomically
+  const handleGrantCoins = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!grantUid || !grantAmount) {
+      showToast('対象ユーザーと付与コイン数を入力してください。', 'error');
+      return;
+    }
+    const delta = Math.round(grantAmount);
+    const txId = `tx_${Date.now()}_${Math.random().toString(16).slice(2, 6)}`;
+    try {
+      await runTransaction(db, async (trx) => {
+        const userRef = doc(db, 'users', grantUid);
+        const snap = await trx.get(userRef);
+        if (!snap.exists()) throw new Error('ユーザーが見つかりません。');
+        const u = snap.data() as UserProfile;
+        const newFree = grantKind === 'free' ? Math.max(0, u.freeCoins + delta) : u.freeCoins;
+        const newPaid = grantKind === 'paid' ? Math.max(0, u.paidCoins + delta) : u.paidCoins;
+        const newCoins = newFree + newPaid;
+
+        trx.update(userRef, {
+          coins: newCoins,
+          freeCoins: newFree,
+          paidCoins: newPaid,
+          updatedAt: serverTimestamp(),
+        });
+
+        trx.set(doc(db, 'coinHistory', txId), {
+          id: txId,
+          uid: grantUid,
+          type: delta >= 0 ? 'grant' : 'adjust',
+          amount: delta,
+          balanceAfter: newCoins,
+          reason: grantReason.trim().slice(0, 160) || '管理者調整',
+          orderCode: generateOrderCode('ADM'),
+          createdByUid: firebaseUser.uid,
+          createdAt: serverTimestamp(),
+        });
+      });
+      showToast(`${delta >= 0 ? '+' : ''}${delta} CP を反映しました。`, 'success');
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, `users/${grantUid}`);
+    }
+  };
+
+  // Create Notice
+  const handleCreateNotice = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!nTitle.trim() || !nBody.trim()) {
+      showToast('タイトルと本文を入力してください。', 'error');
+      return;
+    }
+    const id = `notice_${Date.now()}`;
+    try {
+      await setDoc(doc(db, 'notices', id), {
+        id,
+        title: nTitle.trim().slice(0, 120),
+        category: nCat,
+        body: nBody.trim().slice(0, 2000),
+        published: true,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      setNTitle('');
+      setNBody('');
+      showToast('お知らせを公開しました。', 'success');
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, `notices/${id}`);
+    }
+  };
+
+  // Save Global Settings
+  const handleSaveSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      await setDoc(doc(db, 'settings', 'global'), {
+        maintenanceMode: sMaintenance,
+        maintenanceMessage: sMaintMsg.trim().slice(0, 400),
+        mqttBrokerWssUrl: sWssUrl.trim().slice(0, 300),
+        mqttTopicRoot: sTopicRoot.trim().slice(0, 100),
+        stunUrls: sStunUrls.trim().slice(0, 500),
+        defaultTurnTimeSec: Math.min(Math.max(15, Math.round(sDefaultTurn)), 180),
+        defaultMaxMoveMs: Math.min(Math.max(500, Math.round(sDefaultMaxMove)), 15000),
+        updatedAt: serverTimestamp(),
+      });
+      showToast('全体設定を保存しました。', 'success');
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, 'settings/global');
+    }
+  };
+
+  const tabs: { id: AdminTab; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
+    { id: 'booths', label: 'ブース管理', icon: Gamepad2 },
+    { id: 'prizes', label: '景品登録', icon: Package },
+    { id: 'users', label: 'コイン付与', icon: Coins },
+    { id: 'notices', label: 'お知らせ', icon: Megaphone },
+    { id: 'relay', label: 'リレーテスト', icon: Zap },
+    { id: 'settings', label: '全体設定', icon: Settings },
+  ];
+
+  const selectedTestBooth = booths.find((b) => b.id === testBoothId) || null;
+
+  return (
+    <div className="space-y-5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="text-xl font-bold text-white flex items-center gap-2">
+            <ShieldCheck className="w-5 h-5 text-violet-400" />
+            管理者コンソール
+          </h1>
+          <p className="text-xs text-zinc-400 mt-0.5">
+            すべてのブース・景品・料金・ユーザーコイン・緊急停止をFirestoreで管理します。
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => navigate('camera')}
+          className="min-h-[40px] px-4 rounded-xl bg-[#2c2c38] hover:bg-[#383846] text-xs font-semibold text-white inline-flex items-center gap-1.5"
+        >
+          <Video className="w-4 h-4 text-violet-300" />
+          カメラ配信画面へ
+        </button>
+      </div>
+
+      {/* Tab selector */}
+      <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
+        {tabs.map((t) => {
+          const Icon = t.icon;
+          return (
+            <button
+              key={t.id}
+              type="button"
+              onClick={() => setTab(t.id)}
+              className={`min-h-[40px] px-3.5 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors ${
+                tab === t.id
+                  ? 'bg-violet-600 text-white'
+                  : 'bg-[#23232b] text-zinc-400 hover:text-white border border-white/10'
+              }`}
+            >
+              <Icon className="w-3.5 h-3.5" />
+              {t.label}
+            </button>
+          );
+        })}
+      </div>
+
+      {/* Booths Management Tab */}
+      {tab === 'booths' && (
+        <div className="grid grid-cols-1 lg:grid-cols-[380px_minmax(0,1fr)] gap-5">
+          <form
+            onSubmit={handleCreateBooth}
+            className="bg-[#23232b] border border-white/10 rounded-2xl p-4 space-y-3 text-xs h-fit"
+          >
+            <h2 className="text-sm font-bold text-white flex items-center gap-1.5">
+              <Plus className="w-4 h-4 text-violet-400" />
+              新規ブース登録
+            </h2>
+            <div className="grid grid-cols-2 gap-2.5">
+              <label className="space-y-1">
+                <span className="text-zinc-300">筐体コード</span>
+                <input
+                  value={bCode}
+                  onChange={(e) => setBCode(e.target.value)}
+                  placeholder="CRANE-01"
+                  required
+                  className="w-full min-h-[40px] px-3 rounded-xl bg-[#18181f] border border-white/10 text-white"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-zinc-300">カテゴリ</span>
+                <input
+                  value={bCategory}
+                  onChange={(e) => setBCategory(e.target.value)}
+                  placeholder="標準 / 橋渡し"
+                  className="w-full min-h-[40px] px-3 rounded-xl bg-[#18181f] border border-white/10 text-white"
+                />
+              </label>
+            </div>
+            <label className="block space-y-1">
+              <span className="text-zinc-300">ブース名</span>
+              <input
+                value={bName}
+                onChange={(e) => setBName(e.target.value)}
+                placeholder="1号機 クレーンブース"
+                required
+                className="w-full min-h-[40px] px-3 rounded-xl bg-[#18181f] border border-white/10 text-white"
+              />
+            </label>
+            <label className="block space-y-1">
+              <span className="text-zinc-300">割り当て景品（任意）</span>
+              <select
+                value={bPrizeId}
+                onChange={(e) => setBPrizeId(e.target.value)}
+                className="w-full min-h-[40px] px-3 rounded-xl bg-[#18181f] border border-white/10 text-white"
+              >
+                <option value="">なし</option>
+                {prizes.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.title}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="block space-y-1">
+              <span className="text-zinc-300">MQTTトピックプレフィックス</span>
+              <input
+                value={bTopicPrefix}
+                onChange={(e) => setBTopicPrefix(e.target.value)}
+                required
+                className="w-full min-h-[40px] px-3 rounded-xl bg-[#18181f] border border-white/10 text-white font-mono"
+              />
+            </label>
+            <div className="grid grid-cols-3 gap-2">
+              <label className="space-y-1">
+                <span className="text-zinc-300">料金(CP)</span>
+                <input
+                  type="number"
+                  min={0}
+                  value={bPrice}
+                  onChange={(e) => setBPrice(Number(e.target.value))}
+                  className="w-full min-h-[40px] px-2.5 rounded-xl bg-[#18181f] border border-white/10 text-white tabular-nums"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-zinc-300">移動上限ms</span>
+                <input
+                  type="number"
+                  min={500}
+                  max={15000}
+                  value={bMaxMoveMs}
+                  onChange={(e) => setBMaxMoveMs(Number(e.target.value))}
+                  className="w-full min-h-[40px] px-2.5 rounded-xl bg-[#18181f] border border-white/10 text-white tabular-nums"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-zinc-300">制限秒</span>
+                <input
+                  type="number"
+                  min={15}
+                  max={180}
+                  value={bTurnSec}
+                  onChange={(e) => setBTurnSec(Number(e.target.value))}
+                  className="w-full min-h-[40px] px-2.5 rounded-xl bg-[#18181f] border border-white/10 text-white tabular-nums"
+                />
+              </label>
+            </div>
+            <label className="block space-y-1">
+              <span className="text-zinc-300">プレイルール（任意）</span>
+              <textarea
+                value={bRule}
+                onChange={(e) => setBRule(e.target.value)}
+                rows={2}
+                className="w-full p-2.5 rounded-xl bg-[#18181f] border border-white/10 text-white"
+              />
+            </label>
+            <button
+              type="submit"
+              className="w-full min-h-[44px] rounded-xl bg-violet-600 hover:bg-violet-500 text-white font-semibold"
+            >
+              ブースを保存
+            </button>
+          </form>
+
+          <div className="space-y-3">
+            {booths.length === 0 ? (
+              <div className="bg-[#23232b] border border-white/10 rounded-2xl p-8 text-center text-xs text-zinc-400">
+                まだブースが登録されていません。左のフォームから登録してください。
+              </div>
+            ) : (
+              booths.map((b) => {
+                const espFresh = b.esp32Online && typeof b.esp32LastSeenAt === 'number' && Date.now() - b.esp32LastSeenAt < 15000;
+                const camFresh = b.cameraOnline && typeof b.cameraLastSeenAt === 'number' && Date.now() - b.cameraLastSeenAt < 15000;
+                return (
+                  <div key={b.id} className="bg-[#23232b] border border-white/10 rounded-2xl p-4 space-y-3 text-xs">
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div>
+                        <p className="text-sm font-bold text-white">{b.name} <span className="font-mono text-zinc-400 text-xs">({b.code})</span></p>
+                        <p className="text-[11px] font-mono text-zinc-500">{b.mqttTopicPrefix}</p>
+                      </div>
+                      <div className="flex items-center gap-3 text-[11px]">
+                        <span className={`inline-flex items-center gap-1 ${espFresh ? 'text-emerald-400' : 'text-red-400'}`}>
+                          <Cpu className="w-3.5 h-3.5" />
+                          {espFresh ? 'ESP32接続' : 'ESP32未接続'}
+                        </span>
+                        <span className={`inline-flex items-center gap-1 ${camFresh ? 'text-emerald-400' : 'text-red-400'}`}>
+                          {camFresh ? <Video className="w-3.5 h-3.5" /> : <VideoOff className="w-3.5 h-3.5" />}
+                          {camFresh ? '映像接続' : '映像未接続'}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-3 text-zinc-300 tabular-nums">
+                      <span>状態: <strong className={b.emergencyStopped ? 'text-red-400' : b.status === 'active' ? 'text-emerald-400' : 'text-amber-300'}>{b.emergencyStopped ? '緊急停止' : b.status === 'active' ? '稼働中' : b.status === 'maintenance' ? 'メンテ' : '停止中'}</strong></span>
+                      <span>料金: <strong>{b.priceCoins} CP</strong></span>
+                      <span>プレイ中: <strong>{b.currentPlayerName || 'なし'}</strong></span>
+                      <span>待機: <strong>{b.queueCount}人</strong></span>
+                    </div>
+
+                    <div className="flex flex-wrap gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => updateBoothField(b.id, { status: 'active', emergencyStopped: false }, '稼働中に切り替えました。')}
+                        className="min-h-[36px] px-3 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/40 text-emerald-300 font-semibold inline-flex items-center gap-1"
+                      >
+                        <Power className="w-3.5 h-3.5" />
+                        稼働
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => updateBoothField(b.id, { status: 'stopped' }, '停止中に切り替えました。')}
+                        className="min-h-[36px] px-3 rounded-lg bg-zinc-700 hover:bg-zinc-600 text-zinc-100 font-semibold"
+                      >
+                        停止
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => updateBoothField(b.id, { status: 'maintenance' }, 'メンテナンスに設定しました。')}
+                        className="min-h-[36px] px-3 rounded-lg bg-amber-600/20 border border-amber-500/40 text-amber-200 font-semibold"
+                      >
+                        メンテ
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleEmergencyStop(b)}
+                        className="min-h-[36px] px-3 rounded-lg bg-red-600/25 hover:bg-red-600/35 border border-red-500/40 text-red-200 font-semibold inline-flex items-center gap-1"
+                      >
+                        <OctagonAlert className="w-3.5 h-3.5" />
+                        緊急停止
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          updateBoothField(
+                            b.id,
+                            { currentPlayerId: null, currentPlayerName: null, currentSessionId: null, turnExpiresAt: null },
+                            'プレイを強制終了してロックを解除しました。'
+                          )
+                        }
+                        className="min-h-[36px] px-3 rounded-lg bg-violet-600/20 border border-violet-500/40 text-violet-200 font-semibold"
+                      >
+                        強制終了
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPriceEditBooth(b);
+                          setPriceEditValue(b.priceCoins);
+                        }}
+                        className="min-h-[36px] px-3 rounded-lg bg-[#2f2f3b] hover:bg-[#3a3a48] text-zinc-200 font-semibold"
+                      >
+                        料金変更
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteBooth(b.id)}
+                        className="min-h-[36px] px-2.5 rounded-lg bg-transparent hover:bg-red-500/20 text-zinc-400 hover:text-red-300 ml-auto"
+                        aria-label="削除"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Prizes Tab */}
+      {tab === 'prizes' && (
+        <div className="grid grid-cols-1 lg:grid-cols-[360px_minmax(0,1fr)] gap-5">
+          <form onSubmit={handleCreatePrize} className="bg-[#23232b] border border-white/10 rounded-2xl p-4 space-y-3 text-xs h-fit">
+            <h2 className="text-sm font-bold text-white">新規景品登録</h2>
+            <label className="block space-y-1">
+              <span className="text-zinc-300">景品名</span>
+              <input value={pTitle} onChange={(e) => setPTitle(e.target.value)} required className="w-full min-h-[40px] px-3 rounded-xl bg-[#18181f] border border-white/10 text-white" />
+            </label>
+            <div className="grid grid-cols-2 gap-2.5">
+              <label className="space-y-1">
+                <span className="text-zinc-300">カテゴリ</span>
+                <input value={pCategory} onChange={(e) => setPCategory(e.target.value)} className="w-full min-h-[40px] px-3 rounded-xl bg-[#18181f] border border-white/10 text-white" />
+              </label>
+              <label className="space-y-1">
+                <span className="text-zinc-300">在庫数</span>
+                <input type="number" min={0} value={pStock} onChange={(e) => setPStock(Number(e.target.value))} className="w-full min-h-[40px] px-3 rounded-xl bg-[#18181f] border border-white/10 text-white tabular-nums" />
+              </label>
+            </div>
+            <label className="block space-y-1">
+              <span className="text-zinc-300">サイズ表記（任意）</span>
+              <input value={pSize} onChange={(e) => setPSize(e.target.value)} placeholder="約20cm" className="w-full min-h-[40px] px-3 rounded-xl bg-[#18181f] border border-white/10 text-white" />
+            </label>
+            <label className="block space-y-1">
+              <span className="text-zinc-300">画像URL（https:// 任意）</span>
+              <input type="url" value={pImageUrl} onChange={(e) => setPImageUrl(e.target.value)} placeholder="https://..." className="w-full min-h-[40px] px-3 rounded-xl bg-[#18181f] border border-white/10 text-white" />
+            </label>
+            <label className="block space-y-1">
+              <span className="text-zinc-300">説明</span>
+              <textarea value={pDesc} onChange={(e) => setPDesc(e.target.value)} rows={2} className="w-full p-2.5 rounded-xl bg-[#18181f] border border-white/10 text-white" />
+            </label>
+            <button type="submit" className="w-full min-h-[44px] rounded-xl bg-violet-600 hover:bg-violet-500 text-white font-semibold">
+              景品を登録
+            </button>
+          </form>
+
+          <div className="space-y-3">
+            {prizes.length === 0 ? (
+              <div className="bg-[#23232b] border border-white/10 rounded-2xl p-8 text-center text-xs text-zinc-400">
+                登録された景品はありません。
+              </div>
+            ) : (
+              prizes.map((p) => (
+                <div key={p.id} className="bg-[#23232b] border border-white/10 rounded-xl p-4 flex items-center justify-between gap-3 text-xs">
+                  <div>
+                    <p className="text-sm font-bold text-white">{p.title}</p>
+                    <p className="text-zinc-400 tabular-nums">{p.category} · 在庫 {p.stock} {p.sizeText ? `· ${p.sizeText}` : ''}</p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => deleteDoc(doc(db, 'prizes', p.id)).then(() => showToast('景品を削除しました。', 'info'))}
+                    className="p-2 rounded-lg text-zinc-400 hover:text-red-300 hover:bg-red-500/15"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Users & Coin Grant Tab */}
+      {tab === 'users' && (
+        <div className="grid grid-cols-1 lg:grid-cols-[360px_minmax(0,1fr)] gap-5">
+          <form onSubmit={handleGrantCoins} className="bg-[#23232b] border border-white/10 rounded-2xl p-4 space-y-3 text-xs h-fit">
+            <h2 className="text-sm font-bold text-white flex items-center gap-1.5">
+              <Coins className="w-4 h-4 text-violet-400" />
+              ユーザーへのコイン付与・調整
+            </h2>
+            <label className="block space-y-1">
+              <span className="text-zinc-300">対象ユーザー</span>
+              <select
+                value={grantUid}
+                onChange={(e) => setGrantUid(e.target.value)}
+                required
+                className="w-full min-h-[40px] px-3 rounded-xl bg-[#18181f] border border-white/10 text-white"
+              >
+                <option value="">選択してください</option>
+                {users.map((u) => (
+                  <option key={u.uid} value={u.uid}>
+                    {u.displayName} ({u.shortId}) — {u.coins} CP
+                  </option>
+                ))}
+              </select>
+            </label>
+            <div className="grid grid-cols-2 gap-2.5">
+              <label className="space-y-1">
+                <span className="text-zinc-300">種別</span>
+                <select
+                  value={grantKind}
+                  onChange={(e) => setGrantKind(e.target.value as 'free' | 'paid')}
+                  className="w-full min-h-[40px] px-3 rounded-xl bg-[#18181f] border border-white/10 text-white"
+                >
+                  <option value="free">無償CP</option>
+                  <option value="paid">有償CP</option>
+                </select>
+              </label>
+              <label className="space-y-1">
+                <span className="text-zinc-300">増減数（CP）</span>
+                <input
+                  type="number"
+                  value={grantAmount}
+                  onChange={(e) => setGrantAmount(Number(e.target.value))}
+                  required
+                  className="w-full min-h-[40px] px-3 rounded-xl bg-[#18181f] border border-white/10 text-white tabular-nums"
+                />
+              </label>
+            </div>
+            <label className="block space-y-1">
+              <span className="text-zinc-300">理由</span>
+              <input
+                value={grantReason}
+                onChange={(e) => setGrantReason(e.target.value)}
+                className="w-full min-h-[40px] px-3 rounded-xl bg-[#18181f] border border-white/10 text-white"
+              />
+            </label>
+            <button type="submit" className="w-full min-h-[44px] rounded-xl bg-violet-600 hover:bg-violet-500 text-white font-semibold">
+              コイン残高を更新
+            </button>
+          </form>
+
+          <div className="space-y-2.5">
+            {users.map((u) => (
+              <div key={u.uid} className="bg-[#23232b] border border-white/10 rounded-xl p-3.5 flex items-center justify-between gap-3 text-xs">
+                <div>
+                  <p className="font-bold text-white flex items-center gap-2">
+                    <Users className="w-3.5 h-3.5 text-violet-400" />
+                    {u.displayName} <span className="font-mono text-zinc-500">{u.shortId}</span>
+                  </p>
+                  <p className="text-zinc-400">{u.email}</p>
+                </div>
+                <div className="text-right tabular-nums">
+                  <p className="font-mono font-bold text-violet-300">{u.coins} CP</p>
+                  <p className="text-[10px] text-zinc-500">有償:{u.paidCoins} / 無償:{u.freeCoins}</p>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Notices Tab */}
+      {tab === 'notices' && (
+        <div className="grid grid-cols-1 lg:grid-cols-[360px_minmax(0,1fr)] gap-5">
+          <form onSubmit={handleCreateNotice} className="bg-[#23232b] border border-white/10 rounded-2xl p-4 space-y-3 text-xs h-fit">
+            <h2 className="text-sm font-bold text-white">お知らせ作成・公開</h2>
+            <label className="block space-y-1">
+              <span className="text-zinc-300">種別</span>
+              <select value={nCat} onChange={(e) => setNCat(e.target.value as NoticeCategory)} className="w-full min-h-[40px] px-3 rounded-xl bg-[#18181f] border border-white/10 text-white">
+                <option value="info">告知</option>
+                <option value="event">イベント</option>
+                <option value="maintenance">メンテナンス</option>
+                <option value="prize">景品情報</option>
+              </select>
+            </label>
+            <label className="block space-y-1">
+              <span className="text-zinc-300">タイトル</span>
+              <input value={nTitle} onChange={(e) => setNTitle(e.target.value)} required className="w-full min-h-[40px] px-3 rounded-xl bg-[#18181f] border border-white/10 text-white" />
+            </label>
+            <label className="block space-y-1">
+              <span className="text-zinc-300">本文</span>
+              <textarea value={nBody} onChange={(e) => setNBody(e.target.value)} required rows={4} className="w-full p-2.5 rounded-xl bg-[#18181f] border border-white/10 text-white" />
+            </label>
+            <button type="submit" className="w-full min-h-[44px] rounded-xl bg-violet-600 hover:bg-violet-500 text-white font-semibold">
+              公開する
+            </button>
+          </form>
+
+          <div className="space-y-3">
+            {notices.map((n) => (
+              <div key={n.id} className="bg-[#23232b] border border-white/10 rounded-xl p-4 flex items-start justify-between gap-3 text-xs">
+                <div className="space-y-1">
+                  <p className="text-sm font-bold text-white">{n.title}</p>
+                  <p className="text-zinc-400 line-clamp-2">{n.body}</p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => deleteDoc(doc(db, 'notices', n.id)).then(() => showToast('お知らせを削除しました。', 'info'))}
+                  className="p-2 text-zinc-400 hover:text-red-300"
+                >
+                  <Trash2 className="w-4 h-4" />
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Relay Hardware Test Tab (Server-side MQTT Secrets, Simulation Mode) */}
+      {tab === 'relay' && (
+        <div className="bg-[#23232b] border border-white/10 rounded-2xl p-5 space-y-4 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-sm font-bold text-white">ESP32 MQTT状態・緊急停止（シミュレーションモード）</h2>
+            <span className={mqttStatus.esp32Status === 'ONLINE' ? 'text-emerald-400 font-semibold' : 'text-red-400 font-semibold'}>
+              ESP32: {mqttStatus.esp32Status} / 遅延: {mqttStatus.latencyText}
+            </span>
+          </div>
+
+          <p className="text-zinc-400 leading-relaxed">
+            MQTT認証情報はサーバー側Secrets（<code className="text-violet-300">MQTT_USERNAME</code> / <code className="text-violet-300">MQTT_PASSWORD</code>）で管理されています。ブラウザからの認証情報入力は不要です。現在リレーは未接続のシミュレーションモードです。
+          </p>
+
+          <div className="bg-[#18181f] border border-white/10 rounded-xl p-3 font-mono text-[11px] space-y-1 text-zinc-300">
+            <p>Secrets設定: <span className={mqttStatus.credentialsConfigured ? 'text-emerald-400' : 'text-red-400'}>{mqttStatus.credentialsConfigured ? '設定済み' : '未設定'}</span></p>
+            <p>ブローカー状態: {mqttStatus.brokerState}</p>
+            <p>制御トピック: {mqttStatus.controlTopic}</p>
+            <p>状態トピック: {mqttStatus.statusTopic}</p>
+            <p>最終受信: {mqttStatus.lastStatusText || 'なし'}</p>
+            <p>最終送信: {mqttStatus.lastCommandSent || 'なし'}</p>
+          </div>
+
+          <div className="flex flex-wrap gap-2 items-center">
+            <select
+              value={testBoothId}
+              onChange={(e) => setTestBoothId(e.target.value)}
+              className="min-h-[40px] px-3 rounded-xl bg-[#18181f] border border-white/10 text-white"
+            >
+              {booths.length === 0 ? <option value="">ブース未登録</option> : booths.map((b) => <option key={b.id} value={b.id}>{b.code} — {b.name}</option>)}
+            </select>
+            <button
+              type="button"
+              onClick={async () => {
+                const r = await mqttRef.current?.triggerReconnect();
+                if (!r?.ok) showToast(r?.error || '再接続できませんでした。', 'error');
+                else showToast('サーバーMQTTの再接続を実行しました。', 'info');
+              }}
+              className="min-h-[40px] px-4 rounded-xl bg-violet-600 hover:bg-violet-500 text-white font-semibold"
+            >
+              MQTT再接続
+            </button>
+            <button
+              type="button"
+              disabled={!selectedTestBooth || mqttStatus.brokerState !== 'connected'}
+              onClick={async () => {
+                if (!selectedTestBooth) return;
+                const ok = await mqttRef.current?.sendStop(selectedTestBooth.id, 'admin_stop');
+                showToast(ok ? 'STOP信号を送信しました。' : 'STOP送信に失敗しました。', ok ? 'info' : 'error');
+              }}
+              className="min-h-[40px] px-4 rounded-xl bg-red-600/25 border border-red-500/40 text-red-200 font-semibold disabled:opacity-40"
+            >
+              緊急停止（STOP）
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Global Settings Tab */}
+      {tab === 'settings' && (
+        <form onSubmit={handleSaveSettings} className="max-w-xl bg-[#23232b] border border-white/10 rounded-2xl p-5 space-y-4 text-xs">
+          <h2 className="text-sm font-bold text-white">全体設定（公開可能な非機密情報のみ保存）</h2>
+          <label className="flex items-center gap-2.5 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={sMaintenance}
+              onChange={(e) => setSMaintenance(e.target.checked)}
+              className="w-4 h-4 accent-violet-600"
+            />
+            <span className="font-semibold text-zinc-200">全体メンテナンスモードを有効にする</span>
+          </label>
+          <label className="block space-y-1">
+            <span className="text-zinc-300">メンテナンスメッセージ</span>
+            <input value={sMaintMsg} onChange={(e) => setSMaintMsg(e.target.value)} className="w-full min-h-[40px] px-3 rounded-xl bg-[#18181f] border border-white/10 text-white" />
+          </label>
+          <label className="block space-y-1">
+            <span className="text-zinc-300">既定MQTT Broker WebSocket URL（パスワードは入れないこと）</span>
+            <input type="url" value={sWssUrl} onChange={(e) => setSWssUrl(e.target.value)} placeholder="wss://xxxxx.s1.eu.hivemq.cloud:8884/mqtt" className="w-full min-h-[40px] px-3 rounded-xl bg-[#18181f] border border-white/10 text-white" />
+          </label>
+          <label className="block space-y-1">
+            <span className="text-zinc-300">MQTTトピックルート</span>
+            <input value={sTopicRoot} onChange={(e) => setSTopicRoot(e.target.value)} className="w-full min-h-[40px] px-3 rounded-xl bg-[#18181f] border border-white/10 text-white font-mono" />
+          </label>
+          <label className="block space-y-1">
+            <span className="text-zinc-300">WebRTC STUN/TURN URL（カンマ区切り）</span>
+            <input value={sStunUrls} onChange={(e) => setSStunUrls(e.target.value)} className="w-full min-h-[40px] px-3 rounded-xl bg-[#18181f] border border-white/10 text-white font-mono" />
+          </label>
+          <div className="grid grid-cols-2 gap-3">
+            <label className="space-y-1">
+              <span className="text-zinc-300">標準制限時間（秒）</span>
+              <input type="number" min={15} max={180} value={sDefaultTurn} onChange={(e) => setSDefaultTurn(Number(e.target.value))} className="w-full min-h-[40px] px-3 rounded-xl bg-[#18181f] border border-white/10 text-white tabular-nums" />
+            </label>
+            <label className="space-y-1">
+              <span className="text-zinc-300">標準最大移動時間（ms）</span>
+              <input type="number" min={500} max={15000} value={sDefaultMaxMove} onChange={(e) => setSDefaultMaxMove(Number(e.target.value))} className="w-full min-h-[40px] px-3 rounded-xl bg-[#18181f] border border-white/10 text-white tabular-nums" />
+            </label>
+          </div>
+          <button type="submit" className="w-full min-h-[44px] rounded-xl bg-violet-600 hover:bg-violet-500 text-white font-semibold">
+            設定を保存
+          </button>
+        </form>
+      )}
+
+      {priceEditBooth && (
+        <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              await updateBoothField(
+                priceEditBooth.id,
+                { priceCoins: Math.max(0, Math.round(priceEditValue)) },
+                `${priceEditBooth.name} の料金を ${Math.max(0, Math.round(priceEditValue))} CP に変更しました。`
+              );
+              setPriceEditBooth(null);
+            }}
+            className="w-full max-w-sm bg-[#23232b] border border-white/10 rounded-2xl p-5 space-y-4 text-xs"
+          >
+            <h3 className="text-sm font-bold text-white">料金変更：{priceEditBooth.name}</h3>
+            <label className="block space-y-1">
+              <span className="text-zinc-300">1プレイ料金（CP）</span>
+              <input
+                type="number"
+                min={0}
+                max={100000}
+                value={priceEditValue}
+                onChange={(e) => setPriceEditValue(Number(e.target.value))}
+                required
+                autoFocus
+                className="w-full min-h-[44px] px-3 rounded-xl bg-[#18181f] border border-white/10 text-white font-mono text-base tabular-nums"
+              />
+            </label>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setPriceEditBooth(null)}
+                className="min-h-[40px] px-4 rounded-xl bg-zinc-700 hover:bg-zinc-600 text-white font-semibold"
+              >
+                キャンセル
+              </button>
+              <button
+                type="submit"
+                className="min-h-[40px] px-5 rounded-xl bg-violet-600 hover:bg-violet-500 text-white font-semibold"
+              >
+                保存
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+    </div>
+  );
+}

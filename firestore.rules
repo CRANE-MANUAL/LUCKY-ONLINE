@@ -1,0 +1,428 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net: default deny
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ---------- Shared Primitives ----------
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isBootstrapAdmin() {
+      return isVerified() && request.auth.token.email == 'kkurengemu9@gmail.com';
+    }
+
+    function isAdmin() {
+      return isBootstrapAdmin() || (
+        isVerified() && exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isValidOptionalString(data, field, maxLen) {
+      return !(field in data) || data[field] == null || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isValidOptionalNumber(data, field) {
+      return !(field in data) || data[field] == null || (data[field] is number);
+    }
+
+    // ---------- Validation Blueprints ----------
+    function isValidAdminMember(data, uid) {
+      return data.keys().hasAll(['uid', 'addedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'addedAt'])
+        && data.uid is string && data.uid == uid && isValidId(data.uid)
+        && isValidOptionalString(data, 'email', 200)
+        && data.addedAt is timestamp;
+    }
+
+    function isValidUserProfile(data, uid) {
+      return data.keys().hasAll(['uid', 'displayName', 'shortId', 'coins', 'freeCoins', 'paidCoins', 'tickets', 'totalPlays', 'totalWins', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'email', 'shortId', 'coins', 'freeCoins', 'paidCoins', 'tickets', 'totalPlays', 'totalWins', 'createdAt', 'updatedAt'])
+        && data.uid is string && data.uid == uid && isValidId(data.uid)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 64
+        && isValidOptionalString(data, 'email', 200)
+        && data.shortId is string && data.shortId.size() >= 4 && data.shortId.size() <= 12 && data.shortId.matches('^[A-Z0-9]+$')
+        && data.coins is number && data.coins >= 0
+        && data.freeCoins is number && data.freeCoins >= 0
+        && data.paidCoins is number && data.paidCoins >= 0
+        && data.tickets is number && data.tickets >= 0
+        && data.totalPlays is number && data.totalPlays >= 0
+        && data.totalWins is number && data.totalWins >= 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidBooth(data, boothId) {
+      return data.keys().hasAll(['id', 'code', 'name', 'status', 'emergencyStopped', 'priceCoins', 'mqttTopicPrefix', 'maxMoveMs', 'turnTimeSec', 'queueCount', 'esp32Online', 'cameraOnline', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'code', 'name', 'category', 'status', 'emergencyStopped', 'priceCoins', 'prizeId', 'prizeName', 'prizeImageUrl', 'prizeDescription', 'mqttTopicPrefix', 'maxMoveMs', 'turnTimeSec', 'currentPlayerId', 'currentPlayerName', 'currentSessionId', 'turnExpiresAt', 'queueCount', 'esp32Online', 'esp32LastSeenAt', 'cameraOnline', 'cameraLastSeenAt', 'playRule', 'createdAt', 'updatedAt'])
+        && data.id is string && data.id == boothId && isValidId(data.id)
+        && data.code is string && data.code.size() >= 1 && data.code.size() <= 24
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
+        && isValidOptionalString(data, 'category', 40)
+        && data.status in ['active', 'stopped', 'maintenance']
+        && data.emergencyStopped is bool
+        && data.priceCoins is number && data.priceCoins >= 0 && data.priceCoins <= 100000
+        && isValidOptionalString(data, 'prizeId', 64)
+        && isValidOptionalString(data, 'prizeName', 100)
+        && isValidOptionalString(data, 'prizeImageUrl', 500)
+        && isValidOptionalString(data, 'prizeDescription', 500)
+        && data.mqttTopicPrefix is string && data.mqttTopicPrefix.size() >= 1 && data.mqttTopicPrefix.size() <= 120
+        && data.maxMoveMs is number && data.maxMoveMs >= 500 && data.maxMoveMs <= 15000
+        && data.turnTimeSec is number && data.turnTimeSec >= 15 && data.turnTimeSec <= 180
+        && isValidOptionalString(data, 'currentPlayerId', 128)
+        && isValidOptionalString(data, 'currentPlayerName', 64)
+        && isValidOptionalString(data, 'currentSessionId', 128)
+        && isValidOptionalNumber(data, 'turnExpiresAt')
+        && data.queueCount is number && data.queueCount >= 0
+        && data.esp32Online is bool
+        && isValidOptionalNumber(data, 'esp32LastSeenAt')
+        && data.cameraOnline is bool
+        && isValidOptionalNumber(data, 'cameraLastSeenAt')
+        && isValidOptionalString(data, 'playRule', 600)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidQueueEntry(data, uid) {
+      return data.keys().hasAll(['uid', 'displayName', 'joinedAt', 'joinedAtMs'])
+        && data.keys().hasOnly(['uid', 'displayName', 'joinedAt', 'joinedAtMs'])
+        && data.uid is string && data.uid == uid && isValidId(data.uid)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 64
+        && data.joinedAt is timestamp
+        && data.joinedAtMs is number;
+    }
+
+    function isValidSignal(data) {
+      return data.keys().hasAll(['type', 'fromUid', 'sessionKey', 'createdAt'])
+        && data.keys().hasOnly(['type', 'fromUid', 'toUid', 'sessionKey', 'sdp', 'candidate', 'createdAt'])
+        && data.type in ['offer', 'answer', 'ice_pub', 'ice_view']
+        && data.fromUid is string && data.fromUid == request.auth.uid && isValidId(data.fromUid)
+        && isValidOptionalString(data, 'toUid', 128)
+        && data.sessionKey is string && data.sessionKey.size() >= 1 && data.sessionKey.size() <= 128
+        && isValidOptionalString(data, 'sdp', 20000)
+        && isValidOptionalString(data, 'candidate', 2000)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidPrize(data, prizeId) {
+      return data.keys().hasAll(['id', 'title', 'category', 'stock', 'isNew', 'isFeatured', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'title', 'category', 'sizeText', 'imageUrl', 'stock', 'description', 'isNew', 'isFeatured', 'createdAt', 'updatedAt'])
+        && data.id is string && data.id == prizeId && isValidId(data.id)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 100
+        && data.category is string && data.category.size() <= 40
+        && isValidOptionalString(data, 'sizeText', 40)
+        && isValidOptionalString(data, 'imageUrl', 500)
+        && data.stock is number && data.stock >= 0
+        && isValidOptionalString(data, 'description', 600)
+        && data.isNew is bool
+        && data.isFeatured is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPlayHistory(data, historyId) {
+      return data.keys().hasAll(['id', 'uid', 'boothId', 'boothName', 'costCoins', 'result', 'sessionId', 'rightMoveMs', 'depthMoveMs', 'startedAt'])
+        && data.keys().hasOnly(['id', 'uid', 'boothId', 'boothCode', 'boothName', 'prizeName', 'costCoins', 'result', 'sessionId', 'latencyMs', 'rightMoveMs', 'depthMoveMs', 'startedAt', 'endedAt'])
+        && data.id is string && data.id == historyId && isValidId(data.id)
+        && data.uid is string && isValidId(data.uid)
+        && data.boothId is string && data.boothId.size() >= 1 && data.boothId.size() <= 64
+        && isValidOptionalString(data, 'boothCode', 24)
+        && data.boothName is string && data.boothName.size() <= 80
+        && isValidOptionalString(data, 'prizeName', 100)
+        && data.costCoins is number && data.costCoins >= 0
+        && data.result in ['playing', 'completed', 'won', 'cancelled', 'emergency_stopped']
+        && data.sessionId is string && data.sessionId.size() >= 1 && data.sessionId.size() <= 128
+        && isValidOptionalNumber(data, 'latencyMs')
+        && data.rightMoveMs is number && data.rightMoveMs >= 0
+        && data.depthMoveMs is number && data.depthMoveMs >= 0
+        && data.startedAt is timestamp
+        && (!( 'endedAt' in data) || data.endedAt == null || data.endedAt is timestamp);
+    }
+
+    function isValidCoinHistory(data, txId) {
+      return data.keys().hasAll(['id', 'uid', 'type', 'amount', 'balanceAfter', 'reason', 'orderCode', 'createdByUid', 'createdAt'])
+        && data.keys().hasOnly(['id', 'uid', 'type', 'amount', 'balanceAfter', 'reason', 'orderCode', 'boothId', 'createdByUid', 'createdAt'])
+        && data.id is string && data.id == txId && isValidId(data.id)
+        && data.uid is string && isValidId(data.uid)
+        && data.type in ['consume', 'grant', 'refund', 'adjust']
+        && data.amount is number
+        && data.balanceAfter is number && data.balanceAfter >= 0
+        && data.reason is string && data.reason.size() >= 1 && data.reason.size() <= 160
+        && data.orderCode is string && data.orderCode.size() >= 1 && data.orderCode.size() <= 64
+        && isValidOptionalString(data, 'boothId', 64)
+        && data.createdByUid is string && isValidId(data.createdByUid)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidNotice(data, noticeId) {
+      return data.keys().hasAll(['id', 'title', 'category', 'body', 'published', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'title', 'category', 'body', 'published', 'createdAt', 'updatedAt'])
+        && data.id is string && data.id == noticeId && isValidId(data.id)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 120
+        && data.category in ['info', 'event', 'maintenance', 'prize']
+        && data.body is string && data.body.size() >= 1 && data.body.size() <= 2000
+        && data.published is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSettings(data) {
+      return data.keys().hasAll(['maintenanceMode', 'defaultTurnTimeSec', 'defaultMaxMoveMs', 'updatedAt'])
+        && data.keys().hasOnly(['maintenanceMode', 'maintenanceMessage', 'mqttBrokerWssUrl', 'mqttTopicRoot', 'stunUrls', 'defaultTurnTimeSec', 'defaultMaxMoveMs', 'updatedAt'])
+        && data.maintenanceMode is bool
+        && isValidOptionalString(data, 'maintenanceMessage', 400)
+        && isValidOptionalString(data, 'mqttBrokerWssUrl', 300)
+        && isValidOptionalString(data, 'mqttTopicRoot', 100)
+        && isValidOptionalString(data, 'stunUrls', 500)
+        && data.defaultTurnTimeSec is number && data.defaultTurnTimeSec >= 15 && data.defaultTurnTimeSec <= 180
+        && data.defaultMaxMoveMs is number && data.defaultMaxMoveMs >= 500 && data.defaultMaxMoveMs <= 15000
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAdminMqttConfig(data) {
+      return data.keys().hasAll(['brokerWssUrl', 'updatedAt'])
+        && data.keys().hasOnly(['brokerWssUrl', 'username', 'note', 'updatedAt'])
+        && data.brokerWssUrl is string && data.brokerWssUrl.size() <= 300
+        && isValidOptionalString(data, 'username', 120)
+        && isValidOptionalString(data, 'note', 300)
+        && data.updatedAt is timestamp;
+    }
+
+    // ---------- /admins ----------
+    match /admins/{uid} {
+      allow get: if isValidId(uid) && (isOwner(uid) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isValidId(uid) && isAdmin() && isValidAdminMember(incoming(), uid) && incoming().addedAt == request.time;
+      allow update: if false;
+      allow delete: if isValidId(uid) && isAdmin();
+    }
+
+    // ---------- /users (PII isolated) ----------
+    match /users/{uid} {
+      allow get: if isValidId(uid) && (isOwner(uid) || isAdmin());
+      allow list: if isAdmin();
+
+      // Users register with strictly zero balances
+      allow create: if isValidId(uid)
+        && isOwner(uid)
+        && isValidUserProfile(incoming(), uid)
+        && incoming().coins == 0
+        && incoming().freeCoins == 0
+        && incoming().paidCoins == 0
+        && incoming().tickets == 0
+        && incoming().totalPlays == 0
+        && incoming().totalWins == 0
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(uid)
+        && isValidUserProfile(incoming(), uid)
+        && incoming().uid == existing().uid
+        && incoming().shortId == existing().shortId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            isOwner(uid)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt'])
+          )
+          || (
+            // Users may only decrement coins during gameplay (never mint/increase)
+            isOwner(uid)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['coins', 'freeCoins', 'paidCoins', 'totalPlays', 'updatedAt'])
+            && incoming().coins <= existing().coins
+            && incoming().freeCoins <= existing().freeCoins
+            && incoming().paidCoins <= existing().paidCoins
+            && incoming().totalPlays == existing().totalPlays + 1
+          )
+        );
+
+      allow delete: if isValidId(uid) && isAdmin();
+    }
+
+    // ---------- /booths ----------
+    match /booths/{boothId} {
+      allow get: if isValidId(boothId);
+      allow list: if true;
+
+      allow create: if isValidId(boothId)
+        && isAdmin()
+        && isValidBooth(incoming(), boothId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(boothId)
+        && isValidBooth(incoming(), boothId)
+        && incoming().id == existing().id
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            // Player claiming an unlocked active booth
+            isVerified()
+            && existing().status == 'active'
+            && existing().emergencyStopped == false
+            && (existing().currentPlayerId == null || existing().currentPlayerId == '' || existing().currentPlayerId == request.auth.uid || (existing().turnExpiresAt is number && existing().turnExpiresAt < request.time.toMillis()))
+            && incoming().currentPlayerId == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly(['currentPlayerId', 'currentPlayerName', 'currentSessionId', 'turnExpiresAt', 'queueCount', 'updatedAt'])
+          )
+          || (
+            // Current player releasing their own booth lock
+            isVerified()
+            && existing().currentPlayerId == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly(['currentPlayerId', 'currentPlayerName', 'currentSessionId', 'turnExpiresAt', 'updatedAt'])
+          )
+          || (
+            // Authenticated user updating queue count atomically with queue join/leave
+            isVerified()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['queueCount', 'updatedAt'])
+            && (incoming().queueCount == existing().queueCount + 1 || incoming().queueCount == existing().queueCount - 1)
+          )
+        );
+
+      allow delete: if isValidId(boothId) && isAdmin();
+
+      // Waiting Queue Subcollection
+      match /queue/{uid} {
+        allow get: if isValidId(boothId) && isValidId(uid);
+        allow list: if isValidId(boothId);
+        allow create: if isValidId(boothId) && isValidId(uid) && isOwner(uid) && isVerified()
+          && exists(/databases/$(database)/documents/booths/$(boothId))
+          && isValidQueueEntry(incoming(), uid)
+          && incoming().joinedAt == request.time;
+        allow update: if false;
+        allow delete: if isValidId(boothId) && isValidId(uid) && (isOwner(uid) || isAdmin());
+      }
+
+      // WebRTC Signaling Subcollection
+      match /signal/{signalId} {
+        allow get: if isValidId(boothId) && isValidId(signalId) && isSignedIn();
+        allow list: if isValidId(boothId) && isSignedIn();
+        allow create: if isValidId(boothId) && isValidId(signalId) && isSignedIn()
+          && exists(/databases/$(database)/documents/booths/$(boothId))
+          && isValidSignal(incoming())
+          && incoming().createdAt == request.time;
+        allow update: if false;
+        allow delete: if isValidId(boothId) && isValidId(signalId) && (isAdmin() || (isSignedIn() && existing().fromUid == request.auth.uid));
+      }
+    }
+
+    // ---------- /prizes ----------
+    match /prizes/{prizeId} {
+      allow get: if isValidId(prizeId);
+      allow list: if true;
+      allow create: if isValidId(prizeId) && isAdmin() && isValidPrize(incoming(), prizeId)
+        && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isValidId(prizeId) && isAdmin() && isValidPrize(incoming(), prizeId)
+        && incoming().id == existing().id && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if isValidId(prizeId) && isAdmin();
+    }
+
+    // ---------- /playHistory ----------
+    match /playHistory/{historyId} {
+      allow get: if isValidId(historyId) && isSignedIn() && (existing().uid == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.uid == request.auth.uid || isAdmin());
+      allow create: if isValidId(historyId) && isVerified()
+        && isValidPlayHistory(incoming(), historyId)
+        && (isAdmin() || (incoming().uid == request.auth.uid && incoming().result == 'playing'))
+        && incoming().startedAt == request.time;
+      allow update: if isValidId(historyId) && isVerified()
+        && isValidPlayHistory(incoming(), historyId)
+        && incoming().id == existing().id
+        && incoming().uid == existing().uid
+        && incoming().boothId == existing().boothId
+        && incoming().sessionId == existing().sessionId
+        && incoming().startedAt == existing().startedAt
+        && incoming().costCoins == existing().costCoins
+        && (
+          isAdmin()
+          || (
+            existing().uid == request.auth.uid
+            && existing().result == 'playing'
+            && incoming().result in ['completed', 'cancelled', 'emergency_stopped']
+            && incoming().diff(existing()).affectedKeys().hasOnly(['result', 'latencyMs', 'rightMoveMs', 'depthMoveMs', 'endedAt'])
+          )
+        );
+      allow delete: if isValidId(historyId) && isAdmin();
+    }
+
+    // ---------- /coinHistory ----------
+    match /coinHistory/{txId} {
+      allow get: if isValidId(txId) && isSignedIn() && (existing().uid == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.uid == request.auth.uid || isAdmin());
+      allow create: if isValidId(txId) && isVerified()
+        && isValidCoinHistory(incoming(), txId)
+        && incoming().createdAt == request.time
+        && (
+          isAdmin()
+          || (
+            incoming().uid == request.auth.uid
+            && incoming().createdByUid == request.auth.uid
+            && incoming().type == 'consume'
+            && incoming().amount <= 0
+          )
+        );
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    // ---------- /notices ----------
+    match /notices/{noticeId} {
+      allow get: if isValidId(noticeId);
+      allow list: if resource.data.published == true || isAdmin();
+      allow create: if isValidId(noticeId) && isAdmin() && isValidNotice(incoming(), noticeId)
+        && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isValidId(noticeId) && isAdmin() && isValidNotice(incoming(), noticeId)
+        && incoming().id == existing().id && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if isValidId(noticeId) && isAdmin();
+    }
+
+    // ---------- /settings ----------
+    match /settings/{settingId} {
+      allow get: if isValidId(settingId);
+      allow list: if isAdmin();
+      allow create: if isValidId(settingId) && isAdmin() && isValidSettings(incoming())
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(settingId) && isAdmin() && isValidSettings(incoming())
+        && incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    // ---------- /adminSecrets ----------
+    match /adminSecrets/{secretId} {
+      allow get, list: if isAdmin();
+      allow create, update: if isValidId(secretId) && isAdmin() && isValidAdminMqttConfig(incoming())
+        && incoming().updatedAt == request.time;
+      allow delete: if isValidId(secretId) && isAdmin();
+    }
+  }
+}

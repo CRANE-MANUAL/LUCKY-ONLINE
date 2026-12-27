@@ -1,0 +1,244 @@
+{
+  "entities": {
+    "AdminMember": {
+      "title": "AdminMember",
+      "description": "Administrator allowlist record keyed by Firebase Auth UID.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "maxLength": 200 },
+        "addedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "addedAt"]
+    },
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private user account profile, coin balances, and play counters.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "email": { "type": "string", "maxLength": 200 },
+        "shortId": { "type": "string", "minLength": 4, "maxLength": 12, "pattern": "^[A-Z0-9]+$" },
+        "coins": { "type": "number" },
+        "freeCoins": { "type": "number" },
+        "paidCoins": { "type": "number" },
+        "tickets": { "type": "number" },
+        "totalPlays": { "type": "number" },
+        "totalWins": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "shortId", "coins", "freeCoins", "paidCoins", "tickets", "totalPlays", "totalWins", "createdAt", "updatedAt"]
+    },
+    "Booth": {
+      "title": "Booth",
+      "description": "Real-hardware crane booth configuration and live lock/connection state.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "code": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "category": { "type": "string", "maxLength": 40 },
+        "status": { "type": "string", "enum": ["active", "stopped", "maintenance"] },
+        "emergencyStopped": { "type": "boolean" },
+        "priceCoins": { "type": "number" },
+        "prizeId": { "type": "string", "maxLength": 64 },
+        "prizeName": { "type": "string", "maxLength": 100 },
+        "prizeImageUrl": { "type": "string", "maxLength": 500 },
+        "prizeDescription": { "type": "string", "maxLength": 500 },
+        "mqttTopicPrefix": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "maxMoveMs": { "type": "number" },
+        "turnTimeSec": { "type": "number" },
+        "currentPlayerId": { "type": "string", "maxLength": 128 },
+        "currentPlayerName": { "type": "string", "maxLength": 64 },
+        "currentSessionId": { "type": "string", "maxLength": 128 },
+        "turnExpiresAt": { "type": "number" },
+        "queueCount": { "type": "number" },
+        "esp32Online": { "type": "boolean" },
+        "esp32LastSeenAt": { "type": "number" },
+        "cameraOnline": { "type": "boolean" },
+        "cameraLastSeenAt": { "type": "number" },
+        "playRule": { "type": "string", "maxLength": 600 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "code", "name", "status", "emergencyStopped", "priceCoins", "mqttTopicPrefix", "maxMoveMs", "turnTimeSec", "queueCount", "esp32Online", "cameraOnline", "createdAt", "updatedAt"]
+    },
+    "QueueEntry": {
+      "title": "QueueEntry",
+      "description": "Waiting line entry under a booth.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "joinedAt": { "type": "string", "format": "date-time" },
+        "joinedAtMs": { "type": "number" }
+      },
+      "required": ["uid", "displayName", "joinedAt", "joinedAtMs"]
+    },
+    "WebRTCSignal": {
+      "title": "WebRTCSignal",
+      "description": "WebRTC SDP offer/answer and ICE candidate signaling document for live booth camera.",
+      "type": "object",
+      "properties": {
+        "type": { "type": "string", "enum": ["offer", "answer", "ice_pub", "ice_view"] },
+        "fromUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "toUid": { "type": "string", "maxLength": 128 },
+        "sessionKey": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "sdp": { "type": "string", "maxLength": 20000 },
+        "candidate": { "type": "string", "maxLength": 2000 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["type", "fromUid", "sessionKey", "createdAt"]
+    },
+    "Prize": {
+      "title": "Prize",
+      "description": "Admin-managed prize catalog item.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "category": { "type": "string", "maxLength": 40 },
+        "sizeText": { "type": "string", "maxLength": 40 },
+        "imageUrl": { "type": "string", "maxLength": 500 },
+        "stock": { "type": "number" },
+        "description": { "type": "string", "maxLength": 600 },
+        "isNew": { "type": "boolean" },
+        "isFeatured": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "title", "category", "stock", "isNew", "isFeatured", "createdAt", "updatedAt"]
+    },
+    "PlayHistory": {
+      "title": "PlayHistory",
+      "description": "Per-user crane play record and measured latency.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "boothId": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "boothCode": { "type": "string", "maxLength": 24 },
+        "boothName": { "type": "string", "maxLength": 80 },
+        "prizeName": { "type": "string", "maxLength": 100 },
+        "costCoins": { "type": "number" },
+        "result": { "type": "string", "enum": ["playing", "completed", "won", "cancelled", "emergency_stopped"] },
+        "sessionId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "latencyMs": { "type": "number" },
+        "rightMoveMs": { "type": "number" },
+        "depthMoveMs": { "type": "number" },
+        "startedAt": { "type": "string", "format": "date-time" },
+        "endedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "uid", "boothId", "boothName", "costCoins", "result", "sessionId", "rightMoveMs", "depthMoveMs", "startedAt"]
+    },
+    "CoinHistory": {
+      "title": "CoinHistory",
+      "description": "Immutable coin transaction ledger record.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "type": { "type": "string", "enum": ["consume", "grant", "refund", "adjust"] },
+        "amount": { "type": "number" },
+        "balanceAfter": { "type": "number" },
+        "reason": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "orderCode": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "boothId": { "type": "string", "maxLength": 64 },
+        "createdByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "uid", "type", "amount", "balanceAfter", "reason", "orderCode", "createdByUid", "createdAt"]
+    },
+    "Notice": {
+      "title": "Notice",
+      "description": "Public announcement or maintenance notice.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "category": { "type": "string", "enum": ["info", "event", "maintenance", "prize"] },
+        "body": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "published": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "title", "category", "body", "published", "createdAt", "updatedAt"]
+    },
+    "GlobalSettings": {
+      "title": "GlobalSettings",
+      "description": "Public global platform settings (non-secret).",
+      "type": "object",
+      "properties": {
+        "maintenanceMode": { "type": "boolean" },
+        "maintenanceMessage": { "type": "string", "maxLength": 400 },
+        "mqttBrokerWssUrl": { "type": "string", "maxLength": 300 },
+        "mqttTopicRoot": { "type": "string", "maxLength": 100 },
+        "stunUrls": { "type": "string", "maxLength": 500 },
+        "defaultTurnTimeSec": { "type": "number" },
+        "defaultMaxMoveMs": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["maintenanceMode", "defaultTurnTimeSec", "defaultMaxMoveMs", "updatedAt"]
+    },
+    "AdminMqttConfig": {
+      "title": "AdminMqttConfig",
+      "description": "Admin-only private MQTT operator configuration (never readable by players).",
+      "type": "object",
+      "properties": {
+        "brokerWssUrl": { "type": "string", "maxLength": 300 },
+        "username": { "type": "string", "maxLength": 120 },
+        "note": { "type": "string", "maxLength": 300 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["brokerWssUrl", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/admins/{uid}": {
+      "schema": { "$ref": "#/entities/AdminMember" },
+      "description": "UIDs granted administrator permissions."
+    },
+    "/users/{uid}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user account profiles and coin balances."
+    },
+    "/booths/{boothId}": {
+      "schema": { "$ref": "#/entities/Booth" },
+      "description": "Database-backed real crane booths and live state."
+    },
+    "/booths/{boothId}/queue/{uid}": {
+      "schema": { "$ref": "#/entities/QueueEntry" },
+      "description": "Waiting queue per booth."
+    },
+    "/booths/{boothId}/signal/{signalId}": {
+      "schema": { "$ref": "#/entities/WebRTCSignal" },
+      "description": "WebRTC offer/answer/ICE signaling records."
+    },
+    "/prizes/{prizeId}": {
+      "schema": { "$ref": "#/entities/Prize" },
+      "description": "Admin-managed prize catalog."
+    },
+    "/playHistory/{historyId}": {
+      "schema": { "$ref": "#/entities/PlayHistory" },
+      "description": "Play sessions and win records."
+    },
+    "/coinHistory/{txId}": {
+      "schema": { "$ref": "#/entities/CoinHistory" },
+      "description": "Coin consumption and grant ledger."
+    },
+    "/notices/{noticeId}": {
+      "schema": { "$ref": "#/entities/Notice" },
+      "description": "Platform notices and maintenance announcements."
+    },
+    "/settings/{settingId}": {
+      "schema": { "$ref": "#/entities/GlobalSettings" },
+      "description": "Public non-secret global settings."
+    },
+    "/adminSecrets/{secretId}": {
+      "schema": { "$ref": "#/entities/AdminMqttConfig" },
+      "description": "Admin-only private operator metadata."
+    }
+  }
+}

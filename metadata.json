@@ -1,0 +1,6 @@
+{
+  "name": "LUCKY ONLINE",
+  "description": "実機のクレーンゲームをインターネット経由で遠隔操作できるオンラインクレーンゲームアプリ（WebRTC低遅延映像・MQTT over WebSocket・Firebase管理）。",
+  "requestFramePermissions": ["camera", "microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

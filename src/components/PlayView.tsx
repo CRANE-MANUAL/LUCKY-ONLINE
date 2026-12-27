@@ -1,0 +1,1399 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  ArrowRight,
+  ArrowUp,
+  ChevronLeft,
+  Cpu,
+  HelpCircle,
+  Lock,
+  Maximize2,
+  Minimize2,
+  OctagonAlert,
+  RefreshCw,
+  Settings,
+  Users,
+  Video,
+  VideoOff,
+  X,
+} from 'lucide-react';
+import {
+  collection,
+  doc,
+  getDoc,
+  limit,
+  onSnapshot,
+  orderBy,
+  query,
+  runTransaction,
+  serverTimestamp,
+  updateDoc,
+} from 'firebase/firestore';
+import { useApp } from '../context/AppContext';
+import {
+  db,
+  generateOrderCode,
+  handleFirestoreError,
+  OperationType,
+} from '../lib/firebase';
+import {
+  INITIAL_SERVER_MQTT_STATUS,
+  ServerMqttBridge,
+  ServerMqttStatus,
+} from '../lib/mqttClient';
+import { startCameraViewer, WebRtcSessionHandle, WebRtcStats } from '../lib/webrtc';
+import { Booth, QueueEntry, UserProfile } from '../types';
+
+type ControlStage = 'idle' | 'right' | 'depth' | 'dropping' | 'locked';
+
+const MAX_MOVE_MS = 10_000;
+const DROP_AUTO_END_MS = 8_000;
+
+interface RemoteTabLockEntry {
+  uid: string;
+  boothId: string;
+  mode: 'playing' | 'queued';
+  ts: number;
+}
+
+export function PlayView() {
+  const {
+    firebaseUser,
+    profile,
+    isAdmin,
+    booths,
+    selectedBoothId,
+    settings,
+    navigate,
+    setLastWinInfo,
+    showToast,
+  } = useApp();
+
+  const booth = booths.find((b) => b.id === selectedBoothId) || null;
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const videoStageRef = useRef<HTMLDivElement | null>(null);
+  const webrtcRef = useRef<WebRtcSessionHandle | null>(null);
+  const bridgeRef = useRef<ServerMqttBridge | null>(null);
+  const moveStartRef = useRef<number | null>(null);
+  const safetyTimerRef = useRef<number | null>(null);
+  const dropDeadlineRef = useRef<number | null>(null);
+  const rightMovedMsRef = useRef(0);
+  const depthMovedMsRef = useRef(0);
+  const activeChannelRef = useRef<'CH1' | 'CH2' | null>(null);
+  const endingRef = useRef(false);
+  const tabIdRef = useRef<string>(
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `tab_${Date.now()}_${Math.random().toString(16).slice(2)}`
+  );
+  const remoteTabLocksRef = useRef<Map<string, RemoteTabLockEntry>>(new Map());
+
+  const [webrtcStats, setWebrtcStats] = useState<WebRtcStats>({
+    status: 'idle',
+    rttMs: null,
+    fps: null,
+  });
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [mqttStatus, setMqttStatus] = useState<ServerMqttStatus>(INITIAL_SERVER_MQTT_STATUS);
+
+  const [queue, setQueue] = useState<QueueEntry[]>([]);
+  const [stage, setStage] = useState<ControlStage>('idle');
+  const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const [activeHistoryId, setActiveHistoryId] = useState<string | null>(null);
+  const [timeLeftSec, setTimeLeftSec] = useState<number>(0);
+  const [busyAction, setBusyAction] = useState(false);
+  const [hasRemoteTabLock, setHasRemoteTabLock] = useState(false);
+
+  const [showMqttModal, setShowMqttModal] = useState(false);
+  const [showRuleModal, setShowRuleModal] = useState(false);
+
+  const isMyTurn = Boolean(
+    booth && firebaseUser && booth.currentPlayerId === firebaseUser.uid && stage !== 'idle'
+  );
+  const myQueueIndex = firebaseUser
+    ? queue.findIndex((q) => q.uid === firebaseUser.uid)
+    : -1;
+  const isOccupiedByOther = Boolean(
+    booth &&
+      booth.currentPlayerId &&
+      booth.currentPlayerId !== firebaseUser?.uid &&
+      (!booth.turnExpiresAt || booth.turnExpiresAt > Date.now())
+  );
+  const isMySessionElsewhere = Boolean(
+    booth &&
+      firebaseUser &&
+      booth.currentPlayerId === firebaseUser.uid &&
+      (!booth.turnExpiresAt || booth.turnExpiresAt > Date.now()) &&
+      stage === 'idle'
+  );
+  const isPlayingOtherBooth = Boolean(
+    firebaseUser &&
+      booths.some(
+        (b) =>
+          b.id !== booth?.id &&
+          b.currentPlayerId === firebaseUser.uid &&
+          (!b.turnExpiresAt || b.turnExpiresAt > Date.now())
+      )
+  );
+  const isBlockedByOtherTabOrDevice =
+    isMySessionElsewhere || isPlayingOtherBooth || hasRemoteTabLock;
+  const isQueueAheadOfMe = queue.length > 0 && myQueueIndex !== 0;
+
+  const isEspOnline =
+    mqttStatus.brokerState === 'connected' &&
+    (mqttStatus.esp32Status === 'ONLINE' || mqttStatus.esp32Status === 'DROP_SENT_SIMULATION');
+
+  // Listen to waiting queue
+  useEffect(() => {
+    if (!booth) return;
+    const q = query(
+      collection(db, 'booths', booth.id, 'queue'),
+      orderBy('joinedAtMs', 'asc'),
+      limit(30)
+    );
+    const unsub = onSnapshot(
+      q,
+      (snap) => {
+        setQueue(snap.docs.map((d) => d.data() as QueueEntry));
+      },
+      (err) => {
+        console.warn('Queue listener error:', err.message);
+      }
+    );
+    return unsub;
+  }, [booth?.id]);
+
+  const isVideoLive = webrtcStats.status === 'connected';
+  const canOperate = isEspOnline && isVideoLive;
+
+  // Connect authenticated server-signaled WebRTC viewer automatically when user enters booth
+  const startViewer = useCallback(() => {
+    if (!booth || !videoRef.current || !firebaseUser) return;
+    webrtcRef.current?.stop();
+    webrtcRef.current = startCameraViewer({
+      boothId: booth.id,
+      videoEl: videoRef.current,
+      stunUrlsText: settings?.stunUrls,
+      onStats: setWebrtcStats,
+    });
+  }, [booth, firebaseUser, settings?.stunUrls]);
+
+  useEffect(() => {
+    if (!booth || !firebaseUser) {
+      setWebrtcStats({ status: 'idle', rttMs: null, fps: null });
+      return;
+    }
+    startViewer();
+    return () => {
+      webrtcRef.current?.stop();
+      webrtcRef.current = null;
+    };
+  }, [booth?.id, firebaseUser?.uid]);
+
+  // Fullscreen listener & toggle (supports older mobile WebKit browsers)
+  useEffect(() => {
+    const onFsChange = () => {
+      const docAny = document as Document & { webkitFullscreenElement?: Element | null };
+      setIsFullscreen(Boolean(document.fullscreenElement || docAny.webkitFullscreenElement));
+    };
+    document.addEventListener('fullscreenchange', onFsChange);
+    document.addEventListener('webkitfullscreenchange', onFsChange);
+    return () => {
+      document.removeEventListener('fullscreenchange', onFsChange);
+      document.removeEventListener('webkitfullscreenchange', onFsChange);
+    };
+  }, []);
+
+  const toggleFullscreen = useCallback(async () => {
+    const docAny = document as Document & {
+      webkitFullscreenElement?: Element | null;
+      webkitExitFullscreen?: () => Promise<void> | void;
+    };
+    const el = videoStageRef.current as (HTMLDivElement & { webkitRequestFullscreen?: () => Promise<void> | void }) | null;
+    const vid = videoRef.current as (HTMLVideoElement & { webkitEnterFullscreen?: () => void }) | null;
+    try {
+      if (document.fullscreenElement || docAny.webkitFullscreenElement) {
+        if (document.exitFullscreen) await document.exitFullscreen();
+        else if (docAny.webkitExitFullscreen) await docAny.webkitExitFullscreen();
+      } else if (el?.requestFullscreen) {
+        await el.requestFullscreen();
+      } else if (el?.webkitRequestFullscreen) {
+        await el.webkitRequestFullscreen();
+      } else if (vid?.webkitEnterFullscreen) {
+        vid.webkitEnterFullscreen();
+      }
+    } catch {
+      showToast('全画面表示に切り替えられませんでした。', 'info');
+    }
+  }, [showToast]);
+
+  // Start server-proxied MQTT SSE status stream
+  useEffect(() => {
+    const bridge = new ServerMqttBridge((status) => {
+      setMqttStatus(status);
+    });
+    bridgeRef.current = bridge;
+    bridge.startStream();
+    return () => {
+      bridge.dispose();
+      bridgeRef.current = null;
+    };
+  }, []);
+
+  // Same-browser multi-tab guard via BroadcastChannel
+  useEffect(() => {
+    if (!firebaseUser || typeof BroadcastChannel === 'undefined') {
+      setHasRemoteTabLock(false);
+      return;
+    }
+    const channel = new BroadcastChannel('lucky_online_play_guard');
+    const uid = firebaseUser.uid;
+    const currentBoothId = booth?.id || '';
+    const myMode: 'playing' | 'queued' | 'idle' =
+      stage !== 'idle' ? 'playing' : myQueueIndex >= 0 ? 'queued' : 'idle';
+
+    const evaluateRemoteLocks = () => {
+      const now = Date.now();
+      let conflict = false;
+      for (const [remoteTabId, entry] of remoteTabLocksRef.current.entries()) {
+        if (now - entry.ts > 12_000) {
+          remoteTabLocksRef.current.delete(remoteTabId);
+          continue;
+        }
+        if (entry.uid !== uid) continue;
+        if (entry.mode === 'playing') {
+          conflict = true;
+        } else if (entry.mode === 'queued' && entry.boothId !== currentBoothId) {
+          conflict = true;
+        }
+      }
+      setHasRemoteTabLock(conflict);
+    };
+
+    const announce = (mode: 'playing' | 'queued' | 'idle') => {
+      channel.postMessage({
+        type: 'status',
+        tabId: tabIdRef.current,
+        uid,
+        boothId: currentBoothId,
+        mode,
+        ts: Date.now(),
+      });
+    };
+
+    channel.onmessage = (event) => {
+      const data = event.data as {
+        type?: string;
+        tabId?: string;
+        uid?: string;
+        boothId?: string;
+        mode?: 'playing' | 'queued' | 'idle';
+        ts?: number;
+      };
+      if (!data || data.tabId === tabIdRef.current || data.uid !== uid) return;
+      if (data.type === 'query') {
+        announce(myMode);
+        return;
+      }
+      if (data.type === 'status' && data.tabId) {
+        if (data.mode === 'idle') {
+          remoteTabLocksRef.current.delete(data.tabId);
+        } else if (data.mode === 'playing' || data.mode === 'queued') {
+          remoteTabLocksRef.current.set(data.tabId, {
+            uid: data.uid,
+            boothId: data.boothId || '',
+            mode: data.mode,
+            ts: data.ts || Date.now(),
+          });
+        }
+        evaluateRemoteLocks();
+      }
+    };
+
+    announce(myMode);
+    channel.postMessage({ type: 'query', tabId: tabIdRef.current, uid });
+    const heartbeat = window.setInterval(() => {
+      announce(myMode);
+      evaluateRemoteLocks();
+    }, 4000);
+
+    const onUnload = () => announce('idle');
+    window.addEventListener('beforeunload', onUnload);
+
+    return () => {
+      window.removeEventListener('beforeunload', onUnload);
+      window.clearInterval(heartbeat);
+      announce('idle');
+      channel.close();
+    };
+  }, [firebaseUser?.uid, booth?.id, stage, myQueueIndex]);
+
+  // Verify the same user isn't currently playing or queued on another booth/device
+  const checkOtherBoothParticipation = useCallback(
+    async (uid: string, currentBoothId: string): Promise<string | null> => {
+      const now = Date.now();
+      const activeBooth = booths.find(
+        (b) =>
+          b.currentPlayerId === uid &&
+          (!b.turnExpiresAt || b.turnExpiresAt > now) &&
+          (b.id !== currentBoothId || stage === 'idle')
+      );
+      if (activeBooth) {
+        return activeBooth.id === currentBoothId
+          ? '別端末または別タブでこのブースをプレイ中です。'
+          : `他のブース（${activeBooth.name}）でプレイ中のため、同時に予約・プレイできません。`;
+      }
+
+      for (const b of booths) {
+        if (b.id === currentBoothId) continue;
+        try {
+          const snap = await getDoc(doc(db, 'booths', b.id, 'queue', uid));
+          if (snap.exists()) {
+            return `他のブース（${b.name}）を順番待ち予約中のため、同時に予約・プレイできません。`;
+          }
+        } catch {
+          // ignore transient check failure; Firestore transaction guards target booth
+        }
+      }
+      return null;
+    },
+    [booths, stage]
+  );
+
+  const endPlaySession = useCallback(
+    async (
+      result: 'completed' | 'cancelled' | 'emergency_stopped',
+      sendStopCommand = true
+    ) => {
+      if (endingRef.current) return;
+      endingRef.current = true;
+      try {
+        if (safetyTimerRef.current !== null) {
+          window.clearTimeout(safetyTimerRef.current);
+          safetyTimerRef.current = null;
+        }
+        dropDeadlineRef.current = null;
+        activeChannelRef.current = null;
+        bridgeRef.current?.stopKeepalive();
+
+        if (sendStopCommand && booth && firebaseUser) {
+          await bridgeRef.current?.sendStop(
+            booth.id,
+            activeSessionId || undefined,
+            tabIdRef.current
+          );
+        }
+
+        if (activeHistoryId) {
+          try {
+            await updateDoc(doc(db, 'playHistory', activeHistoryId), {
+              result,
+              latencyMs: null, // ESP32 has no PING/ACK -> honestly unmeasured
+              rightMoveMs: Math.round(rightMovedMsRef.current),
+              depthMoveMs: Math.round(depthMovedMsRef.current),
+              endedAt: serverTimestamp(),
+            });
+          } catch (err) {
+            console.warn('Failed to close playHistory:', err);
+          }
+        }
+
+        if (
+          booth &&
+          firebaseUser &&
+          booth.currentPlayerId === firebaseUser.uid &&
+          (!activeSessionId || booth.currentSessionId === activeSessionId)
+        ) {
+          try {
+            await updateDoc(doc(db, 'booths', booth.id), {
+              currentPlayerId: null,
+              currentPlayerName: null,
+              currentSessionId: null,
+              turnExpiresAt: null,
+              updatedAt: serverTimestamp(),
+            });
+          } catch (err) {
+            console.warn('Failed to release booth lock:', err);
+          }
+        }
+
+        setStage('idle');
+        setActiveSessionId(null);
+        setActiveHistoryId(null);
+        setTimeLeftSec(0);
+      } finally {
+        endingRef.current = false;
+      }
+    },
+    [booth, firebaseUser, activeSessionId, activeHistoryId]
+  );
+
+  // React to DROP_SENT_SIMULATION from crane/001/status (keep waiting for the 8-second auto-end!)
+  useEffect(() => {
+    if (
+      stage === 'dropping' &&
+      mqttStatus.esp32Status === 'DROP_SENT_SIMULATION'
+    ) {
+      setStage('locked');
+      showToast('DROP_SENT_SIMULATIONを受信しました。下降終了（8秒）後に自動で交代します。', 'info');
+    }
+  }, [stage, mqttStatus.esp32Status, showToast]);
+
+  // Auto-end exactly 8 seconds after BACK_OFF (start of drop) and hand off to next player
+  useEffect(() => {
+    if (stage !== 'dropping' && stage !== 'locked') return;
+    if (!dropDeadlineRef.current) {
+      dropDeadlineRef.current = Date.now() + DROP_AUTO_END_MS;
+    }
+    const tick = () => {
+      const deadline = dropDeadlineRef.current;
+      if (!deadline) return;
+      const remainingMs = Math.max(0, deadline - Date.now());
+      setTimeLeftSec(Math.ceil(remainingMs / 1000));
+      if (remainingMs <= 0) {
+        dropDeadlineRef.current = null;
+        endPlaySession('completed', true);
+        showToast('下降から8秒が経過したためプレイを終了しました。続けて遊ぶ場合は再度予約してください。', 'info');
+      }
+    };
+    tick();
+    const id = window.setInterval(tick, 200);
+    return () => window.clearInterval(id);
+  }, [stage, endPlaySession, showToast]);
+
+  // Countdown timer while moving (right / depth)
+  useEffect(() => {
+    if (stage !== 'right' && stage !== 'depth') return;
+    if (timeLeftSec <= 0) return;
+    const id = window.setInterval(() => {
+      setTimeLeftSec((prev) => {
+        if (prev <= 1) {
+          window.clearInterval(id);
+          endPlaySession('completed', true);
+          showToast('制限時間が終了したため、STOPを送信しました。', 'info');
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [stage, timeLeftSec > 0, endPlaySession, showToast]);
+
+  // Safety: send STOP if tab becomes hidden while holding movement button
+  useEffect(() => {
+    const onHidden = () => {
+      if (document.hidden && (stage === 'right' || stage === 'depth')) {
+        endPlaySession('emergency_stopped', true);
+      }
+    };
+    document.addEventListener('visibilitychange', onHidden);
+    return () => document.removeEventListener('visibilitychange', onHidden);
+  }, [stage, endPlaySession]);
+
+  // Abort play immediately on broker disconnect, ESP32 OFFLINE, video stop/disconnect, or emergency stop (never auto-resume)
+  useEffect(() => {
+    if (
+      stage !== 'right' &&
+      stage !== 'depth' &&
+      stage !== 'dropping' &&
+      stage !== 'locked'
+    ) {
+      return;
+    }
+    if (
+      mqttStatus.brokerState !== 'connected' ||
+      mqttStatus.esp32Status === 'OFFLINE' ||
+      booth?.emergencyStopped
+    ) {
+      endPlaySession('emergency_stopped', false);
+      showToast('通信切断またはOFFLINEを検知したため、プレイを中断しました（再接続時も自動再開しません）。', 'error');
+      return;
+    }
+    if (!isVideoLive) {
+      endPlaySession('emergency_stopped', true);
+      showToast('映像停止または通信切断を検知したため、安全のためSTOPを送信しプレイを中断しました。', 'error');
+    }
+  }, [mqttStatus.brokerState, mqttStatus.esp32Status, booth?.emergencyStopped, isVideoLive, stage, endPlaySession, showToast]);
+
+  // Start play: atomic Firestore lock/coin deduction + queue priority + plaintext START via server proxy
+  const handleStartPlay = async () => {
+    if (!booth) return;
+    if (!firebaseUser || !profile) {
+      navigate('login');
+      return;
+    }
+    if (settings?.maintenanceMode && !isAdmin) {
+      showToast('現在メンテナンス中のためプレイできません。', 'error');
+      return;
+    }
+    if (booth.status !== 'active' || booth.emergencyStopped) {
+      showToast('このブースは現在停止中またはメンテナンス中です。', 'error');
+      return;
+    }
+    if (isBlockedByOtherTabOrDevice) {
+      showToast('別端末または別タブで既に予約・プレイ中のため開始できません。', 'error');
+      return;
+    }
+    if (isQueueAheadOfMe) {
+      showToast('予約順にご案内中です。先頭の方のプレイをお待ちいただくか予約してください。', 'info');
+      return;
+    }
+    if (!isVideoLive) {
+      showToast('カメラ映像が接続されていないためプレイを開始できません。', 'error');
+      return;
+    }
+    if (mqttStatus.brokerState !== 'connected' || !isEspOnline) {
+      showToast('ESP32がOFFLINEまたはMQTT未接続のためプレイを開始できません。', 'error');
+      return;
+    }
+    if (profile.coins < booth.priceCoins) {
+      showToast(`コインが不足しています（必要: ${booth.priceCoins} CP / 保有: ${profile.coins} CP）。`, 'error');
+      return;
+    }
+
+    setBusyAction(true);
+    const conflictMsg = await checkOtherBoothParticipation(firebaseUser.uid, booth.id);
+    if (conflictMsg) {
+      showToast(conflictMsg, 'error');
+      setBusyAction(false);
+      return;
+    }
+
+    const sessionId = `sess_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`;
+    const historyId = `play_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`;
+    const txId = `tx_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`;
+    const expiresAt = Date.now() + booth.turnTimeSec * 1000;
+
+    try {
+      await runTransaction(db, async (trx) => {
+        const userRef = doc(db, 'users', firebaseUser.uid);
+        const boothRef = doc(db, 'booths', booth.id);
+        const queueRef = doc(db, 'booths', booth.id, 'queue', firebaseUser.uid);
+        const [userSnap, boothSnap, queueSnap] = await Promise.all([
+          trx.get(userRef),
+          trx.get(boothRef),
+          trx.get(queueRef),
+        ]);
+
+        if (!userSnap.exists() || !boothSnap.exists()) {
+          throw new Error('ユーザー情報またはブース情報が見つかりません。');
+        }
+        const u = userSnap.data() as UserProfile;
+        const b = boothSnap.data() as Booth;
+
+        if (b.status !== 'active' || b.emergencyStopped) {
+          throw new Error('このブースは稼働していません。');
+        }
+        const stillLocked =
+          b.currentPlayerId && (!b.turnExpiresAt || b.turnExpiresAt > Date.now());
+        if (stillLocked) {
+          throw new Error(
+            b.currentPlayerId === firebaseUser.uid
+              ? '別端末または別タブで既にプレイ中です。'
+              : '他のプレイヤーが操作中です。順番待ちをご利用ください。'
+          );
+        }
+        if (queue.length > 0 && (!queueSnap.exists() || myQueueIndex !== 0)) {
+          throw new Error('予約順にご案内中です。先頭の方の順番です。');
+        }
+        if (u.coins < b.priceCoins) {
+          throw new Error('コイン残高が不足しています。');
+        }
+
+        let remain = b.priceCoins;
+        const deductFree = Math.min(u.freeCoins, remain);
+        remain -= deductFree;
+        const deductPaid = Math.min(u.paidCoins, remain);
+        const newFree = u.freeCoins - deductFree;
+        const newPaid = u.paidCoins - deductPaid;
+        const newCoins = newFree + newPaid;
+
+        trx.update(userRef, {
+          coins: newCoins,
+          freeCoins: newFree,
+          paidCoins: newPaid,
+          totalPlays: (u.totalPlays || 0) + 1,
+          updatedAt: serverTimestamp(),
+        });
+
+        const nextQueueCount = queueSnap.exists()
+          ? Math.max(0, (b.queueCount || 1) - 1)
+          : b.queueCount;
+
+        if (queueSnap.exists()) {
+          trx.delete(queueRef);
+        }
+
+        trx.update(boothRef, {
+          currentPlayerId: firebaseUser.uid,
+          currentPlayerName: u.displayName,
+          currentSessionId: sessionId,
+          turnExpiresAt: expiresAt,
+          queueCount: nextQueueCount,
+          updatedAt: serverTimestamp(),
+        });
+
+        trx.set(doc(db, 'playHistory', historyId), {
+          id: historyId,
+          uid: firebaseUser.uid,
+          boothId: b.id,
+          boothCode: b.code,
+          boothName: b.name,
+          prizeName: b.prizeName || '',
+          costCoins: b.priceCoins,
+          result: 'playing',
+          sessionId,
+          latencyMs: null,
+          rightMoveMs: 0,
+          depthMoveMs: 0,
+          startedAt: serverTimestamp(),
+        });
+
+        trx.set(doc(db, 'coinHistory', txId), {
+          id: txId,
+          uid: firebaseUser.uid,
+          type: 'consume',
+          amount: -b.priceCoins,
+          balanceAfter: newCoins,
+          reason: `${b.name} プレイ消費`,
+          orderCode: generateOrderCode('PLAY'),
+          boothId: b.id,
+          createdByUid: firebaseUser.uid,
+          createdAt: serverTimestamp(),
+        });
+      });
+
+      // Send plaintext START through authenticated server proxy (server verifies booth lock + coin consumption + tabId & starts 100ms HEARTBEAT)
+      const res = await bridgeRef.current?.sendCommand(booth.id, 'START', sessionId, {
+        historyId,
+        txId,
+        tabId: tabIdRef.current,
+      });
+      if (!res?.ok) {
+        // Release booth lock if START failed
+        await updateDoc(doc(db, 'booths', booth.id), {
+          currentPlayerId: null,
+          currentPlayerName: null,
+          currentSessionId: null,
+          turnExpiresAt: null,
+          updatedAt: serverTimestamp(),
+        }).catch(() => {});
+        throw new Error(res?.error || 'START信号の送信に失敗しました。');
+      }
+
+      rightMovedMsRef.current = 0;
+      depthMovedMsRef.current = 0;
+      dropDeadlineRef.current = null;
+      setActiveSessionId(sessionId);
+      setActiveHistoryId(historyId);
+      setTimeLeftSec(booth.turnTimeSec);
+      setStage('right');
+
+      // Keep browser alive signal going so server continues 100ms HEARTBEAT until BACK_OFF
+      bridgeRef.current?.startKeepalive(() => {
+        endPlaySession('emergency_stopped', false);
+        showToast('通信が途絶えたためHEARTBEATを停止し、プレイを中断しました。', 'error');
+      }, tabIdRef.current);
+
+      showToast('START送信完了！まず「→（CH1 右）」を長押ししてください（最大10秒）。', 'success');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'プレイ開始に失敗しました。';
+      showToast(msg, 'error');
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  // Join / leave waiting queue atomically (prevents duplicate multi-tab/multi-device/multi-booth reservation)
+  const handleToggleQueue = async () => {
+    if (!booth) return;
+    if (!firebaseUser || !profile) {
+      navigate('login');
+      return;
+    }
+    setBusyAction(true);
+    try {
+      const boothRef = doc(db, 'booths', booth.id);
+      const entryRef = doc(db, 'booths', booth.id, 'queue', firebaseUser.uid);
+
+      if (myQueueIndex >= 0) {
+        await runTransaction(db, async (trx) => {
+          const [boothSnap, entrySnap] = await Promise.all([
+            trx.get(boothRef),
+            trx.get(entryRef),
+          ]);
+          if (!entrySnap.exists() || !boothSnap.exists()) return;
+          const b = boothSnap.data() as Booth;
+          trx.delete(entryRef);
+          trx.update(boothRef, {
+            queueCount: Math.max(0, (b.queueCount || 1) - 1),
+            updatedAt: serverTimestamp(),
+          });
+        });
+        showToast('順番待ち予約を解除しました。', 'info');
+      } else {
+        if (isBlockedByOtherTabOrDevice) {
+          showToast('別端末または別タブで既に予約・プレイ中のため同時に予約できません。', 'error');
+          return;
+        }
+        const conflictMsg = await checkOtherBoothParticipation(firebaseUser.uid, booth.id);
+        if (conflictMsg) {
+          showToast(conflictMsg, 'error');
+          return;
+        }
+        await runTransaction(db, async (trx) => {
+          const [boothSnap, entrySnap] = await Promise.all([
+            trx.get(boothRef),
+            trx.get(entryRef),
+          ]);
+          if (!boothSnap.exists()) {
+            throw new Error('ブース情報が見つかりません。');
+          }
+          const b = boothSnap.data() as Booth;
+          if (
+            b.currentPlayerId === firebaseUser.uid &&
+            (!b.turnExpiresAt || b.turnExpiresAt > Date.now())
+          ) {
+            throw new Error('現在プレイ中のため予約できません。');
+          }
+          if (entrySnap.exists()) {
+            throw new Error('すでに予約済みです（別端末・別タブを確認してください）。');
+          }
+          trx.set(entryRef, {
+            uid: firebaseUser.uid,
+            displayName: profile.displayName,
+            joinedAt: serverTimestamp(),
+            joinedAtMs: Date.now(),
+          });
+          trx.update(boothRef, {
+            queueCount: (b.queueCount || 0) + 1,
+            updatedAt: serverTimestamp(),
+          });
+        });
+        showToast('順番待ちに予約しました。', 'success');
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : null;
+      if (msg && !msg.includes('permission') && !msg.includes('PERMISSION_DENIED')) {
+        showToast(msg, 'error');
+      } else {
+        handleFirestoreError(err, OperationType.WRITE, `booths/${booth.id}/queue/${firebaseUser.uid}`);
+      }
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  // Step 2 & 3: RIGHT_ON (hold, max 10s) -> RIGHT_OFF (release)
+  const handleRightStart = async () => {
+    if (stage !== 'right' || !booth || !firebaseUser || !activeSessionId) return;
+    if (activeChannelRef.current) return;
+    activeChannelRef.current = 'CH1';
+    moveStartRef.current = Date.now();
+    const res = await bridgeRef.current?.sendCommand(booth.id, 'RIGHT_ON', activeSessionId, {
+      tabId: tabIdRef.current,
+    });
+    if (!res?.ok) {
+      activeChannelRef.current = null;
+      showToast(res?.error || 'RIGHT_ON送信に失敗しました。', 'error');
+      return;
+    }
+    safetyTimerRef.current = window.setTimeout(() => {
+      handleRightEnd();
+    }, MAX_MOVE_MS);
+  };
+
+  const handleRightEnd = async () => {
+    if (activeChannelRef.current !== 'CH1' || !booth || !firebaseUser || !activeSessionId) return;
+    if (safetyTimerRef.current !== null) {
+      window.clearTimeout(safetyTimerRef.current);
+      safetyTimerRef.current = null;
+    }
+    activeChannelRef.current = null;
+    if (moveStartRef.current) {
+      rightMovedMsRef.current = Date.now() - moveStartRef.current;
+      moveStartRef.current = null;
+    }
+    await bridgeRef.current?.sendCommand(booth.id, 'RIGHT_OFF', activeSessionId, {
+      tabId: tabIdRef.current,
+    });
+    setStage('depth');
+  };
+
+  // Step 4 & 5: BACK_ON (hold, max 10s) -> BACK_OFF (release -> ESP32 auto drop, 8s countdown to auto-end & handoff)
+  const handleDepthStart = async () => {
+    if (stage !== 'depth' || !booth || !firebaseUser || !activeSessionId) return;
+    if (activeChannelRef.current) return;
+    activeChannelRef.current = 'CH2';
+    moveStartRef.current = Date.now();
+    const res = await bridgeRef.current?.sendCommand(booth.id, 'BACK_ON', activeSessionId, {
+      tabId: tabIdRef.current,
+    });
+    if (!res?.ok) {
+      activeChannelRef.current = null;
+      showToast(res?.error || 'BACK_ON送信に失敗しました。', 'error');
+      return;
+    }
+    safetyTimerRef.current = window.setTimeout(() => {
+      handleDepthEnd();
+    }, MAX_MOVE_MS);
+  };
+
+  const handleDepthEnd = async () => {
+    if (activeChannelRef.current !== 'CH2' || !booth || !firebaseUser || !activeSessionId) return;
+    if (safetyTimerRef.current !== null) {
+      window.clearTimeout(safetyTimerRef.current);
+      safetyTimerRef.current = null;
+    }
+    activeChannelRef.current = null;
+    if (moveStartRef.current) {
+      depthMovedMsRef.current = Date.now() - moveStartRef.current;
+      moveStartRef.current = null;
+    }
+
+    // Stop keepalive, start 8-second auto-end timer, and send BACK_OFF (no standalone DROP command)
+    bridgeRef.current?.stopKeepalive();
+    dropDeadlineRef.current = Date.now() + DROP_AUTO_END_MS;
+    setTimeLeftSec(8);
+    setStage('dropping');
+    await bridgeRef.current?.sendCommand(booth.id, 'BACK_OFF', activeSessionId, {
+      tabId: tabIdRef.current,
+    });
+  };
+
+  const handleWinReport = () => {
+    if (!booth || !activeSessionId) return;
+    setLastWinInfo({
+      boothName: booth.name,
+      prizeName: booth.prizeName || booth.name,
+      sessionId: activeSessionId,
+    });
+    navigate('win', booth.id);
+  };
+
+  if (!booth) {
+    return (
+      <div className="min-h-screen bg-[#18181c] flex flex-col items-center justify-center p-6 text-center space-y-4">
+        <p className="text-base font-bold text-white">選択されたブースが見つかりません</p>
+        <p className="text-xs text-zinc-400">管理者がブースを削除したか、まだ登録されていません。</p>
+        <button
+          type="button"
+          onClick={() => navigate('booths')}
+          className="min-h-[44px] px-5 py-2.5 rounded-xl bg-violet-600 text-white text-sm font-semibold"
+        >
+          筐体一覧に戻る
+        </button>
+      </div>
+    );
+  }
+
+  return (
+    <div className="min-h-screen bg-[#141418] text-white flex flex-col">
+      {/* Slim top bar matching existing layout */}
+      <header className="sticky top-0 z-30 h-13 bg-[#1c1b22]/95 backdrop-blur-md border-b border-white/10 px-3 flex items-center justify-between gap-2">
+        <button
+          type="button"
+          onClick={() => {
+            if (isMyTurn) {
+              endPlaySession('cancelled', true);
+            }
+            navigate('booths');
+          }}
+          className="inline-flex items-center gap-1 min-h-[40px] px-2 text-xs font-semibold text-zinc-200 hover:text-white whitespace-nowrap shrink-0"
+        >
+          <ChevronLeft className="w-5 h-5" />
+          戻る
+        </button>
+        <div className="text-center min-w-0 flex-1">
+          <p className="text-sm font-bold truncate">{booth.name}</p>
+          <p className="text-[10px] font-mono text-zinc-400">{booth.code}</p>
+        </div>
+        <button
+          type="button"
+          onClick={() => setShowMqttModal(true)}
+          className="inline-flex flex-col items-center justify-center min-w-[44px] min-h-[40px] text-zinc-300 hover:text-white shrink-0"
+        >
+          <Settings className="w-4 h-4" />
+          <span className="text-[9px]">接続状態</span>
+        </button>
+      </header>
+
+      <div className="flex-1 w-full max-w-5xl mx-auto flex flex-col lg:grid lg:grid-cols-[minmax(0,1fr)_360px] lg:gap-4 lg:p-4">
+        {/* Left / Primary Camera Stage */}
+        <div className="flex flex-col">
+          {/* HUD Cost & Balance Bar */}
+          <div className="bg-[#1f1e27] border-b lg:border border-white/10 lg:rounded-t-2xl px-3 py-2 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-4 min-w-0">
+              <div>
+                <p className="text-[10px] text-zinc-400">1PLAY</p>
+                <p className="font-mono text-base font-bold text-white tabular-nums">
+                  {booth.priceCoins} <span className="text-[10px] text-violet-300">CP</span>
+                </p>
+              </div>
+              <div className="h-7 w-px bg-white/10" />
+              <div>
+                <p className="text-[10px] text-zinc-400">保有コイン</p>
+                <p className="font-mono text-base font-bold text-violet-300 tabular-nums">
+                  {profile ? profile.coins : 0} <span className="text-[10px]">CP</span>
+                </p>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => navigate('coin_history')}
+              className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-violet-600/25 border border-violet-500/40 text-violet-200 text-xs font-semibold hover:bg-violet-600/35 whitespace-nowrap shrink-0"
+            >
+              コイン履歴
+            </button>
+          </div>
+
+          {/* Honest Live Telemetry Strip (Real WebRTC RTT/FPS + honest ESP32 latency) */}
+          <div className="bg-[#16161b] border-b lg:border-x border-white/10 px-3 py-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px]">
+            <span className="inline-flex items-center gap-1 font-mono text-zinc-200 tabular-nums">
+              映像遅延: <strong className={webrtcStats.rttMs !== null && webrtcStats.rttMs <= 300 ? 'text-emerald-400' : webrtcStats.rttMs !== null ? 'text-amber-300' : 'text-zinc-400'}>
+                {webrtcStats.rttMs !== null ? `${webrtcStats.rttMs}ms` : '測定不可'}
+              </strong>
+            </span>
+            {webrtcStats.fps !== null && (
+              <>
+                <span aria-hidden="true" className="text-zinc-600">·</span>
+                <span className="inline-flex items-center gap-1 font-mono text-zinc-200 tabular-nums">
+                  {webrtcStats.fps} FPS
+                </span>
+              </>
+            )}
+            <span aria-hidden="true" className="text-zinc-600">·</span>
+            <span className="inline-flex items-center gap-1 font-mono text-zinc-200">
+              操作遅延: <strong className="text-zinc-400">{mqttStatus.latencyText}</strong>
+            </span>
+            <span aria-hidden="true" className="text-zinc-600">·</span>
+            <span className={`inline-flex items-center gap-1 font-semibold ${
+              mqttStatus.brokerState === 'connected'
+                ? 'text-emerald-400'
+                : mqttStatus.brokerState === 'connecting'
+                  ? 'text-amber-300'
+                  : 'text-red-400'
+            }`}>
+              MQTT: {mqttStatus.brokerState === 'connected'
+                ? '接続中'
+                : mqttStatus.brokerState === 'connecting'
+                  ? '再接続中'
+                  : mqttStatus.brokerState === 'unconfigured'
+                    ? 'Secrets未設定'
+                    : mqttStatus.brokerState === 'error'
+                      ? '認証/接続エラー'
+                      : '切断'}
+            </span>
+            <span aria-hidden="true" className="text-zinc-600">·</span>
+            <span className={`inline-flex items-center gap-1 font-semibold ${isEspOnline ? 'text-emerald-400' : 'text-red-400'}`}>
+              <Cpu className="w-3.5 h-3.5" />
+              ESP32: {mqttStatus.esp32Status}
+            </span>
+            <span aria-hidden="true" className="text-zinc-600">·</span>
+            <span className={`inline-flex items-center gap-1 font-semibold ${
+              isVideoLive
+                ? 'text-emerald-400'
+                : webrtcStats.status === 'connecting' || webrtcStats.status === 'reconnecting'
+                  ? 'text-amber-300'
+                  : 'text-zinc-400'
+            }`}>
+              {isVideoLive ? <Video className="w-3.5 h-3.5" /> : <VideoOff className="w-3.5 h-3.5" />}
+              映像: {isVideoLive
+                ? '配信中'
+                : webrtcStats.status === 'connecting'
+                  ? '接続中'
+                  : webrtcStats.status === 'reconnecting'
+                    ? '再接続中'
+                    : webrtcStats.status === 'offline'
+                      ? '配信停止中'
+                      : webrtcStats.status === 'error'
+                        ? '接続エラー'
+                        : '未接続'}
+            </span>
+            <span aria-hidden="true" className="text-zinc-600">·</span>
+            <span className="inline-flex items-center gap-1 text-zinc-300 tabular-nums">
+              <Users className="w-3.5 h-3.5" />
+              待機 {queue.length}人
+            </span>
+          </div>
+
+          {/* WebRTC Video Stage */}
+          <div
+            ref={videoStageRef}
+            className="relative bg-black aspect-[4/3] w-full overflow-hidden lg:rounded-b-2xl lg:border lg:border-t-0 lg:border-white/10"
+          >
+            <video
+              ref={videoRef}
+              autoPlay
+              playsInline
+              muted
+              className={`w-full h-full object-contain bg-black ${isVideoLive ? 'block' : 'hidden'}`}
+            />
+            {isVideoLive && (
+              <button
+                type="button"
+                onClick={toggleFullscreen}
+                aria-label={isFullscreen ? '全画面を終了' : '全画面表示'}
+                className="absolute bottom-3 right-3 w-10 h-10 rounded-xl bg-black/65 hover:bg-black/80 border border-white/15 flex items-center justify-center text-white transition-colors"
+              >
+                {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
+              </button>
+            )}
+            {!isVideoLive && (
+              <div className="w-full h-full flex flex-col items-center justify-center p-6 text-center space-y-3 bg-[#18181f]">
+                <VideoOff className="w-10 h-10 text-zinc-600" />
+                <div className="space-y-1">
+                  <p className="text-sm font-semibold text-zinc-200">
+                    {!firebaseUser
+                      ? '映像を表示するにはログインが必要です'
+                      : webrtcStats.status === 'connecting'
+                        ? 'カメラ映像に接続中...'
+                        : webrtcStats.status === 'reconnecting'
+                          ? 'カメラ映像に再接続中...'
+                          : webrtcStats.status === 'offline'
+                            ? 'カメラ配信停止中'
+                            : webrtcStats.status === 'error'
+                              ? '映像接続エラー'
+                              : 'カメラ映像未接続'}
+                  </p>
+                  <p className="text-xs text-zinc-400 max-w-sm leading-relaxed">
+                    {!firebaseUser
+                      ? 'WebRTC映像は認証済みユーザーのみ接続できます。ログインしてください。'
+                      : webrtcStats.error
+                        ? webrtcStats.error
+                        : '安全のため、カメラ映像が接続されていない間は操作を無効化しています。管理者カメラの配信開始をお待ちください。'}
+                  </p>
+                </div>
+                {firebaseUser ? (
+                  <button
+                    type="button"
+                    onClick={startViewer}
+                    className="inline-flex items-center gap-1.5 min-h-[40px] px-4 py-2 rounded-xl bg-[#2a2a36] hover:bg-[#343442] text-xs font-semibold text-zinc-100"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    映像を再接続
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => navigate('login')}
+                    className="inline-flex items-center gap-1.5 min-h-[40px] px-4 py-2 rounded-xl bg-violet-600 hover:bg-violet-500 text-xs font-semibold text-white"
+                  >
+                    ログインする
+                  </button>
+                )}
+              </div>
+            )}
+
+            {booth.emergencyStopped && (
+              <div className="absolute inset-0 bg-red-950/75 flex flex-col items-center justify-center gap-2 p-4 text-center">
+                <OctagonAlert className="w-10 h-10 text-red-400" />
+                <p className="text-base font-bold text-red-100">緊急停止中</p>
+                <p className="text-xs text-red-200/90">管理者がSTOPを送信して停止しています。</p>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Right / Bottom Arcade Control Deck */}
+        <div className="arcade-deck-bg flex-1 lg:flex-none lg:rounded-2xl lg:border lg:border-white/10 p-4 flex flex-col justify-between gap-4">
+          {/* Top Deck Row */}
+          <div className="flex items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={startViewer}
+              aria-label="映像再接続"
+              className="w-11 h-11 rounded-xl bg-white/10 hover:bg-white/15 flex items-center justify-center text-zinc-200 shrink-0"
+            >
+              <Video className="w-5 h-5" />
+            </button>
+
+            <div className="arcade-trapezoid bg-[#17161e]/95 border-t border-white/10 px-6 py-2.5 text-center flex-1 max-w-[230px]">
+              {stage !== 'idle' ? (
+                <>
+                  <p className="text-[10px] text-violet-300">残り時間</p>
+                  <p className="font-mono text-2xl font-bold text-white tabular-nums tracking-wider">
+                    {String(timeLeftSec).padStart(2, '0')} <span className="text-xs font-sans text-zinc-400">秒</span>
+                  </p>
+                </>
+              ) : (
+                <>
+                  <p className="text-[10px] text-zinc-400">予約者数</p>
+                  <p className="font-mono text-2xl font-bold text-white tabular-nums">
+                    {queue.length} <span className="text-xs font-sans text-zinc-400">人</span>
+                  </p>
+                </>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setShowRuleModal(true)}
+              aria-label="プレイルール"
+              className="w-11 h-11 rounded-xl bg-white/10 hover:bg-white/15 flex items-center justify-center text-zinc-200 shrink-0"
+            >
+              <HelpCircle className="w-5 h-5" />
+            </button>
+          </div>
+
+          {/* Stage instruction text */}
+          <div className="text-center text-xs text-zinc-200 font-medium min-h-[18px]">
+            {stage === 'idle' && (
+              <span>
+                {!mqttStatus.credentialsConfigured
+                  ? 'サーバー側Secrets（MQTT_USERNAME / MQTT_PASSWORD）が未設定です。'
+                  : booth.emergencyStopped
+                    ? '緊急停止中のためプレイ不可'
+                    : booth.status !== 'active'
+                      ? '現在停止中 / メンテナンス中'
+                      : isBlockedByOtherTabOrDevice
+                        ? '別端末または別タブで予約・プレイ中のため同時操作できません'
+                        : isOccupiedByOther
+                          ? `${booth.currentPlayerName || '他のプレイヤー'} がプレイ中`
+                          : isQueueAheadOfMe
+                            ? '次の順番の方を案内中（予約優先）'
+                            : myQueueIndex === 0 && canOperate
+                              ? '順番が来ました！PLAYを押して開始してください。'
+                              : !isVideoLive
+                                ? 'カメラ映像が停止または未接続のため操作できません。'
+                                : isEspOnline
+                                  ? 'ESP32 ONLINE・映像接続済み。プレイを開始できます。'
+                                  : 'ESP32がOFFLINEのため操作できません。'}
+              </span>
+            )}
+            {stage === 'right' && <span className="text-violet-300">1/2：→ボタン長押しで RIGHT_ON、離すと RIGHT_OFF</span>}
+            {stage === 'depth' && <span className="text-violet-300">2/2：↑ボタン長押しで BACK_ON、離すと自動下降（8秒後に終了）</span>}
+            {stage === 'dropping' && <span className="text-amber-300">下降中：あと {timeLeftSec} 秒で自動終了・次の人へ交代します</span>}
+            {stage === 'locked' && (
+              <span className="inline-flex items-center gap-1 text-zinc-300">
+                <Lock className="w-3.5 h-3.5" />
+                下降信号受信済み・あと {timeLeftSec} 秒で終了します
+              </span>
+            )}
+          </div>
+
+          {/* Control Buttons (→ and ↑ only) */}
+          {stage === 'idle' ? (
+            <div className="flex flex-col items-center justify-center gap-3 py-2">
+              {isBlockedByOtherTabOrDevice && myQueueIndex < 0 ? (
+                <button
+                  type="button"
+                  disabled
+                  className="w-32 h-32 rounded-full border-4 bg-zinc-700/70 border-zinc-500 text-zinc-300 flex flex-col items-center justify-center gap-1 font-bold text-xs text-center leading-tight cursor-not-allowed opacity-70"
+                >
+                  <span>別端末・別タブで</span>
+                  <span>利用中</span>
+                </button>
+              ) : isOccupiedByOther || isQueueAheadOfMe ? (
+                <button
+                  type="button"
+                  disabled={busyAction || (isBlockedByOtherTabOrDevice && myQueueIndex < 0)}
+                  onClick={handleToggleQueue}
+                  className={`w-30 h-30 rounded-full border-4 flex flex-col items-center justify-center gap-1 font-display font-extrabold text-lg transition-transform active:scale-95 ${
+                    myQueueIndex >= 0
+                      ? 'bg-zinc-700 border-violet-400 text-white'
+                      : 'bg-violet-600 border-violet-300 text-white shadow-lg shadow-violet-900/50'
+                  }`}
+                >
+                  <span className="leading-tight text-center">
+                    {myQueueIndex >= 0 ? '予約解除' : 'PLAY\n予約'}
+                  </span>
+                  {myQueueIndex >= 0 && (
+                    <span className="text-[10px] font-sans font-semibold text-violet-200">
+                      現在 {myQueueIndex + 1}番目
+                    </span>
+                  )}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={busyAction || !canOperate || booth.status !== 'active' || booth.emergencyStopped}
+                  onClick={handleStartPlay}
+                  className="w-30 h-30 rounded-full bg-violet-600 hover:bg-violet-500 border-4 border-violet-300 text-white shadow-xl shadow-violet-950/60 flex flex-col items-center justify-center gap-0.5 font-display font-extrabold text-2xl transition-transform active:scale-95 disabled:opacity-45 disabled:cursor-not-allowed"
+                >
+                  <span>PLAY</span>
+                  <span className="text-[11px] font-mono font-semibold text-violet-100 tabular-nums">
+                    {booth.priceCoins} CP
+                  </span>
+                </button>
+              )}
+
+              {!firebaseUser && (
+                <button
+                  type="button"
+                  onClick={() => navigate('login')}
+                  className="text-xs text-violet-300 underline underline-offset-4"
+                >
+                  プレイするにはログインしてください
+                </button>
+              )}
+            </div>
+          ) : (
+            <div className="space-y-4 py-1">
+              <div className="grid grid-cols-2 gap-6 max-w-xs mx-auto items-center justify-items-center">
+                {/* → Button: RIGHT_ON / RIGHT_OFF */}
+                <button
+                  type="button"
+                  disabled={stage !== 'right' || !canOperate}
+                  onPointerDown={(e) => {
+                    e.currentTarget.setPointerCapture?.(e.pointerId);
+                    handleRightStart();
+                  }}
+                  onPointerUp={handleRightEnd}
+                  onPointerCancel={handleRightEnd}
+                  onContextMenu={(e) => e.preventDefault()}
+                  className={`w-24 h-24 rounded-full border-4 flex flex-col items-center justify-center select-none transition-all ${
+                    stage === 'right' && canOperate
+                      ? 'bg-[#f4f2f8] border-violet-400 text-violet-700 shadow-lg shadow-violet-500/40 active:scale-95'
+                      : 'bg-zinc-600/60 border-zinc-400/50 text-zinc-300 opacity-55 cursor-not-allowed'
+                  }`}
+                >
+                  <ArrowRight className="w-10 h-10 stroke-[2.5]" />
+                  <span className="text-[10px] font-bold mt-0.5">CH1 右</span>
+                </button>
+
+                {/* ↑ Button: BACK_ON / BACK_OFF */}
+                <button
+                  type="button"
+                  disabled={stage !== 'depth' || !canOperate}
+                  onPointerDown={(e) => {
+                    e.currentTarget.setPointerCapture?.(e.pointerId);
+                    handleDepthStart();
+                  }}
+                  onPointerUp={handleDepthEnd}
+                  onPointerCancel={handleDepthEnd}
+                  onContextMenu={(e) => e.preventDefault()}
+                  className={`w-24 h-24 rounded-full border-4 flex flex-col items-center justify-center select-none transition-all ${
+                    stage === 'depth' && canOperate
+                      ? 'bg-[#f4f2f8] border-violet-400 text-violet-700 shadow-lg shadow-violet-500/40 active:scale-95'
+                      : 'bg-zinc-600/60 border-zinc-400/50 text-zinc-300 opacity-55 cursor-not-allowed'
+                  }`}
+                >
+                  <ArrowUp className="w-10 h-10 stroke-[2.5]" />
+                  <span className="text-[10px] font-bold mt-0.5">CH2 奥</span>
+                </button>
+              </div>
+
+              <div className="flex items-center justify-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => endPlaySession('emergency_stopped', true)}
+                  className="min-h-[40px] px-4 py-2 rounded-xl bg-red-600/20 hover:bg-red-600/30 border border-red-500/40 text-red-200 text-xs font-semibold inline-flex items-center gap-1.5"
+                >
+                  <OctagonAlert className="w-4 h-4" />
+                  緊急停止（STOP）
+                </button>
+                {(stage === 'dropping' || stage === 'locked') && (
+                  <button
+                    type="button"
+                    onClick={handleWinReport}
+                    className="min-h-[40px] px-4 py-2 rounded-xl bg-violet-600 hover:bg-violet-500 text-white text-xs font-semibold"
+                  >
+                    景品獲得画面へ
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Compact honest status line */}
+          <div className="border-t border-white/10 pt-3 flex items-center justify-between gap-2 text-[11px] text-zinc-400">
+            <span className="font-mono truncate">
+              最終送信: {mqttStatus.lastCommandSent || 'なし'}
+            </span>
+            <span className="font-mono tabular-nums shrink-0">上限 10.0s</span>
+          </div>
+        </div>
+      </div>
+
+      {/* Server-side MQTT Status Modal (NO credentials in browser!) */}
+      {showMqttModal && (
+        <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
+          <div className="w-full max-w-md bg-[#23232b] border border-white/10 rounded-2xl p-5 space-y-4">
+            <div className="flex items-center justify-between">
+              <h2 className="text-base font-bold text-white">MQTT接続状態（サーバー管理）</h2>
+              <button
+                type="button"
+                onClick={() => setShowMqttModal(false)}
+                className="w-9 h-9 rounded-lg hover:bg-white/10 flex items-center justify-center text-zinc-400"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="space-y-2 text-xs text-zinc-300">
+              <p>
+                MQTT認証情報（<code className="text-violet-300">MQTT_USERNAME</code> / <code className="text-violet-300">MQTT_PASSWORD</code>）はサーバー側Secretsでのみ管理され、ブラウザには一切公開されません。
+              </p>
+              <div className="bg-[#18181f] border border-white/10 rounded-xl p-3 space-y-1.5 font-mono text-[11px]">
+                <p>Secrets設定: <span className={mqttStatus.credentialsConfigured ? 'text-emerald-400' : 'text-red-400'}>{mqttStatus.credentialsConfigured ? '設定済み' : '未設定'}</span></p>
+                <p>MQTT状態: <span className={mqttStatus.brokerState === 'connected' ? 'text-emerald-400' : 'text-red-400'}>{mqttStatus.brokerState}</span></p>
+                <p>ESP32状態: <span className={isEspOnline ? 'text-emerald-400' : 'text-red-400'}>{mqttStatus.esp32Status}</span></p>
+                <p>制御トピック: {mqttStatus.controlTopic}</p>
+                <p>状態トピック: {mqttStatus.statusTopic}</p>
+                <p>遅延測定: {mqttStatus.latencyText}（PING/ACK非対応のため）</p>
+                <p>モード: シミュレーションモード</p>
+              </div>
+              {mqttStatus.brokerError && (
+                <p className="text-xs text-red-300 bg-red-500/10 border border-red-500/30 rounded-lg p-2.5">
+                  {mqttStatus.brokerError}
+                </p>
+              )}
+            </div>
+            <div className="flex gap-2 justify-end pt-1">
+              <button
+                type="button"
+                onClick={async () => {
+                  const r = await bridgeRef.current?.triggerReconnect();
+                  if (!r?.ok) showToast(r?.error || '再接続できませんでした。', 'error');
+                  else showToast('サーバーMQTTの再接続を実行しました。', 'info');
+                }}
+                className="min-h-[42px] px-4 rounded-xl bg-violet-600 hover:bg-violet-500 text-xs font-semibold text-white inline-flex items-center gap-1.5"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                再接続
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowMqttModal(false)}
+                className="min-h-[42px] px-4 rounded-xl bg-zinc-700 hover:bg-zinc-600 text-xs font-semibold text-white"
+              >
+                閉じる
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Play Rules Modal */}
+      {showRuleModal && (
+        <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
+          <div className="w-full max-w-md bg-[#23232b] border border-white/10 rounded-2xl p-5 space-y-4">
+            <div className="flex items-center justify-between">
+              <h2 className="text-base font-bold text-white">操作手順（シミュレーション仕様）</h2>
+              <button
+                type="button"
+                onClick={() => setShowRuleModal(false)}
+                className="w-9 h-9 rounded-lg hover:bg-white/10 flex items-center justify-center text-zinc-400"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <ol className="space-y-2 text-xs text-zinc-300 leading-relaxed list-decimal list-inside">
+              <li>「PLAY」を押すと <code>START</code> を送信し、サーバーから100ms間隔で <code>HEARTBEAT</code> を送信します。</li>
+              <li><code>→</code> ボタンを長押しで <code>RIGHT_ON</code>、離すと <code>RIGHT_OFF</code>（最大10秒）。</li>
+              <li><code>↑</code> ボタンを長押しで <code>BACK_ON</code>、離すと <code>BACK_OFF</code>（最大10秒）。</li>
+              <li><code>BACK_OFF</code> 後は自動で下降処理され、下降開始から8秒経過すると自動で <code>STOP</code> を送信して終了し、次の予約者へ交代します（続けて遊ぶ場合は再度予約できます）。</li>
+              <li>同一ユーザーによる別端末・別タブ・別筐体での同時予約および同時プレイは禁止されています。</li>
+              <li>通信切断・ブラウザ停止時は即座に <code>HEARTBEAT</code> を停止し、再接続しても自動再開しません。</li>
+            </ol>
+            {booth.playRule && (
+              <div className="border-t border-white/10 pt-3 text-xs text-zinc-300 whitespace-pre-wrap">
+                {booth.playRule}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

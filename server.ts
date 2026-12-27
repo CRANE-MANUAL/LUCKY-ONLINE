@@ -1,0 +1,1303 @@
+import 'dotenv/config';
+import crypto from 'crypto';
+import express, { Request, Response } from 'express';
+import fs from 'fs';
+import mqtt, { MqttClient } from 'mqtt';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import { getApp, getApps, initializeApp } from 'firebase-admin/app';
+import { DecodedIdToken, getAuth } from 'firebase-admin/auth';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+// Load non-secret Firebase project metadata
+const firebaseConfigPath = path.resolve(__dirname, 'firebase-applet-config.json');
+const firebaseConfig = JSON.parse(fs.readFileSync(firebaseConfigPath, 'utf-8')) as {
+  projectId: string;
+  firestoreDatabaseId: string;
+};
+
+// Initialize Firebase Admin with projectId ONLY (no IAM required for verifyIdToken)
+const adminApp = getApps().length
+  ? getApp()
+  : initializeApp({ projectId: firebaseConfig.projectId });
+const adminAuth = getAuth(adminApp);
+
+const BOOTSTRAP_ADMIN_EMAIL = 'kkurengemu9@gmail.com';
+
+// ============================================================
+// SERVER-SIDE MQTT CONFIGURATION (Credentials ONLY from env!)
+// ============================================================
+const MQTT_HOST = (process.env.MQTT_HOST || 's860092e.aka.ap-southeast-1.emqxsl.com').trim();
+const MQTT_WSS_PORT = Number((process.env.MQTT_WSS_PORT || '8084').trim());
+const MQTT_WSS_PATH = (process.env.MQTT_WSS_PATH || '/mqtt').trim();
+const MQTT_CONTROL_TOPIC = (process.env.MQTT_CONTROL_TOPIC || 'crane/001/control').trim();
+const MQTT_STATUS_TOPIC = (process.env.MQTT_STATUS_TOPIC || 'crane/001/status').trim();
+const MQTT_USERNAME = (process.env.MQTT_USERNAME || '').trim();
+const MQTT_PASSWORD = (process.env.MQTT_PASSWORD || '').trim();
+const MQTT_URL = `wss://${MQTT_HOST}:${MQTT_WSS_PORT}${MQTT_WSS_PATH.startsWith('/') ? MQTT_WSS_PATH : `/${MQTT_WSS_PATH}`}`;
+
+const CREDENTIALS_CONFIGURED = Boolean(MQTT_USERNAME && MQTT_PASSWORD);
+const usedTxIds = new Set<string>();
+
+// ============================================================
+// SERVER-SIDE WEBRTC ICE CONFIGURATION (Optional TURN via env!)
+// ============================================================
+interface ServerIceServer {
+  urls: string | string[];
+  username?: string;
+  credential?: string;
+}
+
+const DEFAULT_STUN_URL = 'stun:stun.l.google.com:19302';
+
+function buildIceServers(extraStunText?: string): ServerIceServer[] {
+  const servers: ServerIceServer[] = [];
+  const rawStun = (process.env.STUN_URLS || DEFAULT_STUN_URL).trim();
+  const stunUrls = rawStun
+    .split(',')
+    .map((u) => u.trim())
+    .filter((u) => u.startsWith('stun:'));
+  if (stunUrls.length > 0) {
+    servers.push({ urls: stunUrls.length === 1 ? stunUrls[0] : stunUrls });
+  } else {
+    servers.push({ urls: DEFAULT_STUN_URL });
+  }
+
+  if (extraStunText && extraStunText.trim()) {
+    const extraUrls = extraStunText
+      .split(',')
+      .map((u) => u.trim())
+      .filter((u) => u.startsWith('stun:') || u.startsWith('turn:') || u.startsWith('turns:'));
+    for (const url of extraUrls) {
+      if (!stunUrls.includes(url)) {
+        servers.push({ urls: url });
+      }
+    }
+  }
+
+  // TURN is strictly optional: omit TURN completely when TURN_URLS is unset/empty
+  const rawTurn = (process.env.TURN_URLS || '').trim();
+  const turnUsername = (process.env.TURN_USERNAME || '').trim();
+  const turnCredential = (process.env.TURN_CREDENTIAL || '').trim();
+  if (rawTurn && turnUsername && turnCredential) {
+    const turnUrls = rawTurn
+      .split(',')
+      .map((u) => u.trim())
+      .filter((u) => u.startsWith('turn:') || u.startsWith('turns:'));
+    if (turnUrls.length > 0) {
+      servers.push({
+        urls: turnUrls.length === 1 ? turnUrls[0] : turnUrls,
+        username: turnUsername,
+        credential: turnCredential,
+      });
+    }
+  }
+
+  return servers;
+}
+
+const WEBRTC_TICKET_TTL_MS = 30_000;
+const WEBRTC_PUBLISHER_TIMEOUT_MS = 15_000;
+
+interface WebRtcTicket {
+  uid: string;
+  boothId: string;
+  role: 'publisher' | 'viewer';
+  clientKey: string;
+  expiresAt: number;
+}
+
+interface WebRtcStreamClient {
+  uid: string;
+  clientKey: string;
+  res: Response;
+  lastSeenAt: number;
+}
+
+interface WebRtcBoothRoom {
+  boothId: string;
+  publisher: WebRtcStreamClient | null;
+  viewers: Map<string, WebRtcStreamClient>;
+  lastPublisherSeenAt: number | null;
+}
+
+const webrtcTickets = new Map<string, WebRtcTicket>();
+const webrtcRooms = new Map<string, WebRtcBoothRoom>();
+
+function sanitizeBoothId(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const cleaned = raw.trim();
+  return /^[a-zA-Z0-9_-]{1,64}$/.test(cleaned) ? cleaned : '';
+}
+
+function getOrCreateRoom(boothId: string): WebRtcBoothRoom {
+  let room = webrtcRooms.get(boothId);
+  if (!room) {
+    room = {
+      boothId,
+      publisher: null,
+      viewers: new Map(),
+      lastPublisherSeenAt: null,
+    };
+    webrtcRooms.set(boothId, room);
+  }
+  return room;
+}
+
+function sendSseEvent(res: Response, payload: Record<string, unknown>): boolean {
+  try {
+    res.write(`data: ${JSON.stringify(payload)}\n\n`);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function notifyRoomCameraStatus(room: WebRtcBoothRoom) {
+  const cameraOnline = room.publisher !== null;
+  const viewerCount = room.viewers.size;
+  for (const [key, viewer] of room.viewers.entries()) {
+    const ok = sendSseEvent(viewer.res, {
+      type: 'camera_status',
+      boothId: room.boothId,
+      cameraOnline,
+      viewerCount,
+      lastSeenAt: room.lastPublisherSeenAt,
+    });
+    if (!ok) {
+      room.viewers.delete(key);
+    }
+  }
+}
+
+function teardownPublisher(room: WebRtcBoothRoom, reason: string, expectedClientKey?: string) {
+  if (!room.publisher) return;
+  if (expectedClientKey && room.publisher.clientKey !== expectedClientKey) return;
+  const prevRes = room.publisher.res;
+  room.publisher = null;
+  try {
+    prevRes.end();
+  } catch {
+    // ignore already closed response
+  }
+  notifyRoomCameraStatus(room);
+
+  // Safety interlock: if a play session is active on this booth, send STOP immediately
+  if (activeSession && activeSession.boothId === room.boothId) {
+    abortActiveSession(reason, true);
+  }
+}
+
+setInterval(() => {
+  const now = Date.now();
+  for (const [ticket, data] of webrtcTickets.entries()) {
+    if (data.expiresAt <= now) {
+      webrtcTickets.delete(ticket);
+    }
+  }
+  for (const room of webrtcRooms.values()) {
+    if (room.publisher && now - room.publisher.lastSeenAt > WEBRTC_PUBLISHER_TIMEOUT_MS) {
+      teardownPublisher(
+        room,
+        'カメラ配信がタイムアウトしたため、安全のためSTOPを送信しプレイを中断しました。'
+      );
+    }
+  }
+}, 4000);
+
+// Exact timing constants
+const HEARTBEAT_INTERVAL_MS = 100;
+const BROWSER_KEEPALIVE_TIMEOUT_MS = 450;
+const MAX_MOVE_DURATION_MS = 10_000;
+const DROP_AUTO_END_MS = 8_000;
+
+type BrokerState = 'unconfigured' | 'disconnected' | 'connecting' | 'connected' | 'error';
+type Esp32Status = 'ONLINE' | 'OFFLINE' | 'DROP_SENT_SIMULATION' | 'UNKNOWN';
+type PlayCommand = 'START' | 'RIGHT_ON' | 'RIGHT_OFF' | 'BACK_ON' | 'BACK_OFF' | 'STOP';
+type SessionStage =
+  | 'idle'
+  | 'started'
+  | 'right_moving'
+  | 'right_done'
+  | 'back_moving'
+  | 'awaiting_drop'
+  | 'drop_received';
+
+interface ActivePlaySession {
+  uid: string;
+  tabId: string;
+  boothId: string;
+  sessionId: string;
+  stage: SessionStage;
+  startedAt: number;
+  lastBrowserPingAt: number;
+  moveStartedAt: number | null;
+  dropEndsAt: number | null;
+}
+
+const VALID_COMMANDS = new Set<PlayCommand>([
+  'START',
+  'RIGHT_ON',
+  'RIGHT_OFF',
+  'BACK_ON',
+  'BACK_OFF',
+  'STOP',
+]);
+
+// ============================================================
+// SERVER MQTT STATE
+// ============================================================
+let mqttClient: MqttClient | null = null;
+let brokerState: BrokerState = CREDENTIALS_CONFIGURED ? 'disconnected' : 'unconfigured';
+let brokerError: string | null = null;
+let esp32Status: Esp32Status = 'OFFLINE';
+let lastStatusText: string | null = null;
+let lastStatusAt: number | null = null;
+let lastCommandSent: string | null = null;
+let lastCommandAt: number | null = null;
+
+let activeSession: ActivePlaySession | null = null;
+let heartbeatTimer: NodeJS.Timeout | null = null;
+let browserWatchdogTimer: NodeJS.Timeout | null = null;
+let moveCutoffTimer: NodeJS.Timeout | null = null;
+let dropEndTimer: NodeJS.Timeout | null = null;
+
+const sseClients = new Set<Response>();
+
+function buildPublicStatus() {
+  return {
+    brokerState,
+    brokerError,
+    credentialsConfigured: CREDENTIALS_CONFIGURED,
+    esp32Status,
+    lastStatusText,
+    lastStatusAt,
+    lastCommandSent,
+    lastCommandAt,
+    controlTopic: MQTT_CONTROL_TOPIC,
+    statusTopic: MQTT_STATUS_TOPIC,
+    simulationMode: true,
+    latencyText: '測定不可',
+    sessionActive: activeSession !== null,
+    activeBoothId: activeSession?.boothId || null,
+    activeStage: activeSession?.stage || 'idle',
+    activeDropEndsAt: activeSession?.dropEndsAt ?? null,
+    updatedAt: Date.now(),
+  };
+}
+
+function broadcastStatus() {
+  const payload = `data: ${JSON.stringify(buildPublicStatus())}\n\n`;
+  for (const res of sseClients) {
+    try {
+      res.write(payload);
+    } catch {
+      sseClients.delete(res);
+    }
+  }
+}
+
+function clearSessionTimers() {
+  if (heartbeatTimer) {
+    clearInterval(heartbeatTimer);
+    heartbeatTimer = null;
+  }
+  if (browserWatchdogTimer) {
+    clearInterval(browserWatchdogTimer);
+    browserWatchdogTimer = null;
+  }
+  if (moveCutoffTimer) {
+    clearTimeout(moveCutoffTimer);
+    moveCutoffTimer = null;
+  }
+  if (dropEndTimer) {
+    clearTimeout(dropEndTimer);
+    dropEndTimer = null;
+  }
+}
+
+function scheduleDropAutoEnd() {
+  if (!activeSession) return;
+  if (dropEndTimer) {
+    clearTimeout(dropEndTimer);
+    dropEndTimer = null;
+  }
+  activeSession.dropEndsAt = Date.now() + DROP_AUTO_END_MS;
+  dropEndTimer = setTimeout(() => {
+    publishPlaintext('STOP');
+    clearSessionTimers();
+    activeSession = null;
+    broadcastStatus();
+  }, DROP_AUTO_END_MS);
+}
+
+function publishPlaintext(cmd: string): boolean {
+  if (!mqttClient || !mqttClient.connected || brokerState !== 'connected') {
+    return false;
+  }
+  // QoS 0, Retain false, never buffered for stale replay
+  mqttClient.publish(MQTT_CONTROL_TOPIC, cmd, { qos: 0, retain: false });
+  if (cmd !== 'HEARTBEAT') {
+    lastCommandSent = cmd;
+    lastCommandAt = Date.now();
+  }
+  return true;
+}
+
+function stopHeartbeatLoop() {
+  if (heartbeatTimer) {
+    clearInterval(heartbeatTimer);
+    heartbeatTimer = null;
+  }
+}
+
+function abortActiveSession(reason: string, sendStop = true) {
+  const hadSession = activeSession !== null;
+  clearSessionTimers();
+  activeSession = null;
+  if (sendStop && mqttClient?.connected) {
+    publishPlaintext('STOP');
+  }
+  if (hadSession) {
+    brokerError = reason || null;
+  }
+  broadcastStatus();
+}
+
+function startHeartbeatLoop() {
+  stopHeartbeatLoop();
+  heartbeatTimer = setInterval(() => {
+    if (!activeSession || !mqttClient?.connected || brokerState !== 'connected') {
+      stopHeartbeatLoop();
+      return;
+    }
+    const s = activeSession.stage;
+    if (s === 'started' || s === 'right_moving' || s === 'right_done' || s === 'back_moving') {
+      publishPlaintext('HEARTBEAT');
+    } else {
+      stopHeartbeatLoop();
+    }
+  }, HEARTBEAT_INTERVAL_MS);
+}
+
+function startBrowserWatchdog() {
+  if (browserWatchdogTimer) clearInterval(browserWatchdogTimer);
+  browserWatchdogTimer = setInterval(() => {
+    if (!activeSession) {
+      if (browserWatchdogTimer) {
+        clearInterval(browserWatchdogTimer);
+        browserWatchdogTimer = null;
+      }
+      return;
+    }
+    const s = activeSession.stage;
+    const requiresPing =
+      s === 'started' || s === 'right_moving' || s === 'right_done' || s === 'back_moving';
+    if (requiresPing && Date.now() - activeSession.lastBrowserPingAt > BROWSER_KEEPALIVE_TIMEOUT_MS) {
+      abortActiveSession('ブラウザからの通信が途絶えたため、HEARTBEATを停止しSTOPを送信しました。', true);
+    }
+  }, 150);
+}
+
+function connectServerMqtt() {
+  if (!CREDENTIALS_CONFIGURED) {
+    brokerState = 'unconfigured';
+    brokerError = 'サーバー側Secrets（MQTT_USERNAME / MQTT_PASSWORD）が未設定です。';
+    broadcastStatus();
+    return;
+  }
+
+  if (mqttClient) {
+    try {
+      mqttClient.end(true);
+    } catch {
+      // ignore teardown error
+    }
+    mqttClient = null;
+  }
+
+  brokerState = 'connecting';
+  brokerError = null;
+  broadcastStatus();
+
+  const clientId = `lucky_srv_${Math.random().toString(16).slice(2, 10)}`;
+  const client = mqtt.connect(MQTT_URL, {
+    clientId,
+    username: MQTT_USERNAME,
+    password: MQTT_PASSWORD,
+    clean: true,
+    queueQoSZero: false, // Never buffer/replay stale control signals
+    reconnectPeriod: 3000,
+    connectTimeout: 8000,
+    keepalive: 15,
+    rejectUnauthorized: true,
+  });
+
+  client.on('connect', () => {
+    brokerState = 'connected';
+    brokerError = null;
+    // Never auto-resume any previous play session on reconnect
+    if (activeSession) {
+      abortActiveSession('再接続時は自動でプレイを再開しません。', false);
+    }
+    client.subscribe(MQTT_STATUS_TOPIC, { qos: 0 }, (err) => {
+      if (err) {
+        brokerError = `状態トピック購読エラー: ${err.message}`;
+      }
+      broadcastStatus();
+    });
+  });
+
+  client.on('message', (topic, message) => {
+    if (topic !== MQTT_STATUS_TOPIC) return;
+    const text = message.toString('utf8').trim();
+    lastStatusText = text;
+    lastStatusAt = Date.now();
+
+    if (text === 'ONLINE') {
+      esp32Status = 'ONLINE';
+    } else if (text === 'OFFLINE') {
+      esp32Status = 'OFFLINE';
+      if (activeSession) {
+        abortActiveSession('ESP32がOFFLINEになったためプレイを中断しました。', false);
+        return;
+      }
+    } else if (text === 'DROP_SENT_SIMULATION') {
+      esp32Status = 'DROP_SENT_SIMULATION';
+      if (activeSession && activeSession.stage === 'awaiting_drop') {
+        activeSession.stage = 'drop_received';
+        stopHeartbeatLoop();
+        // Keep the 8-second post-BACK_OFF countdown running (do not cut short to 600ms)
+        if (!dropEndTimer) {
+          scheduleDropAutoEnd();
+        }
+        broadcastStatus();
+        return;
+      }
+    }
+
+    broadcastStatus();
+  });
+
+  client.on('error', (err) => {
+    brokerState = 'error';
+    brokerError = err.message || 'MQTT接続エラー';
+    esp32Status = 'OFFLINE';
+    abortActiveSession('MQTTエラーによりプレイを中断しました。', false);
+  });
+
+  client.on('close', () => {
+    if (brokerState !== 'error') {
+      brokerState = 'disconnected';
+    }
+    esp32Status = 'OFFLINE';
+    abortActiveSession('MQTT接続が切断されたためプレイを中断しました。', false);
+  });
+
+  client.on('offline', () => {
+    brokerState = 'disconnected';
+    esp32Status = 'OFFLINE';
+    abortActiveSession('MQTTブローカーがオフラインです。', false);
+  });
+
+  mqttClient = client;
+}
+
+// ============================================================
+// AUTH & PERMISSION HELPERS (No IAM needed!)
+// ============================================================
+async function verifyCaller(req: Request): Promise<{ decoded: DecodedIdToken; idToken: string } | null> {
+  const header = req.headers.authorization || '';
+  if (!header.startsWith('Bearer ')) return null;
+  const idToken = header.slice('Bearer '.length).trim();
+  if (!idToken) return null;
+  try {
+    const decoded = await adminAuth.verifyIdToken(idToken);
+    return { decoded, idToken };
+  } catch {
+    return null;
+  }
+}
+
+async function fetchFirestoreDoc(docPath: string, idToken: string): Promise<Record<string, unknown> | null> {
+  const dbId = firebaseConfig.firestoreDatabaseId || '(default)';
+  const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(firebaseConfig.projectId)}/databases/${encodeURIComponent(dbId)}/documents/${docPath}`;
+  try {
+    const res = await fetch(url, {
+      headers: { Authorization: `Bearer ${idToken}` },
+    });
+    if (!res.ok) return null;
+    const json = (await res.json()) as { fields?: Record<string, Record<string, unknown>> };
+    return json.fields || null;
+  } catch {
+    return null;
+  }
+}
+
+function getStringField(fields: Record<string, unknown> | null, name: string): string | null {
+  if (!fields || !fields[name]) return null;
+  const f = fields[name] as { stringValue?: string; nullValue?: unknown };
+  return typeof f.stringValue === 'string' ? f.stringValue : null;
+}
+
+function getNumberField(fields: Record<string, unknown> | null, name: string): number | null {
+  if (!fields || !fields[name]) return null;
+  const f = fields[name] as { integerValue?: string | number; doubleValue?: number };
+  if (typeof f.doubleValue === 'number') return f.doubleValue;
+  if (typeof f.integerValue === 'number') return f.integerValue;
+  if (typeof f.integerValue === 'string') {
+    const parsed = Number(f.integerValue);
+    return Number.isNaN(parsed) ? null : parsed;
+  }
+  return null;
+}
+
+function getBoolField(fields: Record<string, unknown> | null, name: string): boolean | null {
+  if (!fields || !fields[name]) return null;
+  const f = fields[name] as { booleanValue?: boolean };
+  return typeof f.booleanValue === 'boolean' ? f.booleanValue : null;
+}
+
+async function checkIsAdmin(decoded: DecodedIdToken, idToken: string): Promise<boolean> {
+  if (decoded.email === BOOTSTRAP_ADMIN_EMAIL && decoded.email_verified === true) {
+    return true;
+  }
+  const doc = await fetchFirestoreDoc(`admins/${encodeURIComponent(decoded.uid)}`, idToken);
+  return doc !== null;
+}
+
+async function verifyBoothPlayPermission(
+  boothId: string,
+  decoded: DecodedIdToken,
+  idToken: string,
+  opts?: {
+    requireCoinCheck?: boolean;
+    sessionId?: string;
+    historyId?: string;
+    txId?: string;
+  }
+): Promise<{ allowed: boolean; isAdmin: boolean; reason?: string }> {
+  const isAdmin = await checkIsAdmin(decoded, idToken);
+  const safeBoothId = boothId.replace(/[^a-zA-Z0-9_-]/g, '');
+  if (!safeBoothId) {
+    return { allowed: false, isAdmin, reason: 'ブースIDが不正です。' };
+  }
+  const fields = await fetchFirestoreDoc(`booths/${encodeURIComponent(safeBoothId)}`, idToken);
+  if (!fields) {
+    return { allowed: false, isAdmin, reason: 'ブース情報を確認できませんでした。' };
+  }
+
+  const currentPlayerId = getStringField(fields, 'currentPlayerId');
+  const currentSessionId = getStringField(fields, 'currentSessionId');
+  const boothStatus = getStringField(fields, 'status');
+  const emergencyStopped = getBoolField(fields, 'emergencyStopped') === true;
+  const turnExpiresAt = getNumberField(fields, 'turnExpiresAt');
+  const priceCoins = getNumberField(fields, 'priceCoins') ?? 0;
+
+  // Admin can always issue STOP regardless of lock
+  if (isAdmin && !opts?.requireCoinCheck) {
+    return { allowed: true, isAdmin: true };
+  }
+
+  if (boothStatus !== 'active' || emergencyStopped) {
+    return { allowed: false, isAdmin, reason: 'ブースが停止中または緊急停止中です。' };
+  }
+  if (currentPlayerId !== decoded.uid) {
+    return { allowed: false, isAdmin, reason: '現在のプレイ操作権限がありません。' };
+  }
+  if (turnExpiresAt !== null && turnExpiresAt < Date.now()) {
+    return { allowed: false, isAdmin, reason: 'プレイ有効期限が切れています。' };
+  }
+
+  // Server-side coin consumption verification on START
+  if (opts?.requireCoinCheck) {
+    if (opts.sessionId && currentSessionId && currentSessionId !== opts.sessionId) {
+      return { allowed: false, isAdmin, reason: 'セッションIDが一致しません。' };
+    }
+    if (priceCoins > 0) {
+      const safeHistoryId = (opts.historyId || '').replace(/[^a-zA-Z0-9_-]/g, '');
+      const safeTxId = (opts.txId || '').replace(/[^a-zA-Z0-9_-]/g, '');
+      if (!safeHistoryId || !safeTxId) {
+        return { allowed: false, isAdmin, reason: 'コイン消費記録IDが不足しています。' };
+      }
+      if (usedTxIds.has(safeTxId)) {
+        return { allowed: false, isAdmin, reason: 'このコイン消費記録は既に使用済みです。' };
+      }
+
+      const [histFields, txFields] = await Promise.all([
+        fetchFirestoreDoc(`playHistory/${encodeURIComponent(safeHistoryId)}`, idToken),
+        fetchFirestoreDoc(`coinHistory/${encodeURIComponent(safeTxId)}`, idToken),
+      ]);
+
+      if (!histFields || !txFields) {
+        return { allowed: false, isAdmin, reason: 'プレイ履歴またはコイン消費記録を確認できませんでした。' };
+      }
+
+      const histUid = getStringField(histFields, 'uid');
+      const histBoothId = getStringField(histFields, 'boothId');
+      const histSessionId = getStringField(histFields, 'sessionId');
+      const histResult = getStringField(histFields, 'result');
+      const histCost = getNumberField(histFields, 'costCoins') ?? 0;
+
+      if (
+        histUid !== decoded.uid ||
+        histBoothId !== safeBoothId ||
+        histSessionId !== opts.sessionId ||
+        histResult !== 'playing' ||
+        histCost < priceCoins
+      ) {
+        return { allowed: false, isAdmin, reason: 'プレイ記録の整合性検証に失敗しました。' };
+      }
+
+      const txUid = getStringField(txFields, 'uid');
+      const txBoothId = getStringField(txFields, 'boothId');
+      const txType = getStringField(txFields, 'type');
+      const txAmount = getNumberField(txFields, 'amount') ?? 0;
+
+      if (
+        txUid !== decoded.uid ||
+        txBoothId !== safeBoothId ||
+        txType !== 'consume' ||
+        txAmount !== -priceCoins
+      ) {
+        return { allowed: false, isAdmin, reason: 'コイン消費額のサーバー検証に失敗しました。' };
+      }
+
+      usedTxIds.add(safeTxId);
+      if (usedTxIds.size > 500) {
+        const oldest = usedTxIds.values().next().value;
+        if (oldest) usedTxIds.delete(oldest);
+      }
+    }
+  }
+
+  return { allowed: true, isAdmin };
+}
+
+// ============================================================
+// EXPRESS SERVER
+// ============================================================
+async function startServer() {
+  const app = express();
+  app.use(express.json({ limit: '16kb' }));
+
+  // Public non-PII SSE stream for live MQTT/ESP32 status
+  app.get('/api/mqtt/stream', (req: Request, res: Response) => {
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+    sseClients.add(res);
+    res.write(`data: ${JSON.stringify(buildPublicStatus())}\n\n`);
+
+    const ping = setInterval(() => {
+      try {
+        res.write(': keepalive\n\n');
+      } catch {
+        clearInterval(ping);
+      }
+    }, 15_000);
+
+    req.on('close', () => {
+      clearInterval(ping);
+      sseClients.delete(res);
+    });
+  });
+
+  app.get('/api/mqtt/status', (_req: Request, res: Response) => {
+    res.json(buildPublicStatus());
+  });
+
+  // Trigger manual reconnect (never resumes play)
+  app.post('/api/mqtt/reconnect', async (req: Request, res: Response) => {
+    const authResult = await verifyCaller(req);
+    if (!authResult) {
+      res.status(401).json({ error: 'ログインが必要です。' });
+      return;
+    }
+    if (!CREDENTIALS_CONFIGURED) {
+      res.status(503).json({
+        error: 'サーバー側Secrets（MQTT_USERNAME / MQTT_PASSWORD）が未設定です。',
+      });
+      return;
+    }
+    connectServerMqtt();
+    res.json(buildPublicStatus());
+  });
+
+  // Browser keepalive ping during active play (prevents orphaned HEARTBEATs)
+  app.post('/api/mqtt/keepalive', async (req: Request, res: Response) => {
+    const authResult = await verifyCaller(req);
+    if (!authResult) {
+      res.status(401).json({ error: '認証が必要です。' });
+      return;
+    }
+    const body = (req.body || {}) as { tabId?: unknown };
+    const tabId = typeof body.tabId === 'string' ? body.tabId.trim() : '';
+    if (!activeSession || activeSession.uid !== authResult.decoded.uid) {
+      res.status(409).json({ error: '有効なプレイセッションがありません。' });
+      return;
+    }
+    if (activeSession.tabId && activeSession.tabId !== tabId) {
+      res.status(409).json({ error: '別タブまたは別端末でプレイ中です。' });
+      return;
+    }
+    activeSession.lastBrowserPingAt = Date.now();
+    res.json({ ok: true, stage: activeSession.stage });
+  });
+
+  // Authenticated plaintext MQTT command endpoint
+  app.post('/api/mqtt/command', async (req: Request, res: Response) => {
+    const authResult = await verifyCaller(req);
+    if (!authResult) {
+      res.status(401).json({ error: 'ログインが必要です。' });
+      return;
+    }
+
+    const body = req.body as {
+      boothId?: unknown;
+      sessionId?: unknown;
+      tabId?: unknown;
+      historyId?: unknown;
+      txId?: unknown;
+      cmd?: unknown;
+    };
+    const boothId = typeof body.boothId === 'string' ? body.boothId.trim() : '';
+    const sessionId = typeof body.sessionId === 'string' ? body.sessionId.trim() : '';
+    const tabId = typeof body.tabId === 'string' ? body.tabId.trim() : '';
+    const historyId = typeof body.historyId === 'string' ? body.historyId.trim() : '';
+    const txId = typeof body.txId === 'string' ? body.txId.trim() : '';
+    const cmd = typeof body.cmd === 'string' ? (body.cmd.trim() as PlayCommand) : ('' as PlayCommand);
+
+    if (!boothId || !VALID_COMMANDS.has(cmd)) {
+      res.status(400).json({ error: '不正なコマンドです。' });
+      return;
+    }
+
+    const perm = await verifyBoothPlayPermission(boothId, authResult.decoded, authResult.idToken, {
+      requireCoinCheck: cmd === 'START',
+      sessionId,
+      historyId,
+      txId,
+    });
+    if (!perm.allowed) {
+      res.status(403).json({ error: perm.reason || '操作権限がありません。' });
+      return;
+    }
+
+    if (brokerState !== 'connected' || !mqttClient?.connected) {
+      res.status(503).json({ error: 'MQTTブローカーに接続されていません。' });
+      return;
+    }
+
+    // STOP is always allowed for admin, or for the owning tab/user when safe
+    if (cmd === 'STOP') {
+      if (
+        !perm.isAdmin &&
+        activeSession &&
+        (activeSession.uid !== authResult.decoded.uid ||
+          (activeSession.tabId && tabId && activeSession.tabId !== tabId))
+      ) {
+        res.status(409).json({ error: '別タブまたは別端末のプレイを終了できません。' });
+        return;
+      }
+      const ok = publishPlaintext('STOP');
+      clearSessionTimers();
+      activeSession = null;
+      broadcastStatus();
+      res.json({ ok, cmd: 'STOP', status: buildPublicStatus() });
+      return;
+    }
+
+    // Require ESP32 to be ONLINE (or simulation ready) for non-STOP commands
+    if (esp32Status === 'OFFLINE') {
+      res.status(503).json({ error: 'ESP32がOFFLINEのため操作できません。' });
+      return;
+    }
+
+    const now = Date.now();
+
+    if (cmd === 'START') {
+      if (activeSession) {
+        res.status(409).json({
+          error:
+            activeSession.uid === authResult.decoded.uid
+              ? '別端末または別タブで既にプレイ中です。'
+              : '他のプレイヤーが操作中です。',
+        });
+        return;
+      }
+      if (!tabId) {
+        res.status(400).json({ error: 'タブ識別子が不足しています。' });
+        return;
+      }
+      clearSessionTimers();
+      activeSession = {
+        uid: authResult.decoded.uid,
+        tabId,
+        boothId,
+        sessionId: sessionId || `sess_${now}`,
+        stage: 'started',
+        startedAt: now,
+        lastBrowserPingAt: now,
+        moveStartedAt: null,
+        dropEndsAt: null,
+      };
+      const ok = publishPlaintext('START');
+      if (!ok) {
+        activeSession = null;
+        res.status(503).json({ error: 'START信号の送信に失敗しました。' });
+        return;
+      }
+      startHeartbeatLoop();
+      startBrowserWatchdog();
+      broadcastStatus();
+      res.json({ ok: true, cmd: 'START', status: buildPublicStatus() });
+      return;
+    }
+
+    // Enforce active session ownership, tab identity, and strict play sequence
+    if (!activeSession || activeSession.uid !== authResult.decoded.uid) {
+      res.status(409).json({ error: '先にSTARTでプレイを開始してください。' });
+      return;
+    }
+    if (activeSession.tabId && activeSession.tabId !== tabId) {
+      res.status(409).json({ error: '別端末または別タブからの操作は禁止されています。' });
+      return;
+    }
+    if (activeSession.boothId !== boothId) {
+      res.status(409).json({ error: '別のブースでプレイ中です。' });
+      return;
+    }
+    activeSession.lastBrowserPingAt = now;
+
+    if (cmd === 'RIGHT_ON') {
+      if (activeSession.stage !== 'started') {
+        res.status(409).json({ error: '現在の状態ではRIGHT_ONを送信できません。' });
+        return;
+      }
+      activeSession.stage = 'right_moving';
+      activeSession.moveStartedAt = now;
+      publishPlaintext('RIGHT_ON');
+      if (moveCutoffTimer) clearTimeout(moveCutoffTimer);
+      moveCutoffTimer = setTimeout(() => {
+        if (activeSession && activeSession.stage === 'right_moving') {
+          publishPlaintext('RIGHT_OFF');
+          activeSession.stage = 'right_done';
+          activeSession.moveStartedAt = null;
+          broadcastStatus();
+        }
+      }, MAX_MOVE_DURATION_MS);
+    } else if (cmd === 'RIGHT_OFF') {
+      if (activeSession.stage !== 'right_moving') {
+        res.status(409).json({ error: '現在の状態ではRIGHT_OFFを送信できません。' });
+        return;
+      }
+      if (moveCutoffTimer) {
+        clearTimeout(moveCutoffTimer);
+        moveCutoffTimer = null;
+      }
+      publishPlaintext('RIGHT_OFF');
+      activeSession.stage = 'right_done';
+      activeSession.moveStartedAt = null;
+    } else if (cmd === 'BACK_ON') {
+      if (activeSession.stage !== 'right_done') {
+        res.status(409).json({ error: '右移動完了後にBACK_ONを送信してください。' });
+        return;
+      }
+      activeSession.stage = 'back_moving';
+      activeSession.moveStartedAt = now;
+      publishPlaintext('BACK_ON');
+      if (moveCutoffTimer) clearTimeout(moveCutoffTimer);
+      moveCutoffTimer = setTimeout(() => {
+        if (activeSession && activeSession.stage === 'back_moving') {
+          publishPlaintext('BACK_OFF');
+          stopHeartbeatLoop();
+          activeSession.stage = 'awaiting_drop';
+          activeSession.moveStartedAt = null;
+          scheduleDropAutoEnd();
+          broadcastStatus();
+        }
+      }, MAX_MOVE_DURATION_MS);
+    } else if (cmd === 'BACK_OFF') {
+      if (activeSession.stage !== 'back_moving') {
+        res.status(409).json({ error: '現在の状態ではBACK_OFFを送信できません。' });
+        return;
+      }
+      if (moveCutoffTimer) {
+        clearTimeout(moveCutoffTimer);
+        moveCutoffTimer = null;
+      }
+      publishPlaintext('BACK_OFF');
+      // Stop HEARTBEAT right after BACK_OFF as specified, and auto-end after 8 seconds
+      stopHeartbeatLoop();
+      activeSession.stage = 'awaiting_drop';
+      activeSession.moveStartedAt = null;
+      scheduleDropAutoEnd();
+    }
+
+    broadcastStatus();
+    res.json({ ok: true, cmd, status: buildPublicStatus() });
+  });
+
+  // ============================================================
+  // WEBRTC SERVER SIGNALING & AUTHENTICATION
+  // ============================================================
+
+  // Public non-PII camera online status summary (no UIDs, no SDP, no secrets)
+  app.get('/api/webrtc/statuses', (_req: Request, res: Response) => {
+    const summary: Record<string, { cameraOnline: boolean; viewerCount: number; lastSeenAt: number | null }> = {};
+    for (const [boothId, room] of webrtcRooms.entries()) {
+      summary[boothId] = {
+        cameraOnline: room.publisher !== null,
+        viewerCount: room.viewers.size,
+        lastSeenAt: room.lastPublisherSeenAt,
+      };
+    }
+    res.json({ booths: summary, updatedAt: Date.now() });
+  });
+
+  // Authenticated ICE server lookup (STUN default + optional server-side TURN)
+  app.get('/api/webrtc/ice-servers', async (req: Request, res: Response) => {
+    const authResult = await verifyCaller(req);
+    if (!authResult) {
+      res.status(401).json({ error: 'ログインが必要です。' });
+      return;
+    }
+    res.json({ iceServers: buildIceServers() });
+  });
+
+  // Issue short-lived single-use SSE signaling ticket (admin verified for publisher!)
+  app.post('/api/webrtc/ticket', async (req: Request, res: Response) => {
+    const authResult = await verifyCaller(req);
+    if (!authResult) {
+      res.status(401).json({ error: '映像接続にはログインが必要です。' });
+      return;
+    }
+    const body = (req.body || {}) as { boothId?: unknown; role?: unknown; extraStun?: unknown };
+    const boothId = sanitizeBoothId(body.boothId);
+    const role = body.role === 'publisher' || body.role === 'viewer' ? body.role : null;
+    const extraStun = typeof body.extraStun === 'string' ? body.extraStun : undefined;
+
+    if (!boothId || !role) {
+      res.status(400).json({ error: 'boothId または role が不正です。' });
+      return;
+    }
+
+    if (role === 'publisher') {
+      const isAdminUser = await checkIsAdmin(authResult.decoded, authResult.idToken);
+      if (!isAdminUser) {
+        res.status(403).json({ error: 'カメラ配信権限は管理者のみ許可されています。' });
+        return;
+      }
+    }
+
+    const ticket = crypto.randomBytes(24).toString('hex');
+    const clientKey = `${role === 'publisher' ? 'pub' : 'view'}_${crypto.randomBytes(8).toString('hex')}`;
+    webrtcTickets.set(ticket, {
+      uid: authResult.decoded.uid,
+      boothId,
+      role,
+      clientKey,
+      expiresAt: Date.now() + WEBRTC_TICKET_TTL_MS,
+    });
+
+    res.json({
+      ticket,
+      clientKey,
+      boothId,
+      role,
+      iceServers: buildIceServers(extraStun),
+    });
+  });
+
+  // Single-use ticket SSE signaling channel
+  app.get('/api/webrtc/stream', (req: Request, res: Response) => {
+    const rawTicket = typeof req.query.ticket === 'string' ? req.query.ticket.trim() : '';
+    if (!rawTicket) {
+      res.status(401).json({ error: 'シグナリングチケットが必要です。' });
+      return;
+    }
+    const ticket = webrtcTickets.get(rawTicket);
+    if (!ticket || ticket.expiresAt <= Date.now()) {
+      webrtcTickets.delete(rawTicket);
+      res.status(401).json({ error: 'チケットが無効または期限切れです。' });
+      return;
+    }
+    // Single-use consumption
+    webrtcTickets.delete(rawTicket);
+
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    const room = getOrCreateRoom(ticket.boothId);
+    const now = Date.now();
+    const client: WebRtcStreamClient = {
+      uid: ticket.uid,
+      clientKey: ticket.clientKey,
+      res,
+      lastSeenAt: now,
+    };
+
+    const ping = setInterval(() => {
+      try {
+        res.write(': keepalive\n\n');
+      } catch {
+        clearInterval(ping);
+      }
+    }, 10_000);
+
+    if (ticket.role === 'publisher') {
+      // Replace any previous stale publisher on this booth
+      if (room.publisher) {
+        try {
+          sendSseEvent(room.publisher.res, { type: 'replaced', boothId: room.boothId });
+          room.publisher.res.end();
+        } catch {
+          // ignore
+        }
+      }
+      room.publisher = client;
+      room.lastPublisherSeenAt = now;
+
+      sendSseEvent(res, {
+        type: 'ready',
+        role: 'publisher',
+        boothId: room.boothId,
+        clientKey: ticket.clientKey,
+        viewerKeys: Array.from(room.viewers.keys()),
+      });
+      notifyRoomCameraStatus(room);
+
+      req.on('close', () => {
+        clearInterval(ping);
+        teardownPublisher(
+          room,
+          'カメラ配信が切断されたため、安全のためSTOPを送信しプレイを中断しました。',
+          ticket.clientKey
+        );
+      });
+    } else {
+      room.viewers.set(ticket.clientKey, client);
+      sendSseEvent(res, {
+        type: 'ready',
+        role: 'viewer',
+        boothId: room.boothId,
+        clientKey: ticket.clientKey,
+        cameraOnline: room.publisher !== null,
+        viewerCount: room.viewers.size,
+      });
+
+      if (room.publisher) {
+        sendSseEvent(room.publisher.res, {
+          type: 'viewer_joined',
+          boothId: room.boothId,
+          viewerKey: ticket.clientKey,
+          viewerCount: room.viewers.size,
+        });
+      }
+
+      req.on('close', () => {
+        clearInterval(ping);
+        room.viewers.delete(ticket.clientKey);
+        if (room.publisher) {
+          sendSseEvent(room.publisher.res, {
+            type: 'viewer_left',
+            boothId: room.boothId,
+            viewerKey: ticket.clientKey,
+            viewerCount: room.viewers.size,
+          });
+        }
+      });
+    }
+  });
+
+  // Relay SDP Offer/Answer, ICE candidates, and publisher heartbeat
+  app.post('/api/webrtc/signal', async (req: Request, res: Response) => {
+    const authResult = await verifyCaller(req);
+    if (!authResult) {
+      res.status(401).json({ error: '認証が必要です。' });
+      return;
+    }
+
+    const body = (req.body || {}) as {
+      boothId?: unknown;
+      role?: unknown;
+      clientKey?: unknown;
+      toKey?: unknown;
+      type?: unknown;
+      sdp?: unknown;
+      candidate?: unknown;
+    };
+
+    const boothId = sanitizeBoothId(body.boothId);
+    const role = body.role === 'publisher' || body.role === 'viewer' ? body.role : null;
+    const clientKey = typeof body.clientKey === 'string' ? body.clientKey.trim() : '';
+    const toKey = typeof body.toKey === 'string' ? body.toKey.trim() : '';
+    const msgType = typeof body.type === 'string' ? body.type.trim() : '';
+
+    if (!boothId || !role || !clientKey) {
+      res.status(400).json({ error: 'シグナリングパラメータが不足しています。' });
+      return;
+    }
+
+    const room = webrtcRooms.get(boothId);
+    if (!room) {
+      res.status(404).json({ error: '対象ブースのシグナリングルームがありません。' });
+      return;
+    }
+
+    if (role === 'publisher') {
+      const isAdminUser = await checkIsAdmin(authResult.decoded, authResult.idToken);
+      if (!isAdminUser) {
+        res.status(403).json({ error: 'カメラ配信権限がありません。' });
+        return;
+      }
+      if (!room.publisher || room.publisher.uid !== authResult.decoded.uid || room.publisher.clientKey !== clientKey) {
+        res.status(409).json({ error: '配信セッションが一致しません。' });
+        return;
+      }
+      const now = Date.now();
+      room.publisher.lastSeenAt = now;
+      room.lastPublisherSeenAt = now;
+
+      if (msgType === 'heartbeat') {
+        res.json({ ok: true, viewerCount: room.viewers.size });
+        return;
+      }
+
+      const targetViewer = room.viewers.get(toKey);
+      if (!targetViewer) {
+        res.status(404).json({ error: '視聴者が既に切断されています。' });
+        return;
+      }
+
+      if (msgType === 'answer' && typeof body.sdp === 'string' && body.sdp.length <= 32_768) {
+        sendSseEvent(targetViewer.res, {
+          type: 'answer',
+          boothId,
+          fromKey: clientKey,
+          sdp: body.sdp,
+        });
+        res.json({ ok: true });
+        return;
+      }
+
+      if (msgType === 'ice' && typeof body.candidate === 'string' && body.candidate.length <= 4_096) {
+        sendSseEvent(targetViewer.res, {
+          type: 'ice',
+          boothId,
+          fromKey: clientKey,
+          candidate: body.candidate,
+        });
+        res.json({ ok: true });
+        return;
+      }
+
+      res.status(400).json({ error: '不正な配信シグナルです。' });
+      return;
+    }
+
+    // Viewer role
+    const viewer = room.viewers.get(clientKey);
+    if (!viewer || viewer.uid !== authResult.decoded.uid) {
+      res.status(409).json({ error: '視聴セッションが一致しません。' });
+      return;
+    }
+    viewer.lastSeenAt = Date.now();
+
+    if (!room.publisher) {
+      res.status(503).json({ error: 'カメラは現在配信停止中です。' });
+      return;
+    }
+
+    if (msgType === 'offer' && typeof body.sdp === 'string' && body.sdp.length <= 32_768) {
+      sendSseEvent(room.publisher.res, {
+        type: 'offer',
+        boothId,
+        fromKey: clientKey,
+        sdp: body.sdp,
+      });
+      res.json({ ok: true });
+      return;
+    }
+
+    if (msgType === 'ice' && typeof body.candidate === 'string' && body.candidate.length <= 4_096) {
+      sendSseEvent(room.publisher.res, {
+        type: 'ice',
+        boothId,
+        fromKey: clientKey,
+        candidate: body.candidate,
+      });
+      res.json({ ok: true });
+      return;
+    }
+
+    res.status(400).json({ error: '不正な視聴シグナルです。' });
+  });
+
+  // Explicit admin stop publisher endpoint (closes stream & triggers safety STOP if active)
+  app.post('/api/webrtc/stop-publisher', async (req: Request, res: Response) => {
+    const authResult = await verifyCaller(req);
+    if (!authResult) {
+      res.status(401).json({ error: 'ログインが必要です。' });
+      return;
+    }
+    const isAdminUser = await checkIsAdmin(authResult.decoded, authResult.idToken);
+    if (!isAdminUser) {
+      res.status(403).json({ error: 'カメラ配信停止は管理者のみ許可されています。' });
+      return;
+    }
+    const body = (req.body || {}) as { boothId?: unknown; clientKey?: unknown };
+    const boothId = sanitizeBoothId(body.boothId);
+    const clientKey = typeof body.clientKey === 'string' ? body.clientKey.trim() : undefined;
+    if (!boothId) {
+      res.status(400).json({ error: 'boothIdが不正です。' });
+      return;
+    }
+    const room = webrtcRooms.get(boothId);
+    if (room) {
+      teardownPublisher(
+        room,
+        'カメラ配信が停止されたため、安全のためSTOPを送信しプレイを中断しました。',
+        clientKey
+      );
+    }
+    res.json({ ok: true });
+  });
+
+  // Connect to EMQX Cloud once server boots (only if Secrets configured)
+  connectServerMqtt();
+
+  // Vite dev middleware or static production build
+  const isProd = process.env.NODE_ENV === 'production';
+  if (!isProd) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(__dirname, 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  const port = Number(process.env.PORT || 3000);
+  app.listen(port, '0.0.0.0', () => {
+    console.log(`LUCKY ONLINE server listening on port ${port}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
+});
