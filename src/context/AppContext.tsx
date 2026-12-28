@@ -110,6 +110,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     if (hash === 'ranking') return 'ranking';
     if (hash === 'mypage') return 'mypage';
     if (hash === 'support') return 'support';
+    if (hash === 'terms') return 'terms';
+    if (hash === 'privacy') return 'privacy';
     return 'home';
   });
   const [selectedBoothId, setSelectedBoothId] = useState<string | null>(() => {

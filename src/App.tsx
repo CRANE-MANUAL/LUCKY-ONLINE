@@ -13,6 +13,7 @@ import { BottomNav } from './components/BottomNav';
 import { CameraPublisherView } from './components/CameraPublisherView';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { HomeAndBoothsView } from './components/HomeAndBoothsView';
+import { PrivacyView, TermsView } from './components/LegalViews';
 import { Logo } from './components/Logo';
 import { PlayView } from './components/PlayView';
 import { RankingView } from './components/RankingView';
@@ -153,13 +154,38 @@ function AppShell() {
         {route === 'notices' && <NoticesView />}
         {route === 'ranking' && <RankingView />}
         {route === 'support' && <SupportView />}
+        {route === 'terms' && <TermsView />}
+        {route === 'privacy' && <PrivacyView />}
         {route === 'admin' && <AdminView />}
         {route === 'win' && <WinView />}
         {route === 'login' && <LoginView />}
       </main>
 
-      <footer className="hidden md:block border-t border-white/10 py-6 text-center text-xs text-zinc-500">
-        © LUCKY ONLINE — 実機連動オンラインクレーンゲーム
+      <footer className="hidden md:block border-t border-white/10 py-6 text-center text-xs text-zinc-500 space-y-2">
+        <div className="flex items-center justify-center gap-5">
+          <button
+            type="button"
+            onClick={() => navigate('terms')}
+            className="hover:text-zinc-200 transition-colors"
+          >
+            利用規約
+          </button>
+          <button
+            type="button"
+            onClick={() => navigate('privacy')}
+            className="hover:text-zinc-200 transition-colors"
+          >
+            プライバシーポリシー
+          </button>
+          <button
+            type="button"
+            onClick={() => navigate('support')}
+            className="hover:text-zinc-200 transition-colors"
+          >
+            サポート
+          </button>
+        </div>
+        <p>© LUCKY ONLINE — 実機連動オンラインクレーンゲーム</p>
       </footer>
 
       <BottomNav />

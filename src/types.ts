@@ -18,6 +18,8 @@ export type RouteId =
   | 'notices'
   | 'ranking'
   | 'support'
+  | 'terms'
+  | 'privacy'
   | 'admin'
   | 'camera'
   | 'win'

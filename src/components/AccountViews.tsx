@@ -6,6 +6,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Coins,
+  FileText,
   Gamepad2,
   HelpCircle,
   History,
@@ -61,9 +62,28 @@ export function LoginView() {
           Googleでログイン / 新規登録
         </button>
 
-        <div className="border-t border-white/10 pt-4 text-xs text-zinc-400 leading-relaxed space-y-1.5">
+        <div className="border-t border-white/10 pt-4 text-xs text-zinc-400 leading-relaxed space-y-2">
           <p className="font-semibold text-zinc-200">未成年の方へ</p>
           <p>ゲームを始める前に保護者の許可を得てください。コインの付与・管理は管理者のみが行えます。</p>
+          <p className="pt-1 text-[11px] text-zinc-400">
+            ログインすることで、
+            <button
+              type="button"
+              onClick={() => navigate('terms')}
+              className="text-violet-300 hover:underline font-medium"
+            >
+              利用規約
+            </button>
+            および
+            <button
+              type="button"
+              onClick={() => navigate('privacy')}
+              className="text-violet-300 hover:underline font-medium"
+            >
+              プライバシーポリシー
+            </button>
+            に同意したものとみなされます。
+          </p>
         </div>
       </div>
     </div>
@@ -261,6 +281,8 @@ export function MyPageView() {
           ...(!isGuest && isBroadcaster ? [{ label: isAdmin ? 'カメラ配信画面（管理者用）' : 'カメラ配信画面', icon: Camera, action: () => navigate('camera') }] : []),
           ...(!isGuest && isAdmin ? [{ label: '管理者画面（ブース・景品・緊急停止）', icon: Settings, action: () => navigate('admin') }] : []),
           { label: 'サポート・遊び方', icon: HelpCircle, action: () => navigate('support') },
+          { label: '利用規約', icon: FileText, action: () => navigate('terms') },
+          { label: 'プライバシーポリシー', icon: ShieldCheck, action: () => navigate('privacy') },
         ].map((item) => {
           const Icon = item.icon;
           return (
@@ -653,6 +675,25 @@ export function SupportView() {
         >
           <User className="w-4 h-4" />
           マイページへ
+        </button>
+      </div>
+
+      <div className="flex flex-wrap items-center gap-x-5 gap-y-2 pt-2 border-t border-white/10 text-xs text-zinc-400">
+        <button
+          type="button"
+          onClick={() => navigate('terms')}
+          className="hover:text-violet-300 inline-flex items-center gap-1.5"
+        >
+          <FileText className="w-3.5 h-3.5" />
+          利用規約
+        </button>
+        <button
+          type="button"
+          onClick={() => navigate('privacy')}
+          className="hover:text-violet-300 inline-flex items-center gap-1.5"
+        >
+          <ShieldCheck className="w-3.5 h-3.5" />
+          プライバシーポリシー
         </button>
       </div>
     </div>
