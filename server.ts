@@ -208,6 +208,62 @@ const webrtcTickets = new Map<string, WebRtcTicket>();
 const webrtcRooms = new Map<string, WebRtcBoothRoom>();
 
 const MAX_VIEWERS_PER_BOOTH = 15;
+const GUEST_JUDGMENT_TTL_MS = 5 * 60 * 1000;
+
+interface GuestJudgmentRecord {
+  id: string;
+  uid: string;
+  displayName: string;
+  boothId: string;
+  boothCode: string;
+  boothName: string;
+  prizeId?: string;
+  prizeName: string;
+  sessionId: string;
+  costCoins: number;
+  rewardPoints: number;
+  status: 'pending' | 'won' | 'lost' | 'refunded';
+  createdAtMs: number;
+  expiresAtMs: number;
+}
+
+interface GuestPendingAward {
+  id: string;
+  type: 'win' | 'refund';
+  sessionId: string;
+  points?: number;
+  refundCoins?: number;
+  expiresAtMs: number;
+}
+
+const guestJudgments = new Map<string, GuestJudgmentRecord>();
+const guestPendingAwards = new Map<string, GuestPendingAward[]>();
+
+function pruneGuestJudgments(now = Date.now()) {
+  for (const [id, rec] of guestJudgments.entries()) {
+    if (rec.expiresAtMs <= now) {
+      guestJudgments.delete(id);
+    }
+  }
+  for (const [uid, awards] of guestPendingAwards.entries()) {
+    const alive = awards.filter((a) => a.expiresAtMs > now);
+    if (alive.length === 0) {
+      guestPendingAwards.delete(uid);
+    } else if (alive.length !== awards.length) {
+      guestPendingAwards.set(uid, alive);
+    }
+  }
+}
+
+setInterval(() => pruneGuestJudgments(), 30_000);
+
+function getPendingGuestJudgmentsForBooth(boothId: string): GuestJudgmentRecord[] {
+  const now = Date.now();
+  pruneGuestJudgments(now);
+  return Array.from(guestJudgments.values())
+    .filter((j) => j.boothId === boothId && j.status === 'pending' && j.expiresAtMs > now)
+    .sort((a, b) => a.createdAtMs - b.createdAtMs);
+}
 
 function sanitizeBoothId(raw: unknown): string {
   if (typeof raw !== 'string') return '';
@@ -647,13 +703,15 @@ async function resolveCallerOrGuest(
   return null;
 }
 
-async function fetchFirestoreDoc(docPath: string, idToken: string): Promise<Record<string, unknown> | null> {
+async function fetchFirestoreDoc(docPath: string, idToken?: string): Promise<Record<string, unknown> | null> {
   const dbId = firebaseConfig.firestoreDatabaseId || '(default)';
   const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(firebaseConfig.projectId)}/databases/${encodeURIComponent(dbId)}/documents/${docPath}`;
   try {
-    const res = await fetch(url, {
-      headers: { Authorization: `Bearer ${idToken}` },
-    });
+    const headers: Record<string, string> = {};
+    if (idToken) {
+      headers.Authorization = `Bearer ${idToken}`;
+    }
+    const res = await fetch(url, { headers });
     if (!res.ok) return null;
     const json = (await res.json()) as { fields?: Record<string, Record<string, unknown>> };
     return json.fields || null;
@@ -715,6 +773,7 @@ async function verifyBoothPlayPermission(
     sessionId?: string;
     historyId?: string;
     txId?: string;
+    prizeId?: string;
   }
 ): Promise<{ allowed: boolean; isAdmin: boolean; reason?: string }> {
   const isAdmin = await checkIsAdmin(decoded, idToken);
@@ -732,7 +791,8 @@ async function verifyBoothPlayPermission(
   const boothStatus = getStringField(fields, 'status');
   const emergencyStopped = getBoolField(fields, 'emergencyStopped') === true;
   const turnExpiresAt = getNumberField(fields, 'turnExpiresAt');
-  const priceCoins = getNumberField(fields, 'priceCoins') ?? 0;
+  const boothPrizeId = getStringField(fields, 'prizeId') || '';
+  const boothPriceCoins = getNumberField(fields, 'priceCoins') ?? 0;
 
   // Admin can always issue STOP regardless of lock
   if (isAdmin && !opts?.requireCoinCheck) {
@@ -749,12 +809,29 @@ async function verifyBoothPlayPermission(
     return { allowed: false, isAdmin, reason: 'プレイ有効期限が切れています。' };
   }
 
-  // Server-side coin consumption verification on START
+  // Server-side coin consumption verification on START (supports per-prize pricing)
   if (opts?.requireCoinCheck) {
     if (opts.sessionId && currentSessionId && currentSessionId !== opts.sessionId) {
       return { allowed: false, isAdmin, reason: 'セッションIDが一致しません。' };
     }
-    if (priceCoins > 0) {
+
+    let expectedPriceCoins = Math.max(0, Math.round(boothPriceCoins));
+    const safePrizeId = (opts.prizeId || '').replace(/[^a-zA-Z0-9_-]/g, '');
+    const lookupPrizeId = safePrizeId || boothPrizeId.replace(/[^a-zA-Z0-9_-]/g, '');
+    if (lookupPrizeId) {
+      const prizeFields = await fetchFirestoreDoc(`prizes/${encodeURIComponent(lookupPrizeId)}`, idToken);
+      if (prizeFields) {
+        const prizeBoothId = getStringField(prizeFields, 'boothId') || '';
+        const prizePriceCoins = getNumberField(prizeFields, 'priceCoins');
+        const belongsToBooth =
+          !prizeBoothId || prizeBoothId === safeBoothId || boothPrizeId === lookupPrizeId;
+        if (belongsToBooth && prizePriceCoins !== null && prizePriceCoins >= 0) {
+          expectedPriceCoins = Math.round(prizePriceCoins);
+        }
+      }
+    }
+
+    if (expectedPriceCoins > 0) {
       const safeHistoryId = (opts.historyId || '').replace(/[^a-zA-Z0-9_-]/g, '');
       const safeTxId = (opts.txId || '').replace(/[^a-zA-Z0-9_-]/g, '');
       if (!safeHistoryId || !safeTxId) {
@@ -764,10 +841,18 @@ async function verifyBoothPlayPermission(
         return { allowed: false, isAdmin, reason: 'このコイン消費記録は既に使用済みです。' };
       }
 
-      const [histFields, txFields] = await Promise.all([
-        fetchFirestoreDoc(`playHistory/${encodeURIComponent(safeHistoryId)}`, idToken),
-        fetchFirestoreDoc(`coinHistory/${encodeURIComponent(safeTxId)}`, idToken),
-      ]);
+      let histFields: Record<string, unknown> | null = null;
+      let txFields: Record<string, unknown> | null = null;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        [histFields, txFields] = await Promise.all([
+          fetchFirestoreDoc(`playHistory/${encodeURIComponent(safeHistoryId)}`, idToken),
+          fetchFirestoreDoc(`coinHistory/${encodeURIComponent(safeTxId)}`, idToken),
+        ]);
+        if (histFields && txFields) break;
+        if (attempt < 2) {
+          await new Promise((resolve) => setTimeout(resolve, 250));
+        }
+      }
 
       if (!histFields || !txFields) {
         return { allowed: false, isAdmin, reason: 'プレイ履歴またはコイン消費記録を確認できませんでした。' };
@@ -777,29 +862,48 @@ async function verifyBoothPlayPermission(
       const histBoothId = getStringField(histFields, 'boothId');
       const histSessionId = getStringField(histFields, 'sessionId');
       const histResult = getStringField(histFields, 'result');
-      const histCost = getNumberField(histFields, 'costCoins') ?? 0;
+      const histCost = Math.round(getNumberField(histFields, 'costCoins') ?? 0);
 
       if (
         histUid !== decoded.uid ||
         histBoothId !== safeBoothId ||
         histSessionId !== opts.sessionId ||
         histResult !== 'playing' ||
-        histCost < priceCoins
+        histCost !== expectedPriceCoins
       ) {
+        console.warn('playHistory integrity mismatch', {
+          boothId: safeBoothId,
+          prizeId: lookupPrizeId || null,
+          uidMatch: histUid === decoded.uid,
+          boothMatch: histBoothId === safeBoothId,
+          sessionMatch: histSessionId === opts.sessionId,
+          histResult,
+          histCost,
+          expectedPriceCoins,
+        });
         return { allowed: false, isAdmin, reason: 'プレイ記録の整合性検証に失敗しました。' };
       }
 
       const txUid = getStringField(txFields, 'uid');
       const txBoothId = getStringField(txFields, 'boothId');
       const txType = getStringField(txFields, 'type');
-      const txAmount = getNumberField(txFields, 'amount') ?? 0;
+      const txAmount = Math.round(getNumberField(txFields, 'amount') ?? 0);
 
       if (
         txUid !== decoded.uid ||
         txBoothId !== safeBoothId ||
         txType !== 'consume' ||
-        txAmount !== -priceCoins
+        txAmount !== -expectedPriceCoins
       ) {
+        console.warn('coinHistory integrity mismatch', {
+          boothId: safeBoothId,
+          prizeId: lookupPrizeId || null,
+          uidMatch: txUid === decoded.uid,
+          boothMatch: txBoothId === safeBoothId,
+          txType,
+          txAmount,
+          expectedPriceCoins,
+        });
         return { allowed: false, isAdmin, reason: 'コイン消費額のサーバー検証に失敗しました。' };
       }
 
@@ -844,6 +948,22 @@ async function startServer() {
   });
 
   app.use(express.json({ limit: '16kb' }));
+
+  const healthPayload = () => ({
+    ok: true,
+    status: 'ok',
+    service: 'lucky-online-server',
+    mqtt: brokerState,
+    esp32: esp32Status,
+    uptimeSec: Math.round(process.uptime()),
+    updatedAt: Date.now(),
+  });
+  app.get('/health', (_req: Request, res: Response) => {
+    res.json(healthPayload());
+  });
+  app.get('/api/health', (_req: Request, res: Response) => {
+    res.json(healthPayload());
+  });
 
   // Public non-PII SSE stream for live MQTT/ESP32 status
   app.get('/api/mqtt/stream', (req: Request, res: Response) => {
@@ -890,16 +1010,16 @@ async function startServer() {
     res.json(buildPublicStatus());
   });
 
-  // Browser keepalive ping during active play (prevents orphaned HEARTBEATs)
+  // Browser keepalive ping during active play (prevents orphaned HEARTBEATs; supports signed-in & guest players)
   app.post('/api/mqtt/keepalive', async (req: Request, res: Response) => {
-    const authResult = await verifyCaller(req);
-    if (!authResult) {
+    const caller = await resolveCallerOrGuest(req);
+    if (!caller) {
       res.status(401).json({ error: '認証が必要です。' });
       return;
     }
     const body = (req.body || {}) as { tabId?: unknown };
     const tabId = typeof body.tabId === 'string' ? body.tabId.trim() : '';
-    if (!activeSession || activeSession.uid !== authResult.decoded.uid) {
+    if (!activeSession || activeSession.uid !== caller.uid) {
       res.status(409).json({ error: '有効なプレイセッションがありません。' });
       return;
     }
@@ -911,11 +1031,11 @@ async function startServer() {
     res.json({ ok: true, stage: activeSession.stage });
   });
 
-  // Authenticated plaintext MQTT command endpoint
+  // Authenticated or guest plaintext MQTT command endpoint
   app.post('/api/mqtt/command', async (req: Request, res: Response) => {
-    const authResult = await verifyCaller(req);
-    if (!authResult) {
-      res.status(401).json({ error: 'ログインが必要です。' });
+    const caller = await resolveCallerOrGuest(req);
+    if (!caller) {
+      res.status(401).json({ error: '認証が必要です。' });
       return;
     }
 
@@ -925,6 +1045,7 @@ async function startServer() {
       tabId?: unknown;
       historyId?: unknown;
       txId?: unknown;
+      prizeId?: unknown;
       cmd?: unknown;
     };
     const boothId = typeof body.boothId === 'string' ? body.boothId.trim() : '';
@@ -932,6 +1053,7 @@ async function startServer() {
     const tabId = typeof body.tabId === 'string' ? body.tabId.trim() : '';
     const historyId = typeof body.historyId === 'string' ? body.historyId.trim() : '';
     const txId = typeof body.txId === 'string' ? body.txId.trim() : '';
+    const prizeId = typeof body.prizeId === 'string' ? body.prizeId.trim() : '';
     const cmd = typeof body.cmd === 'string' ? (body.cmd.trim() as PlayCommand) : ('' as PlayCommand);
 
     if (!boothId || !VALID_COMMANDS.has(cmd)) {
@@ -939,15 +1061,39 @@ async function startServer() {
       return;
     }
 
-    const perm = await verifyBoothPlayPermission(boothId, authResult.decoded, authResult.idToken, {
-      requireCoinCheck: cmd === 'START',
-      sessionId,
-      historyId,
-      txId,
-    });
-    if (!perm.allowed) {
-      res.status(403).json({ error: perm.reason || '操作権限がありません。' });
-      return;
+    let isAdmin = false;
+    if (!caller.isGuest) {
+      const perm = await verifyBoothPlayPermission(boothId, caller.decoded, caller.idToken, {
+        requireCoinCheck: cmd === 'START',
+        sessionId,
+        historyId,
+        txId,
+        prizeId,
+      });
+      if (!perm.allowed) {
+        res.status(403).json({ error: perm.reason || '操作権限がありません。' });
+        return;
+      }
+      isAdmin = perm.isAdmin;
+    } else if (cmd === 'START') {
+      const safeBoothId = sanitizeBoothId(boothId);
+      const fields = safeBoothId ? await fetchFirestoreDoc(`booths/${encodeURIComponent(safeBoothId)}`) : null;
+      if (!fields) {
+        res.status(404).json({ error: 'ブース情報を確認できませんでした。' });
+        return;
+      }
+      const boothStatus = getStringField(fields, 'status');
+      const emergencyStopped = getBoolField(fields, 'emergencyStopped') === true;
+      const currentPlayerId = getStringField(fields, 'currentPlayerId');
+      const turnExpiresAt = getNumberField(fields, 'turnExpiresAt');
+      if (boothStatus !== 'active' || emergencyStopped) {
+        res.status(403).json({ error: 'ブースが停止中または緊急停止中です。' });
+        return;
+      }
+      if (currentPlayerId && (turnExpiresAt === null || turnExpiresAt > Date.now())) {
+        res.status(409).json({ error: '他のプレイヤーが操作中です。' });
+        return;
+      }
     }
 
     if (brokerState !== 'connected' || !mqttClient?.connected) {
@@ -958,9 +1104,9 @@ async function startServer() {
     // STOP is always allowed for admin, or for the owning tab/user when safe
     if (cmd === 'STOP') {
       if (
-        !perm.isAdmin &&
+        !isAdmin &&
         activeSession &&
-        (activeSession.uid !== authResult.decoded.uid ||
+        (activeSession.uid !== caller.uid ||
           (activeSession.tabId && tabId && activeSession.tabId !== tabId))
       ) {
         res.status(409).json({ error: '別タブまたは別端末のプレイを終了できません。' });
@@ -986,7 +1132,7 @@ async function startServer() {
       if (activeSession) {
         res.status(409).json({
           error:
-            activeSession.uid === authResult.decoded.uid
+            activeSession.uid === caller.uid
               ? '別端末または別タブで既にプレイ中です。'
               : '他のプレイヤーが操作中です。',
         });
@@ -998,7 +1144,7 @@ async function startServer() {
       }
       clearSessionTimers();
       activeSession = {
-        uid: authResult.decoded.uid,
+        uid: caller.uid,
         tabId,
         boothId,
         sessionId: sessionId || `sess_${now}`,
@@ -1022,7 +1168,7 @@ async function startServer() {
     }
 
     // Enforce active session ownership, tab identity, and strict play sequence
-    if (!activeSession || activeSession.uid !== authResult.decoded.uid) {
+    if (!activeSession || activeSession.uid !== caller.uid) {
       res.status(409).json({ error: '先にSTARTでプレイを開始してください。' });
       return;
     }
@@ -1263,6 +1409,7 @@ async function startServer() {
         viewerKeys: Array.from(room.viewers.keys()),
         relayNeeded: room.relayViewers.size > 0,
         relayCount: room.relayViewers.size,
+        pendingGuestJudgments: getPendingGuestJudgmentsForBooth(room.boothId),
       });
       notifyRoomCameraStatus(room);
 
@@ -1586,6 +1733,167 @@ async function startServer() {
       );
     }
     res.json({ ok: true });
+  });
+
+  // ============================================================
+  // GUEST WIN JUDGMENT & REFUND QUEUE (5-minute TTL, RAM only)
+  // ============================================================
+  app.post('/api/guest/judgment-request', (req: Request, res: Response) => {
+    const guestId = sanitizeGuestId(req.headers['x-guest-id']);
+    if (!guestId) {
+      res.status(401).json({ error: 'ゲストIDが必要です。' });
+      return;
+    }
+    const body = (req.body || {}) as {
+      boothId?: unknown;
+      boothCode?: unknown;
+      boothName?: unknown;
+      prizeId?: unknown;
+      prizeName?: unknown;
+      sessionId?: unknown;
+      costCoins?: unknown;
+      rewardPoints?: unknown;
+      displayName?: unknown;
+    };
+    const boothId = sanitizeBoothId(body.boothId);
+    const sessionId = typeof body.sessionId === 'string' ? body.sessionId.trim().slice(0, 128) : '';
+    if (!boothId || !sessionId) {
+      res.status(400).json({ error: 'boothId または sessionId が不足しています。' });
+      return;
+    }
+    const now = Date.now();
+    pruneGuestJudgments(now);
+
+    const id = `gj_${now}_${crypto.randomBytes(4).toString('hex')}`;
+    const displayName =
+      typeof body.displayName === 'string' && body.displayName.trim()
+        ? body.displayName.trim().slice(0, 32)
+        : `ゲスト${guestId.slice(-4)}`;
+    const costCoins = Math.max(0, Math.min(100_000, Math.round(Number(body.costCoins) || 0)));
+    const rewardPoints = Math.max(0, Math.min(100_000, Math.round(Number(body.rewardPoints) || 0)));
+    const prizeId = typeof body.prizeId === 'string' && body.prizeId.trim() ? body.prizeId.trim().slice(0, 64) : undefined;
+    const record: GuestJudgmentRecord = {
+      id,
+      uid: guestId,
+      displayName,
+      boothId,
+      boothCode: typeof body.boothCode === 'string' ? body.boothCode.trim().slice(0, 24) : '',
+      boothName: typeof body.boothName === 'string' ? body.boothName.trim().slice(0, 80) : '',
+      ...(prizeId ? { prizeId } : {}),
+      prizeName: typeof body.prizeName === 'string' ? body.prizeName.trim().slice(0, 100) : '',
+      sessionId,
+      costCoins,
+      rewardPoints,
+      status: 'pending',
+      createdAtMs: now,
+      expiresAtMs: now + GUEST_JUDGMENT_TTL_MS,
+    };
+    guestJudgments.set(id, record);
+
+    const room = webrtcRooms.get(boothId);
+    if (room?.publisher) {
+      sendSseEvent(room.publisher.res, {
+        type: 'win_judgment_prompt',
+        boothId,
+        judgment: record,
+      });
+    }
+
+    res.json({ ok: true, id, expiresAtMs: record.expiresAtMs });
+  });
+
+  app.get('/api/guest/win-awards', (req: Request, res: Response) => {
+    const guestId = sanitizeGuestId(req.headers['x-guest-id']);
+    if (!guestId) {
+      res.status(401).json({ error: 'ゲストIDが必要です。' });
+      return;
+    }
+    const now = Date.now();
+    pruneGuestJudgments(now);
+    const awards = (guestPendingAwards.get(guestId) || []).filter((a) => a.expiresAtMs > now);
+    guestPendingAwards.delete(guestId);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ awards });
+  });
+
+  // Broadcaster/Admin judgment endpoint for guest plays (won / lost / refund)
+  app.post('/api/win-judgment', async (req: Request, res: Response) => {
+    const authResult = await verifyCaller(req);
+    if (!authResult) {
+      res.status(401).json({ error: 'ログインが必要です。' });
+      return;
+    }
+    const pubAuth = await checkIsBroadcaster(authResult.decoded, authResult.idToken);
+    if (!pubAuth.allowed) {
+      res.status(403).json({ error: '獲得判定の権限がありません。' });
+      return;
+    }
+    const body = (req.body || {}) as {
+      judgmentId?: unknown;
+      outcome?: unknown;
+      won?: unknown;
+      rewardPoints?: unknown;
+    };
+    const judgmentId = typeof body.judgmentId === 'string' ? body.judgmentId.trim() : '';
+    if (!judgmentId) {
+      res.status(400).json({ error: 'judgmentId が不足しています。' });
+      return;
+    }
+    const now = Date.now();
+    pruneGuestJudgments(now);
+    const record = guestJudgments.get(judgmentId);
+    if (!record || record.status !== 'pending' || record.expiresAtMs <= now) {
+      res.status(404).json({ error: '対象の判定データが見つからないか期限切れです。' });
+      return;
+    }
+
+    const rawOutcome = typeof body.outcome === 'string' ? body.outcome.trim() : '';
+    const outcome: 'won' | 'lost' | 'refund' =
+      rawOutcome === 'won' || rawOutcome === 'lost' || rawOutcome === 'refund'
+        ? rawOutcome
+        : body.won === true
+          ? 'won'
+          : 'lost';
+
+    // Delete immediately after resolution so judgment data never lingers
+    guestJudgments.delete(judgmentId);
+
+    if (outcome === 'won') {
+      const pts = Math.max(
+        0,
+        Math.min(100_000, Math.round(Number(body.rewardPoints ?? record.rewardPoints) || 0))
+      );
+      const list = guestPendingAwards.get(record.uid) || [];
+      list.push({
+        id: `awd_${now}_${crypto.randomBytes(4).toString('hex')}`,
+        type: 'win',
+        sessionId: record.sessionId,
+        points: pts,
+        expiresAtMs: now + GUEST_JUDGMENT_TTL_MS,
+      });
+      guestPendingAwards.set(record.uid, list);
+      res.json({ ok: true, outcome: 'won', rewardPoints: pts });
+      return;
+    }
+
+    if (outcome === 'refund') {
+      const refundCoins = Math.max(0, Math.min(100_000, Math.round(record.costCoins || 0)));
+      if (refundCoins > 0) {
+        const list = guestPendingAwards.get(record.uid) || [];
+        list.push({
+          id: `rfd_${now}_${crypto.randomBytes(4).toString('hex')}`,
+          type: 'refund',
+          sessionId: record.sessionId,
+          refundCoins,
+          expiresAtMs: now + GUEST_JUDGMENT_TTL_MS,
+        });
+        guestPendingAwards.set(record.uid, list);
+      }
+      res.json({ ok: true, outcome: 'refund', refundCoins });
+      return;
+    }
+
+    res.json({ ok: true, outcome: 'lost' });
   });
 
   // Connect to EMQX Cloud once server boots (only if Secrets configured)

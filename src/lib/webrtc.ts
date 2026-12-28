@@ -57,8 +57,9 @@ export interface GuestJudgmentPrompt {
   prizeId?: string;
   prizeName: string;
   sessionId: string;
+  costCoins?: number;
   rewardPoints: number;
-  status: 'pending' | 'won' | 'lost';
+  status: 'pending' | 'won' | 'lost' | 'refunded';
   createdAtMs: number;
   expiresAtMs: number;
 }

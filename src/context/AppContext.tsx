@@ -23,7 +23,7 @@ import {
   OperationType,
   testFirestoreConnection,
 } from '../lib/firebase';
-import { applyGuestWinReward, generateDefaultUserName, GuestState, loadGuestState } from '../lib/guestStore';
+import { applyGuestRefund, applyGuestWinReward, generateDefaultUserName, GuestState, loadGuestState } from '../lib/guestStore';
 import { cleanupExpiredHistory } from '../lib/historyCleanup';
 import { cleanupExpiredWinJudgments } from '../lib/winJudgmentCleanup';
 import {
@@ -287,19 +287,44 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         });
         if (!res.ok) return;
         const json = (await res.json()) as {
-          awards?: { id: string; sessionId?: string; points: number }[];
+          awards?: {
+            id: string;
+            type?: 'win' | 'refund';
+            sessionId?: string;
+            points?: number;
+            refundCoins?: number;
+          }[];
         };
         if (Array.isArray(json.awards) && json.awards.length > 0) {
           let totalPts = 0;
+          let totalRefund = 0;
           let latest = current;
           for (const a of json.awards) {
-            const pts = Math.max(0, Math.round(Number(a.points) || 0));
-            latest = applyGuestWinReward({ sessionId: a.sessionId, points: pts });
-            totalPts += pts;
+            if (a.type === 'refund') {
+              const rCoins = Math.max(0, Math.round(Number(a.refundCoins) || 0));
+              if (rCoins > 0) {
+                latest = applyGuestRefund({
+                  sessionId: a.sessionId,
+                  coins: rCoins,
+                  reason: '返金対応',
+                  orderCode: `RFD-${a.id.slice(-8).toUpperCase()}`,
+                });
+                totalRefund += rCoins;
+              }
+            } else {
+              const pts = Math.max(0, Math.round(Number(a.points) || 0));
+              latest = applyGuestWinReward({ sessionId: a.sessionId, points: pts });
+              totalPts += pts;
+            }
           }
           if (!cancelled) {
             setGuestState(latest);
-            showToast(`獲得判定で +${totalPts} pt を獲得しました！`, 'success');
+            if (totalPts > 0) {
+              showToast(`獲得判定で +${totalPts} pt を獲得しました！`, 'success');
+            }
+            if (totalRefund > 0) {
+              showToast(`返金対応で ${totalRefund} LPが戻りました。`, 'info');
+            }
           }
         }
       } catch {

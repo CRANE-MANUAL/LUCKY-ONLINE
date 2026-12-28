@@ -260,6 +260,68 @@ export function applyGuestWinReward(params: {
   });
 }
 
+export function applyGuestRefund(params: {
+  historyId?: string;
+  sessionId?: string | null;
+  coins: number;
+  reason?: string;
+  orderCode?: string;
+  result?: PlayResult;
+}): GuestState {
+  const current = loadGuestState();
+  const refund = Math.max(0, Math.min(100_000, Math.round(params.coins)));
+  if (refund <= 0) return current;
+
+  const targetIndex = current.playHistory.findIndex((item) =>
+    params.historyId
+      ? item.id === params.historyId
+      : params.sessionId
+        ? item.sessionId === params.sessionId
+        : false
+  );
+  const target = targetIndex >= 0 ? current.playHistory[targetIndex] : null;
+  if (target && target.result === 'cancelled') {
+    return current;
+  }
+  const orderCode = params.orderCode || `RFD-${Date.now().toString(36).toUpperCase()}`;
+  if (
+    params.sessionId &&
+    current.coinHistory.some((c) => c.type === 'refund' && c.orderCode === orderCode)
+  ) {
+    return current;
+  }
+
+  const nextFree = current.freeCoins + refund;
+  const balanceAfter = nextFree + current.paidCoins;
+  const now = Date.now();
+  const nextResult: PlayResult = params.result || 'cancelled';
+  const nextHistory = target
+    ? current.playHistory.map((item, idx) =>
+        idx === targetIndex ? { ...item, result: nextResult, endedAtMs: now } : item
+      )
+    : current.playHistory;
+
+  return saveGuestState({
+    ...current,
+    freeCoins: nextFree,
+    coins: balanceAfter,
+    playHistory: nextHistory,
+    coinHistory: [
+      {
+        id: `g_rfd_${now}_${Math.random().toString(16).slice(2, 6)}`,
+        type: 'refund',
+        amount: refund,
+        balanceAfter,
+        reason: (params.reason || '返金対応').slice(0, 160),
+        orderCode,
+        boothId: target?.boothId,
+        createdAtMs: now,
+      },
+      ...current.coinHistory,
+    ],
+  });
+}
+
 export function updateGuestDisplayName(displayName: string): GuestState {
   const current = loadGuestState();
   const nextName = displayName.trim().slice(0, 32);

@@ -38,6 +38,7 @@
         "totalPlays": { "type": "number" },
         "totalWins": { "type": "number" },
         "rewardPoints": { "type": "number" },
+        "lastRefundedPlayId": { "type": "string", "maxLength": 128 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -221,8 +222,9 @@
         "prizeName": { "type": "string", "maxLength": 100 },
         "sessionId": { "type": "string", "minLength": 1, "maxLength": 128 },
         "historyId": { "type": "string", "maxLength": 128 },
+        "costCoins": { "type": "number" },
         "rewardPoints": { "type": "number" },
-        "status": { "type": "string", "enum": ["pending", "won", "lost"] },
+        "status": { "type": "string", "enum": ["pending", "won", "lost", "refunded"] },
         "judgedByUid": { "type": "string", "maxLength": 128 },
         "createdAt": { "type": "string", "format": "date-time" },
         "judgedAt": { "type": "string", "format": "date-time" },

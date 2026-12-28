@@ -5,6 +5,7 @@ import {
   ChevronLeft,
   MessageSquareWarning,
   RefreshCw,
+  RotateCcw,
   ShieldAlert,
   Square,
   Sun,
@@ -22,13 +23,15 @@ import {
   limit,
   onSnapshot,
   query,
+  runTransaction,
   serverTimestamp,
   updateDoc,
   where,
 } from 'firebase/firestore';
 import { useApp } from '../context/AppContext';
 import { apiUrl } from '../lib/api';
-import { db, handleFirestoreError, OperationType } from '../lib/firebase';
+import { db, generateOrderCode, handleFirestoreError, OperationType } from '../lib/firebase';
+import { createHistoryExpiresAt } from '../lib/historyCleanup';
 import {
   getSupportStatusMeta,
   getSupportTypeLabel,
@@ -43,7 +46,7 @@ import {
   WebRtcStats,
 } from '../lib/webrtc';
 import { isWinJudgmentExpired } from '../lib/winJudgmentCleanup';
-import { SupportRequest, SupportRequestStatus, WinJudgment } from '../types';
+import { SupportRequest, SupportRequestStatus, UserProfile, WinJudgment } from '../types';
 
 interface WakeLockSentinelLike {
   release: () => Promise<void>;
@@ -378,11 +381,90 @@ export function CameraPublisherView() {
     }
   };
 
-  const handleResolveFirestoreJudgment = async (item: WinJudgment, won: boolean) => {
+  const handleResolveFirestoreJudgment = async (
+    item: WinJudgment,
+    outcome: 'won' | 'lost' | 'refund'
+  ) => {
     if (!firebaseUser) return;
     setJudgingId(item.id);
     const pts = getAuthoritativeRewardPoints(item.prizeId);
     try {
+      if (outcome === 'refund') {
+        let refundedCoins = 0;
+        await runTransaction(db, async (trx) => {
+          const jRef = doc(db, 'winJudgments', item.id);
+          const uRef = doc(db, 'users', item.uid);
+          const hRef = item.historyId ? doc(db, 'playHistory', item.historyId) : null;
+          const [jSnap, uSnap, hSnap] = await Promise.all([
+            trx.get(jRef),
+            trx.get(uRef),
+            hRef ? trx.get(hRef) : Promise.resolve(null),
+          ]);
+          if (!jSnap.exists()) {
+            throw new Error('判定データは既に処理済みまたは期限切れです。');
+          }
+          const jData = jSnap.data() as WinJudgment;
+          if (jData.status !== 'pending') {
+            throw new Error('この判定は既に処理済みです。');
+          }
+          if (!uSnap.exists()) {
+            throw new Error('対象ユーザーが見つかりませんでした。');
+          }
+          const histCost =
+            hSnap && hSnap.exists() ? (hSnap.data() as { costCoins?: number }).costCoins : undefined;
+          refundedCoins = Math.max(
+            0,
+            Math.min(100_000, Math.round(histCost ?? jData.costCoins ?? 0))
+          );
+
+          trx.update(jRef, {
+            status: 'refunded',
+            judgedByUid: firebaseUser.uid,
+            judgedAt: serverTimestamp(),
+          });
+
+          if (refundedCoins > 0) {
+            const u = uSnap.data() as UserProfile;
+            const nextFree = (u.freeCoins || 0) + refundedCoins;
+            const nextPaid = u.paidCoins || 0;
+            const nextCoins = nextFree + nextPaid;
+            trx.update(uRef, {
+              coins: nextCoins,
+              freeCoins: nextFree,
+              paidCoins: nextPaid,
+              updatedAt: serverTimestamp(),
+            });
+            const txId = `rfd_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`;
+            trx.set(doc(db, 'coinHistory', txId), {
+              id: txId,
+              uid: item.uid,
+              type: 'refund',
+              amount: refundedCoins,
+              balanceAfter: nextCoins,
+              reason: `${item.prizeName || item.boothName} 返金対応`.slice(0, 160),
+              orderCode: generateOrderCode('RFD'),
+              boothId: item.boothId,
+              createdByUid: firebaseUser.uid,
+              createdAt: serverTimestamp(),
+              expiresAt: createHistoryExpiresAt(),
+            });
+          }
+
+          if (hRef && hSnap && hSnap.exists()) {
+            trx.update(hRef, { result: 'cancelled' });
+          }
+        });
+        await deleteDoc(doc(db, 'winJudgments', item.id)).catch(() => {});
+        showToast(
+          refundedCoins > 0
+            ? `${item.displayName} さんへ ${refundedCoins} LPを返金しました。`
+            : `${item.displayName} さんのプレイを返金済みにしました。`,
+          'success'
+        );
+        return;
+      }
+
+      const won = outcome === 'won';
       await updateDoc(doc(db, 'winJudgments', item.id), {
         status: won ? 'won' : 'lost',
         judgedByUid: firebaseUser.uid,
@@ -416,7 +498,10 @@ export function CameraPublisherView() {
     }
   };
 
-  const handleResolveGuestJudgment = async (item: GuestJudgmentPrompt, won: boolean) => {
+  const handleResolveGuestJudgment = async (
+    item: GuestJudgmentPrompt,
+    outcome: 'won' | 'lost' | 'refund'
+  ) => {
     if (!firebaseUser) return;
     setJudgingId(item.id);
     const pts = getAuthoritativeRewardPoints(item.prizeId);
@@ -431,21 +516,36 @@ export function CameraPublisherView() {
         body: JSON.stringify({
           boothId: item.boothId,
           judgmentId: item.id,
-          won,
+          outcome,
+          won: outcome === 'won',
           rewardPoints: pts,
         }),
       });
-      const json = (await res.json().catch(() => ({}))) as { error?: string; rewardPoints?: number };
+      const json = (await res.json().catch(() => ({}))) as {
+        error?: string;
+        rewardPoints?: number;
+        refundCoins?: number;
+      };
       if (!res.ok) {
         throw new Error(json.error || '判定処理に失敗しました。');
       }
       setGuestJudgments((prev) => prev.filter((j) => j.id !== item.id));
-      showToast(
-        won
-          ? `ゲストを獲得判定にしました（+${json.rewardPoints ?? pts} pt 付与）。`
-          : 'ゲストを非獲得（ハズレ）にしました。',
-        won ? 'success' : 'info'
-      );
+      if (outcome === 'refund') {
+        const rCoins = json.refundCoins ?? item.costCoins ?? 0;
+        showToast(
+          rCoins > 0
+            ? `ゲストへ ${rCoins} LPの返金を送信しました。`
+            : 'ゲストのプレイを返金済みにしました。',
+          'success'
+        );
+      } else {
+        showToast(
+          outcome === 'won'
+            ? `ゲストを獲得判定にしました（+${json.rewardPoints ?? pts} pt 付与）。`
+            : 'ゲストを非獲得（ハズレ）にしました。',
+          outcome === 'won' ? 'success' : 'info'
+        );
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : '判定処理に失敗しました。';
       showToast(msg, 'error');
@@ -698,32 +798,50 @@ export function CameraPublisherView() {
                   )}
                 </div>
               </div>
-              <div className="grid grid-cols-2 gap-2.5">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                 <button
                   type="button"
                   disabled={isBusy}
                   onClick={() =>
                     current.source === 'firestore'
-                      ? handleResolveFirestoreJudgment(current.item, true)
-                      : handleResolveGuestJudgment(current.item, true)
+                      ? handleResolveFirestoreJudgment(current.item, 'won')
+                      : handleResolveGuestJudgment(current.item, 'won')
                   }
                   className="min-h-[48px] px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-sm font-bold inline-flex items-center justify-center gap-1.5"
                 >
-                  <CheckCircle2 className="w-4 h-4" />
-                  獲得（+{awardPts}pt）
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  <span>獲得（+{awardPts}pt）</span>
                 </button>
                 <button
                   type="button"
                   disabled={isBusy}
                   onClick={() =>
                     current.source === 'firestore'
-                      ? handleResolveFirestoreJudgment(current.item, false)
-                      : handleResolveGuestJudgment(current.item, false)
+                      ? handleResolveFirestoreJudgment(current.item, 'refund')
+                      : handleResolveGuestJudgment(current.item, 'refund')
+                  }
+                  className="min-h-[48px] px-3 rounded-xl bg-amber-600 hover:bg-amber-500 disabled:opacity-50 text-white text-sm font-bold inline-flex items-center justify-center gap-1.5"
+                >
+                  <RotateCcw className="w-4 h-4 shrink-0" />
+                  <span>
+                    返金
+                    {typeof current.item.costCoins === 'number' && current.item.costCoins > 0
+                      ? `（${current.item.costCoins}LP）`
+                      : ''}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={() =>
+                    current.source === 'firestore'
+                      ? handleResolveFirestoreJudgment(current.item, 'lost')
+                      : handleResolveGuestJudgment(current.item, 'lost')
                   }
                   className="min-h-[48px] px-3 rounded-xl bg-[#2f2f3b] hover:bg-[#3a3a48] border border-white/15 disabled:opacity-50 text-zinc-100 text-sm font-bold inline-flex items-center justify-center gap-1.5"
                 >
-                  <XCircle className="w-4 h-4" />
-                  ハズレ
+                  <XCircle className="w-4 h-4 shrink-0" />
+                  <span>ハズレ</span>
                 </button>
               </div>
             </div>

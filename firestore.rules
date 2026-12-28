@@ -68,7 +68,7 @@ service cloud.firestore {
 
     function isValidUserProfile(data, uid) {
       return data.keys().hasAll(['uid', 'displayName', 'shortId', 'coins', 'freeCoins', 'paidCoins', 'tickets', 'totalPlays', 'totalWins', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['uid', 'displayName', 'email', 'shortId', 'coins', 'freeCoins', 'paidCoins', 'tickets', 'totalPlays', 'totalWins', 'rewardPoints', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'email', 'shortId', 'coins', 'freeCoins', 'paidCoins', 'tickets', 'totalPlays', 'totalWins', 'rewardPoints', 'lastRefundedPlayId', 'createdAt', 'updatedAt'])
         && data.uid is string && data.uid == uid && isValidId(data.uid)
         && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 64
         && isValidOptionalString(data, 'email', 200)
@@ -80,6 +80,7 @@ service cloud.firestore {
         && data.totalPlays is number && data.totalPlays >= 0
         && data.totalWins is number && data.totalWins >= 0
         && (!('rewardPoints' in data) || (data.rewardPoints is number && data.rewardPoints >= 0))
+        && isValidOptionalString(data, 'lastRefundedPlayId', 128)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -228,7 +229,7 @@ service cloud.firestore {
 
     function isValidWinJudgment(data, judgmentId) {
       return data.keys().hasAll(['id', 'uid', 'displayName', 'boothId', 'boothName', 'sessionId', 'rewardPoints', 'status', 'createdAt'])
-        && data.keys().hasOnly(['id', 'uid', 'isGuest', 'displayName', 'boothId', 'boothCode', 'boothName', 'prizeId', 'prizeName', 'sessionId', 'historyId', 'rewardPoints', 'status', 'judgedByUid', 'createdAt', 'judgedAt', 'expiresAt'])
+        && data.keys().hasOnly(['id', 'uid', 'isGuest', 'displayName', 'boothId', 'boothCode', 'boothName', 'prizeId', 'prizeName', 'sessionId', 'historyId', 'costCoins', 'rewardPoints', 'status', 'judgedByUid', 'createdAt', 'judgedAt', 'expiresAt'])
         && data.id is string && data.id == judgmentId && isValidId(data.id)
         && data.uid is string && isValidId(data.uid)
         && (!('isGuest' in data) || data.isGuest is bool)
@@ -240,8 +241,9 @@ service cloud.firestore {
         && isValidOptionalString(data, 'prizeName', 100)
         && data.sessionId is string && data.sessionId.size() >= 1 && data.sessionId.size() <= 128
         && isValidOptionalString(data, 'historyId', 128)
+        && (!('costCoins' in data) || data.costCoins == null || (data.costCoins is number && data.costCoins >= 0 && data.costCoins <= 100000))
         && data.rewardPoints is number && data.rewardPoints >= 0 && data.rewardPoints <= 100000
-        && data.status in ['pending', 'won', 'lost']
+        && data.status in ['pending', 'won', 'lost', 'refunded']
         && isValidOptionalString(data, 'judgedByUid', 128)
         && data.createdAt is timestamp
         && (!('judgedAt' in data) || data.judgedAt == null || data.judgedAt is timestamp)
@@ -295,7 +297,7 @@ service cloud.firestore {
 
     // ---------- /users (PII isolated) ----------
     match /users/{uid} {
-      allow get: if isValidId(uid) && (isOwner(uid) || isAdmin());
+      allow get: if isValidId(uid) && (isOwner(uid) || isBroadcaster());
       allow list: if isAdmin();
 
       // Users register with exact initial 2000 free coins and zero paid/reward balances
@@ -334,6 +336,23 @@ service cloud.firestore {
             && incoming().totalPlays == existing().totalPlays + 1
           )
           || (
+            // Atomic owner auto-refund ONLY when transitioning a matching 'playing' record to 'emergency_stopped'
+            isOwner(uid)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['coins', 'freeCoins', 'paidCoins', 'lastRefundedPlayId', 'updatedAt'])
+            && incoming().lastRefundedPlayId is string
+            && incoming().lastRefundedPlayId.size() >= 1
+            && incoming().lastRefundedPlayId.size() <= 128
+            && incoming().lastRefundedPlayId != existing().get('lastRefundedPlayId', '')
+            && exists(/databases/$(database)/documents/playHistory/$(incoming().lastRefundedPlayId))
+            && get(/databases/$(database)/documents/playHistory/$(incoming().lastRefundedPlayId)).data.uid == uid
+            && get(/databases/$(database)/documents/playHistory/$(incoming().lastRefundedPlayId)).data.result == 'playing'
+            && getAfter(/databases/$(database)/documents/playHistory/$(incoming().lastRefundedPlayId)).data.result == 'emergency_stopped'
+            && incoming().freeCoins >= existing().freeCoins
+            && incoming().paidCoins >= existing().paidCoins
+            && incoming().coins == incoming().freeCoins + incoming().paidCoins
+            && incoming().coins - existing().coins == get(/databases/$(database)/documents/playHistory/$(incoming().lastRefundedPlayId)).data.costCoins
+          )
+          || (
             // Broadcasters confirming a win may increment totalWins and rewardPoints only
             isBroadcaster()
             && incoming().diff(existing()).affectedKeys().hasOnly(['totalWins', 'rewardPoints', 'updatedAt'])
@@ -343,6 +362,16 @@ service cloud.firestore {
               || (!('rewardPoints' in existing()) && incoming().rewardPoints >= 0 && incoming().rewardPoints <= 100000)
               || (('rewardPoints' in existing()) && incoming().rewardPoints >= existing().rewardPoints && incoming().rewardPoints - existing().rewardPoints <= 100000)
             )
+          )
+          || (
+            // Broadcasters refunding a play from winJudgments may restore coins only
+            isBroadcaster()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['coins', 'freeCoins', 'paidCoins', 'updatedAt'])
+            && incoming().coins >= existing().coins
+            && incoming().coins - existing().coins <= 100000
+            && incoming().freeCoins >= existing().freeCoins
+            && incoming().paidCoins >= existing().paidCoins
+            && incoming().coins == incoming().freeCoins + incoming().paidCoins
           )
         );
 
@@ -440,11 +469,20 @@ service cloud.firestore {
 
     // ---------- /playHistory ----------
     match /playHistory/{historyId} {
-      allow get: if isValidId(historyId) && isSignedIn() && (existing().uid == request.auth.uid || isAdmin());
+      allow get: if isValidId(historyId) && isSignedIn() && (existing().uid == request.auth.uid || isBroadcaster());
       allow list: if isSignedIn() && (resource.data.uid == request.auth.uid || isAdmin());
       allow create: if isValidId(historyId) && isVerified()
         && isValidPlayHistory(incoming(), historyId)
-        && (isAdmin() || (incoming().uid == request.auth.uid && incoming().result == 'playing'))
+        && (
+          isAdmin()
+          || (
+            incoming().uid == request.auth.uid
+            && incoming().result == 'playing'
+            && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.coins
+               - getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.coins
+               == incoming().costCoins
+          )
+        )
         && incoming().startedAt == request.time;
       allow update: if isValidId(historyId) && isVerified()
         && isValidPlayHistory(incoming(), historyId)
@@ -464,7 +502,7 @@ service cloud.firestore {
           )
           || (
             isBroadcaster()
-            && incoming().result == 'won'
+            && incoming().result in ['won', 'cancelled']
             && incoming().diff(existing()).affectedKeys().hasOnly(['result'])
           )
         );
@@ -485,6 +523,25 @@ service cloud.firestore {
             && incoming().createdByUid == request.auth.uid
             && incoming().type == 'consume'
             && incoming().amount <= 0
+          )
+          || (
+            incoming().uid == request.auth.uid
+            && incoming().createdByUid == request.auth.uid
+            && incoming().type == 'refund'
+            && incoming().amount >= 0
+            && incoming().amount <= 100000
+            && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.coins
+               - get(/databases/$(database)/documents/users/$(request.auth.uid)).data.coins
+               == incoming().amount
+            && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.lastRefundedPlayId
+               != get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('lastRefundedPlayId', '')
+          )
+          || (
+            isBroadcaster()
+            && incoming().createdByUid == request.auth.uid
+            && incoming().type == 'refund'
+            && incoming().amount >= 0
+            && incoming().amount <= 100000
           )
         );
       allow update: if false;
@@ -546,7 +603,7 @@ service cloud.firestore {
         && incoming().sessionId == existing().sessionId
         && incoming().createdAt == existing().createdAt
         && existing().status == 'pending'
-        && incoming().status in ['won', 'lost']
+        && incoming().status in ['won', 'lost', 'refunded']
         && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'judgedByUid', 'judgedAt'])
         && incoming().judgedByUid == request.auth.uid
         && incoming().judgedAt == request.time;

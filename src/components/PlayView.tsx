@@ -37,6 +37,7 @@ import {
   OperationType,
 } from '../lib/firebase';
 import {
+  applyGuestRefund,
   finishGuestPlayRecord,
   loadGuestState,
   recordGuestPlayStart,
@@ -119,6 +120,8 @@ export function PlayView() {
       : `tab_${Date.now()}_${Math.random().toString(16).slice(2)}`
   );
   const remoteTabLocksRef = useRef<Map<string, RemoteTabLockEntry>>(new Map());
+  const activeCostCoinsRef = useRef<number>(0);
+  const deductedSplitRef = useRef<{ free: number; paid: number }>({ free: 0, paid: 0 });
 
   const [webrtcStats, setWebrtcStats] = useState<WebRtcStats>({
     status: 'idle',
@@ -404,11 +407,101 @@ export function PlayView() {
     [booths, stage]
   );
 
+  const refundPlayAtomic = useCallback(
+    async (params: {
+      boothId: string;
+      boothName: string;
+      prizeName: string;
+      historyId: string;
+      sessionId: string | null;
+      costCoins: number;
+      split: { free: number; paid: number };
+      reason: string;
+      guestFlag: boolean;
+    }): Promise<boolean> => {
+      const amount = Math.max(0, Math.min(100_000, Math.round(params.costCoins)));
+      if (amount <= 0) return false;
+      if (params.guestFlag) {
+        applyGuestRefund({
+          historyId: params.historyId,
+          sessionId: params.sessionId,
+          coins: amount,
+          reason: params.reason,
+          orderCode: generateOrderCode('RFD'),
+          result: 'emergency_stopped',
+        });
+        refreshGuestState();
+        return true;
+      }
+      if (!firebaseUser) return false;
+      try {
+        let refunded = false;
+        await runTransaction(db, async (trx) => {
+          const userRef = doc(db, 'users', firebaseUser.uid);
+          const histRef = doc(db, 'playHistory', params.historyId);
+          const [userSnap, histSnap] = await Promise.all([
+            trx.get(userRef),
+            trx.get(histRef),
+          ]);
+          if (!userSnap.exists() || !histSnap.exists()) return;
+          const u = userSnap.data() as UserProfile;
+          const h = histSnap.data() as { result?: string; costCoins?: number; uid?: string };
+          if (h.uid !== firebaseUser.uid || h.result !== 'playing') return;
+          if (u.lastRefundedPlayId === params.historyId) return;
+          const histCost = Math.max(0, Math.min(100_000, Math.round(h.costCoins ?? amount)));
+          if (histCost <= 0) return;
+
+          const addPaid = Math.max(0, Math.min(histCost, Math.round(params.split.paid)));
+          const addFree = histCost - addPaid;
+          const nextFree = (u.freeCoins || 0) + addFree;
+          const nextPaid = (u.paidCoins || 0) + addPaid;
+          const nextCoins = nextFree + nextPaid;
+          const refundTxId = `rfd_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`;
+
+          trx.update(histRef, {
+            result: 'emergency_stopped',
+            latencyMs: null,
+            rightMoveMs: Math.round(rightMovedMsRef.current),
+            depthMoveMs: Math.round(depthMovedMsRef.current),
+            endedAt: serverTimestamp(),
+          });
+          trx.update(userRef, {
+            coins: nextCoins,
+            freeCoins: nextFree,
+            paidCoins: nextPaid,
+            lastRefundedPlayId: params.historyId,
+            updatedAt: serverTimestamp(),
+          });
+          trx.set(doc(db, 'coinHistory', refundTxId), {
+            id: refundTxId,
+            uid: firebaseUser.uid,
+            type: 'refund',
+            amount: histCost,
+            balanceAfter: nextCoins,
+            reason: params.reason.slice(0, 160),
+            orderCode: generateOrderCode('RFD'),
+            boothId: params.boothId,
+            createdByUid: firebaseUser.uid,
+            createdAt: serverTimestamp(),
+            expiresAt: createHistoryExpiresAt(),
+          });
+          refunded = true;
+        });
+        return refunded;
+      } catch (err) {
+        console.warn('Auto-refund transaction failed:', err);
+        return false;
+      }
+    },
+    [firebaseUser, refreshGuestState]
+  );
+
   const endPlaySession = useCallback(
     async (
       result: 'completed' | 'cancelled' | 'emergency_stopped',
       sendStopCommand = true,
-      returnHome = true
+      returnHome = true,
+      autoRefund = false
     ) => {
       if (endingRef.current) return;
       endingRef.current = true;
@@ -416,6 +509,8 @@ export function PlayView() {
       const finishedBooth = booth;
       const finishedSessionId = activeSessionId;
       const finishedHistoryId = activeHistoryId;
+      const finishedCostCoins = activeCostCoinsRef.current;
+      const finishedSplit = { ...deductedSplitRef.current };
       const guestFlag = !firebaseUser || !profile;
 
       try {
@@ -435,34 +530,54 @@ export function PlayView() {
           );
         }
 
+        let didRefund = false;
         if (finishedHistoryId) {
-          if (guestFlag) {
-            finishGuestPlayRecord(finishedHistoryId, result);
-            refreshGuestState();
-          } else {
-            try {
-              await updateDoc(doc(db, 'playHistory', finishedHistoryId), {
-                result,
-                latencyMs: null, // ESP32 has no PING/ACK -> honestly unmeasured
-                rightMoveMs: Math.round(rightMovedMsRef.current),
-                depthMoveMs: Math.round(depthMovedMsRef.current),
-                endedAt: serverTimestamp(),
-              });
-            } catch (err) {
-              console.warn('Failed to close playHistory:', err);
+          if (autoRefund && result === 'emergency_stopped' && finishedCostCoins > 0 && finishedBooth) {
+            didRefund = await refundPlayAtomic({
+              boothId: finishedBooth.id,
+              boothName: finishedBooth.name,
+              prizeName: effectivePrizeName,
+              historyId: finishedHistoryId,
+              sessionId: finishedSessionId,
+              costCoins: finishedCostCoins,
+              split: finishedSplit,
+              reason: `${effectivePrizeName || finishedBooth.name} 通信エラー自動返金`,
+              guestFlag,
+            });
+          }
+          if (!didRefund) {
+            if (guestFlag) {
+              finishGuestPlayRecord(finishedHistoryId, result);
+              refreshGuestState();
+            } else {
+              try {
+                await updateDoc(doc(db, 'playHistory', finishedHistoryId), {
+                  result,
+                  latencyMs: null, // ESP32 has no PING/ACK -> honestly unmeasured
+                  rightMoveMs: Math.round(rightMovedMsRef.current),
+                  depthMoveMs: Math.round(depthMovedMsRef.current),
+                  endedAt: serverTimestamp(),
+                });
+              } catch (err) {
+                console.warn('Failed to close playHistory:', err);
+              }
             }
+          } else {
+            showToast(`エラーによりプレイを中断し、${finishedCostCoins} LPを返金しました。`, 'info');
           }
         }
 
         // Send win-judgment prompt to broadcaster device when a play completes (auto-deletes after 5 min)
         if (result === 'completed' && finishedBooth && finishedSessionId) {
           const pts = Math.max(0, Math.min(100_000, Math.round(effectiveWinRewardPoints)));
+          const costForJudgment = Math.max(0, Math.min(100_000, Math.round(finishedCostCoins || effectivePriceCoins)));
           if (guestFlag) {
+            const currentGuest = loadGuestState();
             fetch(apiUrl('/api/guest/judgment-request'), {
               method: 'POST',
               headers: {
                 'Content-Type': 'application/json',
-                'X-Guest-Id': loadGuestState().uid,
+                'X-Guest-Id': currentGuest.uid,
               },
               body: JSON.stringify({
                 boothId: finishedBooth.id,
@@ -470,7 +585,9 @@ export function PlayView() {
                 boothName: finishedBooth.name || '',
                 prizeId: effectivePrizeId || undefined,
                 prizeName: effectivePrizeName,
+                displayName: currentGuest.displayName,
                 sessionId: finishedSessionId,
+                costCoins: costForJudgment,
                 rewardPoints: pts,
               }),
             }).catch(() => {});
@@ -488,6 +605,7 @@ export function PlayView() {
               prizeName: effectivePrizeName.slice(0, 100),
               sessionId: finishedSessionId,
               historyId: finishedHistoryId || null,
+              costCoins: costForJudgment,
               rewardPoints: pts,
               status: 'pending',
               createdAt: serverTimestamp(),
@@ -515,6 +633,8 @@ export function PlayView() {
           }
         }
 
+        activeCostCoinsRef.current = 0;
+        deductedSplitRef.current = { free: 0, paid: 0 };
         setStage('idle');
         setActiveSessionId(null);
         setActiveHistoryId(null);
@@ -529,7 +649,22 @@ export function PlayView() {
         endingRef.current = false;
       }
     },
-    [booth, firebaseUser, profile, stage, activeSessionId, activeHistoryId, effectivePrizeId, effectivePrizeName, effectiveWinRewardPoints, refreshGuestState, navigate]
+    [
+      booth,
+      firebaseUser,
+      profile,
+      stage,
+      activeSessionId,
+      activeHistoryId,
+      effectivePrizeId,
+      effectivePrizeName,
+      effectivePriceCoins,
+      effectiveWinRewardPoints,
+      refundPlayAtomic,
+      refreshGuestState,
+      navigate,
+      showToast,
+    ]
   );
 
   // React to DROP_SENT_SIMULATION from crane/001/status (keep waiting for the 8-second auto-end!)
@@ -689,7 +824,7 @@ export function PlayView() {
       booth?.emergencyStopped
     ) {
       clearVideoAbortTimer();
-      endPlaySession('emergency_stopped', false);
+      endPlaySession('emergency_stopped', false, true, true);
       showToast('通信が切断されたため、プレイを中断しました。', 'error');
       return;
     }
@@ -699,10 +834,10 @@ export function PlayView() {
       return;
     }
 
-    // Explicit camera stop/offline aborts immediately for safety
+    // Explicit camera stop/offline aborts immediately for safety (and refunds LP)
     if (webrtcStats.status === 'offline' || webrtcStats.cameraOnline === false) {
       clearVideoAbortTimer();
-      endPlaySession('emergency_stopped', true);
+      endPlaySession('emergency_stopped', true, true, true);
       showToast('映像が停止したため、安全のためプレイを中断しました。', 'error');
       return;
     }
@@ -716,7 +851,7 @@ export function PlayView() {
     if (videoAbortTimerRef.current === null) {
       videoAbortTimerRef.current = window.setTimeout(() => {
         videoAbortTimerRef.current = null;
-        endPlaySession('emergency_stopped', true);
+        endPlaySession('emergency_stopped', true, true, true);
         showToast('映像が途切れたため、安全のためプレイを中断しました。', 'error');
       }, VIDEO_RECONNECT_GRACE_MS);
     }
@@ -808,6 +943,8 @@ export function PlayView() {
           await bridgeRef.current?.sendStop(booth.id, sessionId, tabIdRef.current);
           throw new Error(recorded.error || 'コインが不足しています。');
         }
+        activeCostCoinsRef.current = effectivePriceCoins;
+        deductedSplitRef.current = { free: effectivePriceCoins, paid: 0 };
         rightMovedMsRef.current = 0;
         depthMovedMsRef.current = 0;
         dropDeadlineRef.current = null;
@@ -816,7 +953,7 @@ export function PlayView() {
         setTimeLeftSec(booth.turnTimeSec);
         setStage('right');
         bridgeRef.current?.startKeepalive(() => {
-          endPlaySession('emergency_stopped', false, true);
+          endPlaySession('emergency_stopped', false, true, true);
           showToast('通信が途絶えたため、プレイを中断しました。', 'error');
         }, tabIdRef.current);
         showToast('ゲストプレイ開始！まず「→」ボタンを長押ししてください。', 'success');
@@ -846,6 +983,7 @@ export function PlayView() {
     const txId = `tx_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`;
     const expiresAt = Date.now() + booth.turnTimeSec * 1000;
 
+    let committedSplit = { free: 0, paid: 0 };
     try {
       await runTransaction(db, async (trx) => {
         const userRef = doc(db, 'users', firebaseUser.uid);
@@ -886,6 +1024,7 @@ export function PlayView() {
         const deductFree = Math.min(u.freeCoins, remain);
         remain -= deductFree;
         const deductPaid = Math.min(u.paidCoins, remain);
+        committedSplit = { free: deductFree, paid: deductPaid };
         const newFree = u.freeCoins - deductFree;
         const newPaid = u.paidCoins - deductPaid;
         const newCoins = newFree + newPaid;
@@ -947,14 +1086,15 @@ export function PlayView() {
         });
       });
 
-      // Send plaintext START through authenticated server proxy (server verifies booth lock + coin consumption + tabId & starts 100ms HEARTBEAT)
+      // Send plaintext START through authenticated server proxy (server verifies booth lock + per-prize coin consumption + tabId)
       const res = await bridgeRef.current?.sendCommand(booth.id, 'START', sessionId, {
         historyId,
         txId,
+        prizeId: effectivePrizeId || undefined,
         tabId: tabIdRef.current,
       });
       if (!res?.ok) {
-        // Release booth lock if START failed
+        // Release booth lock & automatically refund LP if START failed
         await updateDoc(doc(db, 'booths', booth.id), {
           currentPlayerId: null,
           currentPlayerName: null,
@@ -962,9 +1102,27 @@ export function PlayView() {
           turnExpiresAt: null,
           updatedAt: serverTimestamp(),
         }).catch(() => {});
-        throw new Error(res?.error || 'START信号の送信に失敗しました。');
+        const refunded = await refundPlayAtomic({
+          boothId: booth.id,
+          boothName: booth.name,
+          prizeName: effectivePrizeName,
+          historyId,
+          sessionId,
+          costCoins: effectivePriceCoins,
+          split: committedSplit,
+          reason: `${effectivePrizeName || booth.name} 開始エラー返金`,
+          guestFlag: false,
+        });
+        const baseErr = res?.error || 'START信号の送信に失敗しました。';
+        throw new Error(
+          refunded && effectivePriceCoins > 0
+            ? `${baseErr}（${effectivePriceCoins} LPを返金しました）`
+            : baseErr
+        );
       }
 
+      activeCostCoinsRef.current = effectivePriceCoins;
+      deductedSplitRef.current = committedSplit;
       rightMovedMsRef.current = 0;
       depthMovedMsRef.current = 0;
       dropDeadlineRef.current = null;
@@ -975,7 +1133,7 @@ export function PlayView() {
 
       // Keep browser alive signal going so server continues 100ms HEARTBEAT until BACK_OFF
       bridgeRef.current?.startKeepalive(() => {
-        endPlaySession('emergency_stopped', false);
+        endPlaySession('emergency_stopped', false, true, true);
         showToast('通信が途絶えたため、プレイを中断しました。', 'error');
       }, tabIdRef.current);
 

@@ -6,7 +6,7 @@ export type CoinTxType = 'consume' | 'grant' | 'refund' | 'adjust';
 export type NoticeCategory = 'info' | 'event' | 'maintenance' | 'prize';
 export type SupportRequestType = 'reset_position' | 'malfunction' | 'win_judgment';
 export type SupportRequestStatus = 'unread' | 'checking' | 'delayed' | 'resolved' | 'open' | 'dismissed';
-export type WinJudgmentStatus = 'pending' | 'won' | 'lost';
+export type WinJudgmentStatus = 'pending' | 'won' | 'lost' | 'refunded';
 
 export type RouteId =
   | 'home'
@@ -34,6 +34,7 @@ export interface UserProfile {
   totalPlays: number;
   totalWins: number;
   rewardPoints?: number;
+  lastRefundedPlayId?: string;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
 }
@@ -162,6 +163,7 @@ export interface WinJudgment {
   prizeName?: string;
   sessionId: string;
   historyId?: string | null;
+  costCoins?: number;
   rewardPoints: number;
   status: WinJudgmentStatus;
   judgedByUid?: string | null;
