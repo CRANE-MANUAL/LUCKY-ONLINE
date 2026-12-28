@@ -6,6 +6,7 @@ export type CoinTxType = 'consume' | 'grant' | 'refund' | 'adjust';
 export type NoticeCategory = 'info' | 'event' | 'maintenance' | 'prize';
 export type SupportRequestType = 'reset_position' | 'malfunction' | 'win_judgment';
 export type SupportRequestStatus = 'open' | 'resolved' | 'dismissed';
+export type WinJudgmentStatus = 'pending' | 'won' | 'lost';
 
 export type RouteId =
   | 'home'
@@ -32,6 +33,7 @@ export interface UserProfile {
   tickets: number;
   totalPlays: number;
   totalWins: number;
+  rewardPoints?: number;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
 }
@@ -80,6 +82,9 @@ export interface Prize {
   imageUrl?: string;
   stock: number;
   description?: string;
+  boothId?: string;
+  priceCoins?: number;
+  winRewardPoints?: number;
   isNew: boolean;
   isFeatured: boolean;
   createdAt?: Timestamp;
@@ -145,6 +150,26 @@ export interface SupportRequest {
   updatedAt?: Timestamp;
 }
 
+export interface WinJudgment {
+  id: string;
+  uid: string;
+  isGuest?: boolean;
+  displayName: string;
+  boothId: string;
+  boothCode?: string;
+  boothName: string;
+  prizeId?: string;
+  prizeName?: string;
+  sessionId: string;
+  historyId?: string | null;
+  rewardPoints: number;
+  status: WinJudgmentStatus;
+  judgedByUid?: string | null;
+  createdAt?: Timestamp;
+  judgedAt?: Timestamp | null;
+  expiresAt?: Timestamp;
+}
+
 export interface GlobalSettings {
   maintenanceMode: boolean;
   maintenanceMessage?: string;
@@ -153,6 +178,7 @@ export interface GlobalSettings {
   stunUrls?: string;
   defaultTurnTimeSec: number;
   defaultMaxMoveMs: number;
+  winRewardPoints?: number;
   updatedAt?: Timestamp;
 }
 

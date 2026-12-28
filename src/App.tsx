@@ -128,7 +128,7 @@ function AppShell() {
                 onClick={() => navigate(isAdmin ? 'admin' : 'mypage')}
                 className="min-h-[38px] px-4 py-1.5 rounded-xl bg-violet-600 hover:bg-violet-500 text-white text-xs font-semibold whitespace-nowrap shrink-0 tabular-nums"
               >
-                {isAdmin ? '管理者画面' : `${profile?.coins ?? 0} CP`}
+                {isAdmin ? '管理者画面' : `${profile?.coins ?? 0} LP`}
               </button>
             ) : (
               <button

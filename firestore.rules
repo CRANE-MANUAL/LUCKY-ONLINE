@@ -68,7 +68,7 @@ service cloud.firestore {
 
     function isValidUserProfile(data, uid) {
       return data.keys().hasAll(['uid', 'displayName', 'shortId', 'coins', 'freeCoins', 'paidCoins', 'tickets', 'totalPlays', 'totalWins', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['uid', 'displayName', 'email', 'shortId', 'coins', 'freeCoins', 'paidCoins', 'tickets', 'totalPlays', 'totalWins', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'email', 'shortId', 'coins', 'freeCoins', 'paidCoins', 'tickets', 'totalPlays', 'totalWins', 'rewardPoints', 'createdAt', 'updatedAt'])
         && data.uid is string && data.uid == uid && isValidId(data.uid)
         && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 64
         && isValidOptionalString(data, 'email', 200)
@@ -79,6 +79,7 @@ service cloud.firestore {
         && data.tickets is number && data.tickets >= 0
         && data.totalPlays is number && data.totalPlays >= 0
         && data.totalWins is number && data.totalWins >= 0
+        && (!('rewardPoints' in data) || (data.rewardPoints is number && data.rewardPoints >= 0))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -137,7 +138,7 @@ service cloud.firestore {
 
     function isValidPrize(data, prizeId) {
       return data.keys().hasAll(['id', 'title', 'category', 'stock', 'isNew', 'isFeatured', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'title', 'category', 'sizeText', 'imageUrl', 'stock', 'description', 'isNew', 'isFeatured', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'title', 'category', 'sizeText', 'imageUrl', 'stock', 'description', 'boothId', 'priceCoins', 'winRewardPoints', 'isNew', 'isFeatured', 'createdAt', 'updatedAt'])
         && data.id is string && data.id == prizeId && isValidId(data.id)
         && data.title is string && data.title.size() >= 1 && data.title.size() <= 100
         && data.category is string && data.category.size() <= 40
@@ -145,6 +146,9 @@ service cloud.firestore {
         && isValidOptionalString(data, 'imageUrl', 500)
         && data.stock is number && data.stock >= 0
         && isValidOptionalString(data, 'description', 600)
+        && isValidOptionalString(data, 'boothId', 64)
+        && (!('priceCoins' in data) || data.priceCoins == null || (data.priceCoins is number && data.priceCoins >= 0 && data.priceCoins <= 100000))
+        && (!('winRewardPoints' in data) || data.winRewardPoints == null || (data.winRewardPoints is number && data.winRewardPoints >= 0 && data.winRewardPoints <= 100000))
         && data.isNew is bool
         && data.isFeatured is bool
         && data.createdAt is timestamp
@@ -222,9 +226,35 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidWinJudgment(data, judgmentId) {
+      return data.keys().hasAll(['id', 'uid', 'displayName', 'boothId', 'boothName', 'sessionId', 'rewardPoints', 'status', 'createdAt'])
+        && data.keys().hasOnly(['id', 'uid', 'isGuest', 'displayName', 'boothId', 'boothCode', 'boothName', 'prizeId', 'prizeName', 'sessionId', 'historyId', 'rewardPoints', 'status', 'judgedByUid', 'createdAt', 'judgedAt', 'expiresAt'])
+        && data.id is string && data.id == judgmentId && isValidId(data.id)
+        && data.uid is string && isValidId(data.uid)
+        && (!('isGuest' in data) || data.isGuest is bool)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 64
+        && data.boothId is string && data.boothId.size() >= 1 && data.boothId.size() <= 64
+        && isValidOptionalString(data, 'boothCode', 24)
+        && data.boothName is string && data.boothName.size() <= 80
+        && isValidOptionalString(data, 'prizeId', 64)
+        && isValidOptionalString(data, 'prizeName', 100)
+        && data.sessionId is string && data.sessionId.size() >= 1 && data.sessionId.size() <= 128
+        && isValidOptionalString(data, 'historyId', 128)
+        && data.rewardPoints is number && data.rewardPoints >= 0 && data.rewardPoints <= 100000
+        && data.status in ['pending', 'won', 'lost']
+        && isValidOptionalString(data, 'judgedByUid', 128)
+        && data.createdAt is timestamp
+        && (!('judgedAt' in data) || data.judgedAt == null || data.judgedAt is timestamp)
+        && (!('expiresAt' in data) || data.expiresAt == null || data.expiresAt is timestamp);
+    }
+
+    function isWinJudgmentExpired(data) {
+      return ('createdAt' in data) && data.createdAt is timestamp && data.createdAt.toMillis() + 300000 <= request.time.toMillis();
+    }
+
     function isValidSettings(data) {
       return data.keys().hasAll(['maintenanceMode', 'defaultTurnTimeSec', 'defaultMaxMoveMs', 'updatedAt'])
-        && data.keys().hasOnly(['maintenanceMode', 'maintenanceMessage', 'mqttBrokerWssUrl', 'mqttTopicRoot', 'stunUrls', 'defaultTurnTimeSec', 'defaultMaxMoveMs', 'updatedAt'])
+        && data.keys().hasOnly(['maintenanceMode', 'maintenanceMessage', 'mqttBrokerWssUrl', 'mqttTopicRoot', 'stunUrls', 'defaultTurnTimeSec', 'defaultMaxMoveMs', 'winRewardPoints', 'updatedAt'])
         && data.maintenanceMode is bool
         && isValidOptionalString(data, 'maintenanceMessage', 400)
         && isValidOptionalString(data, 'mqttBrokerWssUrl', 300)
@@ -232,6 +262,7 @@ service cloud.firestore {
         && isValidOptionalString(data, 'stunUrls', 500)
         && data.defaultTurnTimeSec is number && data.defaultTurnTimeSec >= 15 && data.defaultTurnTimeSec <= 180
         && data.defaultMaxMoveMs is number && data.defaultMaxMoveMs >= 500 && data.defaultMaxMoveMs <= 15000
+        && (!('winRewardPoints' in data) || (data.winRewardPoints is number && data.winRewardPoints >= 0 && data.winRewardPoints <= 100000))
         && data.updatedAt is timestamp;
     }
 
@@ -267,16 +298,17 @@ service cloud.firestore {
       allow get: if isValidId(uid) && (isOwner(uid) || isAdmin());
       allow list: if isAdmin();
 
-      // Users register with strictly zero balances
+      // Users register with exact initial 2000 free coins and zero paid/reward balances
       allow create: if isValidId(uid)
         && isOwner(uid)
         && isValidUserProfile(incoming(), uid)
-        && incoming().coins == 0
-        && incoming().freeCoins == 0
+        && incoming().coins == 2000
+        && incoming().freeCoins == 2000
         && incoming().paidCoins == 0
         && incoming().tickets == 0
         && incoming().totalPlays == 0
         && incoming().totalWins == 0
+        && (!('rewardPoints' in incoming()) || incoming().rewardPoints == 0)
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
 
@@ -300,6 +332,17 @@ service cloud.firestore {
             && incoming().freeCoins <= existing().freeCoins
             && incoming().paidCoins <= existing().paidCoins
             && incoming().totalPlays == existing().totalPlays + 1
+          )
+          || (
+            // Broadcasters confirming a win may increment totalWins and rewardPoints only
+            isBroadcaster()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['totalWins', 'rewardPoints', 'updatedAt'])
+            && incoming().totalWins == existing().totalWins + 1
+            && (
+              !('rewardPoints' in incoming())
+              || (!('rewardPoints' in existing()) && incoming().rewardPoints >= 0 && incoming().rewardPoints <= 100000)
+              || (('rewardPoints' in existing()) && incoming().rewardPoints >= existing().rewardPoints && incoming().rewardPoints - existing().rewardPoints <= 100000)
+            )
           )
         );
 
@@ -419,6 +462,11 @@ service cloud.firestore {
             && incoming().result in ['completed', 'cancelled', 'emergency_stopped']
             && incoming().diff(existing()).affectedKeys().hasOnly(['result', 'latencyMs', 'rightMoveMs', 'depthMoveMs', 'endedAt'])
           )
+          || (
+            isBroadcaster()
+            && incoming().result == 'won'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['result'])
+          )
         );
       allow delete: if isValidId(historyId) && (isAdmin() || (isSignedIn() && existing().uid == request.auth.uid && isHistoryExpired(existing(), 'startedAt')));
     }
@@ -472,6 +520,30 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time;
       allow delete: if isValidId(requestId) && isAdmin();
+    }
+
+    // ---------- /winJudgments (5-minute TTL prompt for broadcasters) ----------
+    match /winJudgments/{judgmentId} {
+      allow get: if isValidId(judgmentId) && isSignedIn() && (isBroadcaster() || existing().uid == request.auth.uid);
+      allow list: if isSignedIn() && (isBroadcaster() || resource.data.uid == request.auth.uid);
+      allow create: if isValidId(judgmentId) && isVerified()
+        && isValidWinJudgment(incoming(), judgmentId)
+        && incoming().uid == request.auth.uid
+        && incoming().status == 'pending'
+        && incoming().createdAt == request.time;
+      allow update: if isValidId(judgmentId) && isBroadcaster()
+        && isValidWinJudgment(incoming(), judgmentId)
+        && incoming().id == existing().id
+        && incoming().uid == existing().uid
+        && incoming().boothId == existing().boothId
+        && incoming().sessionId == existing().sessionId
+        && incoming().createdAt == existing().createdAt
+        && existing().status == 'pending'
+        && incoming().status in ['won', 'lost']
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'judgedByUid', 'judgedAt'])
+        && incoming().judgedByUid == request.auth.uid
+        && incoming().judgedAt == request.time;
+      allow delete: if isValidId(judgmentId) && (isBroadcaster() || (isSignedIn() && existing().uid == request.auth.uid && isWinJudgmentExpired(existing())));
     }
 
     // ---------- /settings ----------

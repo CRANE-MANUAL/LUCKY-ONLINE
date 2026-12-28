@@ -1,0 +1,271 @@
+import { PlayResult } from '../types';
+
+export const GUEST_STORAGE_KEY = 'lucky_online_guest_v1';
+export const GUEST_INITIAL_FREE_COINS = 2000;
+const GUEST_HISTORY_TTL_MS = 30 * 60 * 1000;
+
+export interface GuestPlayRecord {
+  id: string;
+  boothId: string;
+  boothCode?: string;
+  boothName: string;
+  prizeName?: string;
+  costCoins: number;
+  result: PlayResult;
+  sessionId: string;
+  startedAtMs: number;
+  endedAtMs?: number;
+}
+
+export interface GuestCoinRecord {
+  id: string;
+  type: 'consume' | 'grant' | 'refund' | 'adjust';
+  amount: number;
+  balanceAfter: number;
+  reason: string;
+  orderCode: string;
+  boothId?: string;
+  createdAtMs: number;
+}
+
+export interface GuestState {
+  uid: string;
+  displayName: string;
+  coins: number;
+  freeCoins: number;
+  paidCoins: number;
+  rewardPoints: number;
+  totalPlays: number;
+  totalWins: number;
+  initialBonusGranted?: boolean;
+  playHistory: GuestPlayRecord[];
+  coinHistory: GuestCoinRecord[];
+}
+
+function generateGuestUid(): string {
+  const rand =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID().replace(/-/g, '')
+      : `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 12)}`;
+  return `guest_${rand}`.slice(0, 60);
+}
+
+function pruneHistory<T>(items: T[], getTs: (item: T) => number): T[] {
+  const cutoff = Date.now() - GUEST_HISTORY_TTL_MS;
+  return items.filter((item) => getTs(item) > cutoff).slice(0, 50);
+}
+
+export function generateDefaultUserName(): string {
+  const num = Math.floor(100000 + Math.random() * 900000);
+  return `user${num}`;
+}
+
+function createInitialGuestState(): GuestState {
+  return {
+    uid: generateGuestUid(),
+    displayName: generateDefaultUserName(),
+    coins: GUEST_INITIAL_FREE_COINS,
+    freeCoins: GUEST_INITIAL_FREE_COINS,
+    paidCoins: 0,
+    rewardPoints: 0,
+    totalPlays: 0,
+    totalWins: 0,
+    initialBonusGranted: true,
+    playHistory: [],
+    coinHistory: [],
+  };
+}
+
+export function loadGuestState(): GuestState {
+  if (typeof window === 'undefined' || !window.localStorage) {
+    return createInitialGuestState();
+  }
+  try {
+    const raw = window.localStorage.getItem(GUEST_STORAGE_KEY);
+    if (!raw) {
+      const initial = createInitialGuestState();
+      saveGuestState(initial);
+      return initial;
+    }
+    const parsed = JSON.parse(raw) as Partial<GuestState>;
+    if (!parsed.uid || !/^guest_[a-zA-Z0-9_-]{8,64}$/.test(parsed.uid)) {
+      const initial = createInitialGuestState();
+      saveGuestState(initial);
+      return initial;
+    }
+    let needsSave = false;
+    let displayName =
+      typeof parsed.displayName === 'string' && parsed.displayName.trim()
+        ? parsed.displayName.trim().slice(0, 32)
+        : '';
+    if (!displayName || displayName === 'ゲスト') {
+      displayName = generateDefaultUserName();
+      needsSave = true;
+    }
+    let freeCoins =
+      typeof parsed.freeCoins === 'number' && parsed.freeCoins >= 0
+        ? parsed.freeCoins
+        : GUEST_INITIAL_FREE_COINS;
+    const paidCoins =
+      typeof parsed.paidCoins === 'number' && parsed.paidCoins >= 0 ? parsed.paidCoins : 0;
+    let initialBonusGranted = parsed.initialBonusGranted === true;
+    if (!initialBonusGranted) {
+      // One-time upgrade from legacy 500 initial bonus to 2000
+      freeCoins += 1500;
+      initialBonusGranted = true;
+      needsSave = true;
+    }
+    const state: GuestState = {
+      uid: parsed.uid,
+      displayName,
+      coins: freeCoins + paidCoins,
+      freeCoins,
+      paidCoins,
+      rewardPoints:
+        typeof parsed.rewardPoints === 'number' && parsed.rewardPoints >= 0 ? parsed.rewardPoints : 0,
+      totalPlays:
+        typeof parsed.totalPlays === 'number' && parsed.totalPlays >= 0 ? parsed.totalPlays : 0,
+      totalWins:
+        typeof parsed.totalWins === 'number' && parsed.totalWins >= 0 ? parsed.totalWins : 0,
+      initialBonusGranted,
+      playHistory: pruneHistory(
+        Array.isArray(parsed.playHistory) ? parsed.playHistory : [],
+        (r) => r.startedAtMs || 0
+      ),
+      coinHistory: pruneHistory(
+        Array.isArray(parsed.coinHistory) ? parsed.coinHistory : [],
+        (r) => r.createdAtMs || 0
+      ),
+    };
+    if (needsSave) {
+      return saveGuestState(state);
+    }
+    return state;
+  } catch {
+    const initial = createInitialGuestState();
+    saveGuestState(initial);
+    return initial;
+  }
+}
+
+export function saveGuestState(state: GuestState): GuestState {
+  const cleaned: GuestState = {
+    ...state,
+    coins: Math.max(0, Math.round(state.freeCoins + state.paidCoins)),
+    freeCoins: Math.max(0, Math.round(state.freeCoins)),
+    paidCoins: Math.max(0, Math.round(state.paidCoins)),
+    rewardPoints: Math.max(0, Math.round(state.rewardPoints)),
+    playHistory: pruneHistory(state.playHistory, (r) => r.startedAtMs || 0),
+    coinHistory: pruneHistory(state.coinHistory, (r) => r.createdAtMs || 0),
+  };
+  if (typeof window !== 'undefined' && window.localStorage) {
+    try {
+      window.localStorage.setItem(GUEST_STORAGE_KEY, JSON.stringify(cleaned));
+    } catch {
+      // ignore storage quota errors
+    }
+  }
+  return cleaned;
+}
+
+export function recordGuestPlayStart(params: {
+  boothId: string;
+  boothCode?: string;
+  boothName: string;
+  prizeName?: string;
+  costCoins: number;
+  sessionId: string;
+  historyId: string;
+  orderCode: string;
+}): { ok: boolean; error?: string; state: GuestState } {
+  const current = loadGuestState();
+  if (current.coins < params.costCoins) {
+    return {
+      ok: false,
+      error: `コインが不足しています（必要: ${params.costCoins} LP / 保有: ${current.coins} LP）。`,
+      state: current,
+    };
+  }
+  let remain = params.costCoins;
+  const dFree = Math.min(current.freeCoins, remain);
+  remain -= dFree;
+  const dPaid = Math.min(current.paidCoins, remain);
+  const newFree = current.freeCoins - dFree;
+  const newPaid = current.paidCoins - dPaid;
+  const balanceAfter = newFree + newPaid;
+  const now = Date.now();
+
+  const next = saveGuestState({
+    ...current,
+    freeCoins: newFree,
+    paidCoins: newPaid,
+    coins: balanceAfter,
+    totalPlays: current.totalPlays + 1,
+    playHistory: [
+      {
+        id: params.historyId,
+        boothId: params.boothId,
+        boothCode: params.boothCode,
+        boothName: params.boothName,
+        prizeName: params.prizeName,
+        costCoins: params.costCoins,
+        result: 'playing',
+        sessionId: params.sessionId,
+        startedAtMs: now,
+      },
+      ...current.playHistory,
+    ],
+    coinHistory: [
+      {
+        id: `g_tx_${now}`,
+        type: 'consume',
+        amount: -params.costCoins,
+        balanceAfter,
+        reason: `${params.boothName} プレイ消費`,
+        orderCode: params.orderCode,
+        boothId: params.boothId,
+        createdAtMs: now,
+      },
+      ...current.coinHistory,
+    ],
+  });
+
+  return { ok: true, state: next };
+}
+
+export function finishGuestPlayRecord(historyId: string, result: PlayResult): GuestState {
+  const current = loadGuestState();
+  const nextHistory = current.playHistory.map((item) =>
+    item.id === historyId ? { ...item, result, endedAtMs: Date.now() } : item
+  );
+  return saveGuestState({ ...current, playHistory: nextHistory });
+}
+
+export function applyGuestWinReward(params: {
+  sessionId?: string | null;
+  points: number;
+}): GuestState {
+  const current = loadGuestState();
+  const reward = Math.max(0, Math.round(params.points));
+  const nextHistory = params.sessionId
+    ? current.playHistory.map((item) =>
+        item.sessionId === params.sessionId ? { ...item, result: 'won' as PlayResult } : item
+      )
+    : current.playHistory;
+  return saveGuestState({
+    ...current,
+    totalWins: current.totalWins + 1,
+    rewardPoints: current.rewardPoints + reward,
+    playHistory: nextHistory,
+  });
+}
+
+export function updateGuestDisplayName(displayName: string): GuestState {
+  const current = loadGuestState();
+  const nextName = displayName.trim().slice(0, 32);
+  if (!nextName) return current;
+  return saveGuestState({
+    ...current,
+    displayName: nextName,
+  });
+}

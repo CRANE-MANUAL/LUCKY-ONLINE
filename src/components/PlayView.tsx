@@ -29,6 +29,7 @@ import {
   updateDoc,
 } from 'firebase/firestore';
 import { useApp } from '../context/AppContext';
+import { apiUrl } from '../lib/api';
 import {
   db,
   generateOrderCode,
@@ -36,11 +37,17 @@ import {
   OperationType,
 } from '../lib/firebase';
 import {
+  finishGuestPlayRecord,
+  loadGuestState,
+  recordGuestPlayStart,
+} from '../lib/guestStore';
+import {
   INITIAL_SERVER_MQTT_STATUS,
   ServerMqttBridge,
   ServerMqttStatus,
 } from '../lib/mqttClient';
 import { createHistoryExpiresAt } from '../lib/historyCleanup';
+import { createWinJudgmentExpiresAt } from '../lib/winJudgmentCleanup';
 import { startCameraViewer, WebRtcSessionHandle, WebRtcStats } from '../lib/webrtc';
 import { Booth, QueueEntry, SupportRequestType, UserProfile } from '../types';
 
@@ -62,15 +69,35 @@ export function PlayView() {
   const {
     firebaseUser,
     profile,
+    guestState,
+    refreshGuestState,
+    winRewardPoints,
     isAdmin,
     booths,
+    prizes,
     selectedBoothId,
+    selectedPrizeId,
     settings,
     navigate,
     showToast,
   } = useApp();
 
   const booth = booths.find((b) => b.id === selectedBoothId) || null;
+  const selectedPrize =
+    (selectedPrizeId ? prizes.find((p) => p.id === selectedPrizeId) : undefined) ||
+    (booth?.prizeId ? prizes.find((p) => p.id === booth.prizeId) : undefined) ||
+    (booth ? prizes.find((p) => p.boothId === booth.id) : undefined) ||
+    null;
+  const effectivePrizeId = selectedPrize?.id || booth?.prizeId || '';
+  const effectivePrizeName = selectedPrize?.title || booth?.prizeName || booth?.name || '';
+  const effectivePriceCoins =
+    typeof selectedPrize?.priceCoins === 'number' && selectedPrize.priceCoins >= 0
+      ? selectedPrize.priceCoins
+      : (booth?.priceCoins ?? 0);
+  const effectiveWinRewardPoints =
+    typeof selectedPrize?.winRewardPoints === 'number' && selectedPrize.winRewardPoints >= 0
+      ? selectedPrize.winRewardPoints
+      : winRewardPoints;
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const relayImgRef = useRef<HTMLImageElement | null>(null);
   const videoStageRef = useRef<HTMLDivElement | null>(null);
@@ -117,8 +144,12 @@ export function PlayView() {
   const [supportNote, setSupportNote] = useState('');
   const [submittingSupport, setSubmittingSupport] = useState(false);
 
+  const activeUid = firebaseUser?.uid || guestState.uid;
+  const isGuestMode = !firebaseUser || !profile;
   const isMyTurn = Boolean(
-    booth && firebaseUser && booth.currentPlayerId === firebaseUser.uid && stage !== 'idle'
+    booth &&
+      stage !== 'idle' &&
+      (isGuestMode || booth.currentPlayerId === firebaseUser?.uid)
   );
   const myQueueIndex = firebaseUser
     ? queue.findIndex((q) => q.uid === firebaseUser.uid)
@@ -126,7 +157,7 @@ export function PlayView() {
   const isOccupiedByOther = Boolean(
     booth &&
       booth.currentPlayerId &&
-      booth.currentPlayerId !== firebaseUser?.uid &&
+      booth.currentPlayerId !== activeUid &&
       (!booth.turnExpiresAt || booth.turnExpiresAt > Date.now())
   );
   const isMySessionElsewhere = Boolean(
@@ -178,9 +209,9 @@ export function PlayView() {
   const isWebRtcVideoLive = isVideoLive && !isRelayVideoLive;
   const canOperate = isEspOnline && isVideoLive;
 
-  // Connect authenticated server-signaled WebRTC viewer automatically when user enters booth
+  // Connect server-signaled WebRTC viewer automatically (works for both signed-in users & guests up to 15 viewers)
   const startViewer = useCallback(() => {
-    if (!booth || !videoRef.current || !firebaseUser) return;
+    if (!booth || !videoRef.current) return;
     webrtcRef.current?.stop();
     webrtcRef.current = startCameraViewer({
       boothId: booth.id,
@@ -189,10 +220,10 @@ export function PlayView() {
       stunUrlsText: settings?.stunUrls,
       onStats: setWebrtcStats,
     });
-  }, [booth, firebaseUser, settings?.stunUrls]);
+  }, [booth, settings?.stunUrls]);
 
   useEffect(() => {
-    if (!booth || !firebaseUser) {
+    if (!booth) {
       setWebrtcStats({ status: 'idle', rttMs: null, fps: null });
       return;
     }
@@ -376,10 +407,17 @@ export function PlayView() {
   const endPlaySession = useCallback(
     async (
       result: 'completed' | 'cancelled' | 'emergency_stopped',
-      sendStopCommand = true
+      sendStopCommand = true,
+      returnHome = true
     ) => {
       if (endingRef.current) return;
       endingRef.current = true;
+      const hadActivePlay = stage !== 'idle' || Boolean(activeSessionId) || Boolean(activeHistoryId);
+      const finishedBooth = booth;
+      const finishedSessionId = activeSessionId;
+      const finishedHistoryId = activeHistoryId;
+      const guestFlag = !firebaseUser || !profile;
+
       try {
         if (safetyTimerRef.current !== null) {
           window.clearTimeout(safetyTimerRef.current);
@@ -389,36 +427,83 @@ export function PlayView() {
         activeChannelRef.current = null;
         bridgeRef.current?.stopKeepalive();
 
-        if (sendStopCommand && booth && firebaseUser) {
+        if (sendStopCommand && finishedBooth) {
           await bridgeRef.current?.sendStop(
-            booth.id,
-            activeSessionId || undefined,
+            finishedBooth.id,
+            finishedSessionId || undefined,
             tabIdRef.current
           );
         }
 
-        if (activeHistoryId) {
-          try {
-            await updateDoc(doc(db, 'playHistory', activeHistoryId), {
-              result,
-              latencyMs: null, // ESP32 has no PING/ACK -> honestly unmeasured
-              rightMoveMs: Math.round(rightMovedMsRef.current),
-              depthMoveMs: Math.round(depthMovedMsRef.current),
-              endedAt: serverTimestamp(),
-            });
-          } catch (err) {
-            console.warn('Failed to close playHistory:', err);
+        if (finishedHistoryId) {
+          if (guestFlag) {
+            finishGuestPlayRecord(finishedHistoryId, result);
+            refreshGuestState();
+          } else {
+            try {
+              await updateDoc(doc(db, 'playHistory', finishedHistoryId), {
+                result,
+                latencyMs: null, // ESP32 has no PING/ACK -> honestly unmeasured
+                rightMoveMs: Math.round(rightMovedMsRef.current),
+                depthMoveMs: Math.round(depthMovedMsRef.current),
+                endedAt: serverTimestamp(),
+              });
+            } catch (err) {
+              console.warn('Failed to close playHistory:', err);
+            }
+          }
+        }
+
+        // Send win-judgment prompt to broadcaster device when a play completes (auto-deletes after 5 min)
+        if (result === 'completed' && finishedBooth && finishedSessionId) {
+          const pts = Math.max(0, Math.min(100_000, Math.round(effectiveWinRewardPoints)));
+          if (guestFlag) {
+            fetch(apiUrl('/api/guest/judgment-request'), {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'X-Guest-Id': loadGuestState().uid,
+              },
+              body: JSON.stringify({
+                boothId: finishedBooth.id,
+                boothCode: finishedBooth.code || '',
+                boothName: finishedBooth.name || '',
+                prizeId: effectivePrizeId || undefined,
+                prizeName: effectivePrizeName,
+                sessionId: finishedSessionId,
+                rewardPoints: pts,
+              }),
+            }).catch(() => {});
+          } else if (firebaseUser && profile) {
+            const jId = `wjudge_${Date.now()}_${Math.random().toString(16).slice(2, 6)}`;
+            await setDoc(doc(db, 'winJudgments', jId), {
+              id: jId,
+              uid: firebaseUser.uid,
+              isGuest: false,
+              displayName: (profile.displayName || 'プレイヤー').slice(0, 64),
+              boothId: finishedBooth.id,
+              boothCode: (finishedBooth.code || '').slice(0, 24),
+              boothName: (finishedBooth.name || '').slice(0, 80),
+              prizeId: effectivePrizeId || null,
+              prizeName: effectivePrizeName.slice(0, 100),
+              sessionId: finishedSessionId,
+              historyId: finishedHistoryId || null,
+              rewardPoints: pts,
+              status: 'pending',
+              createdAt: serverTimestamp(),
+              expiresAt: createWinJudgmentExpiresAt(),
+            }).catch(() => {});
           }
         }
 
         if (
-          booth &&
+          finishedBooth &&
           firebaseUser &&
-          booth.currentPlayerId === firebaseUser.uid &&
-          (!activeSessionId || booth.currentSessionId === activeSessionId)
+          finishedBooth.currentPlayerId === firebaseUser.uid &&
+          (!finishedSessionId || finishedBooth.currentSessionId === finishedSessionId)
         ) {
           try {
-            await updateDoc(doc(db, 'booths', booth.id), {
+            await updateDoc(doc(db, 'booths', finishedBooth.id), {
               currentPlayerId: null,
               currentPlayerName: null,
               currentSessionId: null,
@@ -434,11 +519,17 @@ export function PlayView() {
         setActiveSessionId(null);
         setActiveHistoryId(null);
         setTimeLeftSec(0);
+
+        if (returnHome && hadActivePlay) {
+          webrtcRef.current?.stop();
+          webrtcRef.current = null;
+          navigate('home');
+        }
       } finally {
         endingRef.current = false;
       }
     },
-    [booth, firebaseUser, activeSessionId, activeHistoryId]
+    [booth, firebaseUser, profile, stage, activeSessionId, activeHistoryId, effectivePrizeId, effectivePrizeName, effectiveWinRewardPoints, refreshGuestState, navigate]
   );
 
   // React to DROP_SENT_SIMULATION from crane/001/status (keep waiting for the 8-second auto-end!)
@@ -650,13 +741,9 @@ export function PlayView() {
     };
   }, []);
 
-  // Start play: atomic Firestore lock/coin deduction + queue priority + plaintext START via server proxy
+  // Start play: guest local play OR atomic Firestore lock/coin deduction + queue priority + plaintext START via server proxy
   const handleStartPlay = async () => {
     if (!booth) return;
-    if (!firebaseUser || !profile) {
-      navigate('login');
-      return;
-    }
     if (settings?.maintenanceMode && !isAdmin) {
       showToast('現在メンテナンス中のためプレイできません。', 'error');
       return;
@@ -681,8 +768,68 @@ export function PlayView() {
       showToast('このブースは現在準備中のためプレイを開始できません。', 'error');
       return;
     }
-    if (profile.coins < booth.priceCoins) {
-      showToast(`コインが不足しています（必要: ${booth.priceCoins} CP / 保有: ${profile.coins} CP）。`, 'error');
+
+    // Login-free guest play (local storage balance/history + X-Guest-Id server command)
+    if (!firebaseUser || !profile) {
+      if (isOccupiedByOther || queue.length > 0) {
+        showToast('現在他のプレイヤーが利用中または予約待ちのため、空きが出るまでお待ちください。', 'info');
+        return;
+      }
+      const currentGuest = loadGuestState();
+      if (currentGuest.coins < effectivePriceCoins) {
+        showToast(
+          `コインが不足しています（必要: ${effectivePriceCoins} LP / 保有: ${currentGuest.coins} LP）。`,
+          'error'
+        );
+        return;
+      }
+      setBusyAction(true);
+      const sessionId = `sess_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`;
+      const historyId = `gplay_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`;
+      try {
+        const res = await bridgeRef.current?.sendCommand(booth.id, 'START', sessionId, {
+          tabId: tabIdRef.current,
+        });
+        if (!res?.ok) {
+          throw new Error(res?.error || 'START信号の送信に失敗しました。');
+        }
+        const recorded = recordGuestPlayStart({
+          boothId: booth.id,
+          boothCode: booth.code,
+          boothName: booth.name,
+          prizeName: effectivePrizeName,
+          costCoins: effectivePriceCoins,
+          sessionId,
+          historyId,
+          orderCode: generateOrderCode('GST'),
+        });
+        refreshGuestState();
+        if (!recorded.ok) {
+          await bridgeRef.current?.sendStop(booth.id, sessionId, tabIdRef.current);
+          throw new Error(recorded.error || 'コインが不足しています。');
+        }
+        rightMovedMsRef.current = 0;
+        depthMovedMsRef.current = 0;
+        dropDeadlineRef.current = null;
+        setActiveSessionId(sessionId);
+        setActiveHistoryId(historyId);
+        setTimeLeftSec(booth.turnTimeSec);
+        setStage('right');
+        bridgeRef.current?.startKeepalive(() => {
+          endPlaySession('emergency_stopped', false, true);
+          showToast('通信が途絶えたため、プレイを中断しました。', 'error');
+        }, tabIdRef.current);
+        showToast('ゲストプレイ開始！まず「→」ボタンを長押ししてください。', 'success');
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'プレイ開始に失敗しました。', 'error');
+      } finally {
+        setBusyAction(false);
+      }
+      return;
+    }
+
+    if (profile.coins < effectivePriceCoins) {
+      showToast(`コインが不足しています（必要: ${effectivePriceCoins} LP / 保有: ${profile.coins} LP）。`, 'error');
       return;
     }
 
@@ -731,11 +878,11 @@ export function PlayView() {
         if (queue.length > 0 && (!queueSnap.exists() || myQueueIndex !== 0)) {
           throw new Error('予約順にご案内中です。先頭の方の順番です。');
         }
-        if (u.coins < b.priceCoins) {
+        if (u.coins < effectivePriceCoins) {
           throw new Error('コイン残高が不足しています。');
         }
 
-        let remain = b.priceCoins;
+        let remain = effectivePriceCoins;
         const deductFree = Math.min(u.freeCoins, remain);
         remain -= deductFree;
         const deductPaid = Math.min(u.paidCoins, remain);
@@ -774,8 +921,8 @@ export function PlayView() {
           boothId: b.id,
           boothCode: b.code,
           boothName: b.name,
-          prizeName: b.prizeName || '',
-          costCoins: b.priceCoins,
+          prizeName: effectivePrizeName,
+          costCoins: effectivePriceCoins,
           result: 'playing',
           sessionId,
           latencyMs: null,
@@ -789,9 +936,9 @@ export function PlayView() {
           id: txId,
           uid: firebaseUser.uid,
           type: 'consume',
-          amount: -b.priceCoins,
+          amount: -effectivePriceCoins,
           balanceAfter: newCoins,
-          reason: `${b.name} プレイ消費`,
+          reason: `${effectivePrizeName || b.name} プレイ消費`.slice(0, 160),
           orderCode: generateOrderCode('PLAY'),
           boothId: b.id,
           createdByUid: firebaseUser.uid,
@@ -923,7 +1070,7 @@ export function PlayView() {
 
   // Step 2 & 3: RIGHT_ON (hold, max 10s) -> RIGHT_OFF (release)
   const handleRightStart = async () => {
-    if (stage !== 'right' || !booth || !firebaseUser || !activeSessionId) return;
+    if (stage !== 'right' || !booth || !activeSessionId) return;
     if (activeChannelRef.current) return;
     activeChannelRef.current = 'CH1';
     moveStartRef.current = Date.now();
@@ -941,7 +1088,7 @@ export function PlayView() {
   };
 
   const handleRightEnd = async () => {
-    if (activeChannelRef.current !== 'CH1' || !booth || !firebaseUser || !activeSessionId) return;
+    if (activeChannelRef.current !== 'CH1' || !booth || !activeSessionId) return;
     if (safetyTimerRef.current !== null) {
       window.clearTimeout(safetyTimerRef.current);
       safetyTimerRef.current = null;
@@ -959,7 +1106,7 @@ export function PlayView() {
 
   // Step 4 & 5: BACK_ON (hold, max 10s) -> BACK_OFF (release -> ESP32 auto drop, 8s countdown to auto-end & handoff)
   const handleDepthStart = async () => {
-    if (stage !== 'depth' || !booth || !firebaseUser || !activeSessionId) return;
+    if (stage !== 'depth' || !booth || !activeSessionId) return;
     if (activeChannelRef.current) return;
     activeChannelRef.current = 'CH2';
     moveStartRef.current = Date.now();
@@ -977,7 +1124,7 @@ export function PlayView() {
   };
 
   const handleDepthEnd = async () => {
-    if (activeChannelRef.current !== 'CH2' || !booth || !firebaseUser || !activeSessionId) return;
+    if (activeChannelRef.current !== 'CH2' || !booth || !activeSessionId) return;
     if (safetyTimerRef.current !== null) {
       window.clearTimeout(safetyTimerRef.current);
       safetyTimerRef.current = null;
@@ -1024,7 +1171,7 @@ export function PlayView() {
         boothId: booth.id,
         boothCode: (booth.code || '').slice(0, 24),
         boothName: (booth.name || '').slice(0, 80),
-        prizeName: (booth.prizeName || booth.name || '').slice(0, 100),
+        prizeName: effectivePrizeName.slice(0, 100),
         sessionId: activeSessionId || null,
         historyId: activeHistoryId || null,
         type: supportType,
@@ -1068,9 +1215,9 @@ export function PlayView() {
           type="button"
           onClick={() => {
             if (isMyTurn) {
-              endPlaySession('cancelled', true);
+              endPlaySession('cancelled', true, false);
             }
-            navigate('booths');
+            navigate('booths', null, null);
           }}
           className="inline-flex items-center gap-1 min-h-[40px] px-2 text-xs font-semibold text-zinc-200 hover:text-white whitespace-nowrap shrink-0"
         >
@@ -1078,8 +1225,10 @@ export function PlayView() {
           戻る
         </button>
         <div className="text-center min-w-0 flex-1">
-          <p className="text-sm font-bold truncate">{booth.name}</p>
-          <p className="text-[10px] font-mono text-zinc-400">{booth.code}</p>
+          <p className="text-sm font-bold truncate">{effectivePrizeName || booth.name}</p>
+          <p className="text-[10px] font-mono text-zinc-400 truncate">
+            {booth.code} · 獲得 +{effectiveWinRewardPoints}pt
+          </p>
         </div>
         {isAdmin ? (
           <button
@@ -1104,14 +1253,16 @@ export function PlayView() {
               <div>
                 <p className="text-[10px] text-zinc-400">1PLAY</p>
                 <p className="font-mono text-base font-bold text-white tabular-nums">
-                  {booth.priceCoins} <span className="text-[10px] text-violet-300">CP</span>
+                  {effectivePriceCoins} <span className="text-[10px] text-violet-300">LP</span>
                 </p>
               </div>
               <div className="h-7 w-px bg-white/10" />
               <div>
-                <p className="text-[10px] text-zinc-400">保有コイン</p>
+                <p className="text-[10px] text-zinc-400">
+                  {isGuestMode ? '保有コイン（ゲスト）' : '保有コイン'}
+                </p>
                 <p className="font-mono text-base font-bold text-violet-300 tabular-nums">
-                  {profile ? profile.coins : 0} <span className="text-[10px]">CP</span>
+                  {isGuestMode ? guestState.coins : profile.coins} <span className="text-[10px]">LP</span>
                 </p>
               </div>
             </div>
@@ -1163,8 +1314,8 @@ export function PlayView() {
                 <VideoOff className="w-10 h-10 text-zinc-600" />
                 <div className="space-y-1">
                   <p className="text-sm font-semibold text-zinc-200">
-                    {!firebaseUser
-                      ? '映像を表示するにはログインが必要です'
+                    {webrtcStats.error?.includes('満員')
+                      ? 'このブースはただいま満員です'
                       : webrtcStats.status === 'connecting'
                         ? '映像に接続中...'
                         : webrtcStats.status === 'reconnecting'
@@ -1176,29 +1327,19 @@ export function PlayView() {
                               : '映像未接続'}
                   </p>
                   <p className="text-xs text-zinc-400 max-w-sm leading-relaxed">
-                    {!firebaseUser
-                      ? 'ログインするとリアルタイム映像をご覧いただけます。'
+                    {webrtcStats.error?.includes('満員')
+                      ? webrtcStats.error
                       : 'しばらくお待ちいただくか、再接続をお試しください。'}
                   </p>
                 </div>
-                {firebaseUser ? (
-                  <button
-                    type="button"
-                    onClick={startViewer}
-                    className="inline-flex items-center gap-1.5 min-h-[40px] px-4 py-2 rounded-xl bg-[#2a2a36] hover:bg-[#343442] text-xs font-semibold text-zinc-100"
-                  >
-                    <RefreshCw className="w-3.5 h-3.5" />
-                    映像を再接続
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => navigate('login')}
-                    className="inline-flex items-center gap-1.5 min-h-[40px] px-4 py-2 rounded-xl bg-violet-600 hover:bg-violet-500 text-xs font-semibold text-white"
-                  >
-                    ログインする
-                  </button>
-                )}
+                <button
+                  type="button"
+                  onClick={startViewer}
+                  className="inline-flex items-center gap-1.5 min-h-[40px] px-4 py-2 rounded-xl bg-[#2a2a36] hover:bg-[#343442] text-xs font-semibold text-zinc-100"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  {webrtcStats.error?.includes('満員') ? '空き状況を更新' : '映像を再接続'}
+                </button>
               </div>
             )}
 
@@ -1328,7 +1469,7 @@ export function PlayView() {
                 >
                   <span>PLAY</span>
                   <span className="text-[11px] font-mono font-semibold text-violet-100 tabular-nums">
-                    {booth.priceCoins} CP
+                    {effectivePriceCoins} LP
                   </span>
                   {turnStartLeftSec !== null && (
                     <span className="text-[10px] font-sans font-bold text-amber-200 tabular-nums">
@@ -1338,14 +1479,10 @@ export function PlayView() {
                 </button>
               )}
 
-              {!firebaseUser && (
-                <button
-                  type="button"
-                  onClick={() => navigate('login')}
-                  className="text-xs text-violet-300 underline underline-offset-4"
-                >
-                  プレイするにはログインしてください
-                </button>
+              {isGuestMode && (
+                <p className="text-[11px] text-zinc-400 text-center">
+                  ログイン不要でゲストプレイ中（残高・履歴はこの端末に保存）
+                </p>
               )}
             </div>
           ) : (

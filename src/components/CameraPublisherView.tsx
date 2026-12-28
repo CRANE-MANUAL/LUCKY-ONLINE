@@ -1,24 +1,42 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Camera,
+  CheckCircle2,
   ChevronLeft,
   RefreshCw,
   ShieldAlert,
   Square,
   Sun,
+  Trophy,
   Users,
   Video,
   VideoOff,
+  XCircle,
 } from 'lucide-react';
-import { doc, serverTimestamp, updateDoc } from 'firebase/firestore';
+import {
+  collection,
+  deleteDoc,
+  doc,
+  increment,
+  limit,
+  onSnapshot,
+  query,
+  serverTimestamp,
+  updateDoc,
+  where,
+} from 'firebase/firestore';
 import { useApp } from '../context/AppContext';
+import { apiUrl } from '../lib/api';
 import { db } from '../lib/firebase';
 import {
   acquireCameraStream,
+  GuestJudgmentPrompt,
   startCameraPublisher,
   WebRtcPublisherHandle,
   WebRtcStats,
 } from '../lib/webrtc';
+import { isWinJudgmentExpired } from '../lib/winJudgmentCleanup';
+import { WinJudgment } from '../types';
 
 interface WakeLockSentinelLike {
   release: () => Promise<void>;
@@ -26,7 +44,20 @@ interface WakeLockSentinelLike {
 }
 
 export function CameraPublisherView() {
-  const { firebaseUser, isAdmin, isBroadcaster, booths, settings, navigate, showToast } = useApp();
+  const { firebaseUser, isAdmin, isBroadcaster, booths, prizes, settings, winRewardPoints, navigate, showToast } = useApp();
+
+  const getAuthoritativeRewardPoints = useCallback(
+    (prizeId?: string | null) => {
+      if (prizeId) {
+        const matched = prizes.find((p) => p.id === prizeId);
+        if (matched && typeof matched.winRewardPoints === 'number' && matched.winRewardPoints >= 0) {
+          return Math.max(0, Math.min(100_000, Math.round(matched.winRewardPoints)));
+        }
+      }
+      return Math.max(0, Math.min(100_000, Math.round(winRewardPoints)));
+    },
+    [prizes, winRewardPoints]
+  );
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const pubRef = useRef<WebRtcPublisherHandle | null>(null);
@@ -44,10 +75,58 @@ export function CameraPublisherView() {
   const [wakeLockState, setWakeLockState] = useState<'off' | 'active' | 'unsupported'>('off');
   const [stats, setStats] = useState<WebRtcStats>({ status: 'idle', rttMs: null, fps: null });
   const [errorText, setErrorText] = useState('');
+  const [fsJudgments, setFsJudgments] = useState<WinJudgment[]>([]);
+  const [guestJudgments, setGuestJudgments] = useState<GuestJudgmentPrompt[]>([]);
+  const [judgingId, setJudgingId] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
   useEffect(() => {
     if (!boothId && booths.length > 0) setBoothId(booths[0].id);
   }, [booths, boothId]);
+
+  // Tick every second to update remaining TTL countdown & auto-hide expired prompts
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      const now = Date.now();
+      setNowMs(now);
+      setGuestJudgments((prev) => prev.filter((j) => j.status === 'pending' && j.expiresAtMs > now));
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  // Subscribe to pending Firestore winJudgments for the selected booth (5-minute TTL)
+  useEffect(() => {
+    if (!firebaseUser || !isBroadcaster || !boothId) {
+      setFsJudgments([]);
+      return;
+    }
+    const q = query(
+      collection(db, 'winJudgments'),
+      where('boothId', '==', boothId),
+      limit(20)
+    );
+    const unsub = onSnapshot(
+      q,
+      (snap) => {
+        const now = Date.now();
+        const rows = snap.docs
+          .map((d) => ({ ...(d.data() as WinJudgment), id: d.id }))
+          .filter((j) => {
+            if (isWinJudgmentExpired(j.createdAt, j.expiresAt, now)) {
+              deleteDoc(doc(db, 'winJudgments', j.id)).catch(() => {});
+              return false;
+            }
+            return j.status === 'pending';
+          });
+        rows.sort((a, b) => (a.createdAt?.toMillis?.() || 0) - (b.createdAt?.toMillis?.() || 0));
+        setFsJudgments(rows);
+      },
+      (err) => {
+        console.warn('winJudgments listener error:', err.message);
+      }
+    );
+    return unsub;
+  }, [firebaseUser?.uid, isBroadcaster, boothId]);
 
   useEffect(() => {
     publishingRef.current = publishing;
@@ -171,6 +250,17 @@ export function CameraPublisherView() {
         stunUrlsText: settings?.stunUrls,
         adaptiveQuality,
         onStats: setStats,
+        onGuestJudgmentsSync: (items) => {
+          const now = Date.now();
+          setGuestJudgments(items.filter((j) => j.status === 'pending' && j.expiresAtMs > now));
+        },
+        onGuestJudgment: (item) => {
+          setGuestJudgments((prev) => {
+            if (prev.some((p) => p.id === item.id)) return prev;
+            return [...prev, item];
+          });
+          showToast('前回のプレイの獲得判定が届いています。', 'info');
+        },
       });
 
       setPublishing(true);
@@ -232,6 +322,82 @@ export function CameraPublisherView() {
       showToast(msg, 'error');
     } finally {
       setSwitchingCamera(false);
+    }
+  };
+
+  const handleResolveFirestoreJudgment = async (item: WinJudgment, won: boolean) => {
+    if (!firebaseUser) return;
+    setJudgingId(item.id);
+    const pts = getAuthoritativeRewardPoints(item.prizeId);
+    try {
+      await updateDoc(doc(db, 'winJudgments', item.id), {
+        status: won ? 'won' : 'lost',
+        judgedByUid: firebaseUser.uid,
+        judgedAt: serverTimestamp(),
+      });
+      if (won) {
+        await updateDoc(doc(db, 'users', item.uid), {
+          totalWins: increment(1),
+          rewardPoints: increment(pts),
+          updatedAt: serverTimestamp(),
+        });
+        if (item.historyId) {
+          await updateDoc(doc(db, 'playHistory', item.historyId), {
+            result: 'won',
+          }).catch(() => {});
+        }
+      }
+      // Immediately clean up resolved judgment record
+      await deleteDoc(doc(db, 'winJudgments', item.id)).catch(() => {});
+      showToast(
+        won
+          ? `${item.displayName} さんを獲得判定にしました（+${pts} pt 付与）。`
+          : `${item.displayName} さんを非獲得（ハズレ）にしました。`,
+        won ? 'success' : 'info'
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '判定処理に失敗しました。';
+      showToast(msg, 'error');
+    } finally {
+      setJudgingId(null);
+    }
+  };
+
+  const handleResolveGuestJudgment = async (item: GuestJudgmentPrompt, won: boolean) => {
+    if (!firebaseUser) return;
+    setJudgingId(item.id);
+    const pts = getAuthoritativeRewardPoints(item.prizeId);
+    try {
+      const token = await firebaseUser.getIdToken();
+      const res = await fetch(apiUrl('/api/win-judgment'), {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          boothId: item.boothId,
+          judgmentId: item.id,
+          won,
+          rewardPoints: pts,
+        }),
+      });
+      const json = (await res.json().catch(() => ({}))) as { error?: string; rewardPoints?: number };
+      if (!res.ok) {
+        throw new Error(json.error || '判定処理に失敗しました。');
+      }
+      setGuestJudgments((prev) => prev.filter((j) => j.id !== item.id));
+      showToast(
+        won
+          ? `ゲストを獲得判定にしました（+${json.rewardPoints ?? pts} pt 付与）。`
+          : 'ゲストを非獲得（ハズレ）にしました。',
+        won ? 'success' : 'info'
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '判定処理に失敗しました。';
+      showToast(msg, 'error');
+    } finally {
+      setJudgingId(null);
     }
   };
 
@@ -396,6 +562,102 @@ export function CameraPublisherView() {
             {errorText || stats.error}
           </p>
         )}
+
+        {/* Win Judgment Prompt Card (5-minute auto-delete) */}
+        {(() => {
+          const activeFs = fsJudgments.filter(
+            (j) => j.status === 'pending' && !isWinJudgmentExpired(j.createdAt, j.expiresAt, nowMs)
+          );
+          const activeGuest = guestJudgments.filter(
+            (j) => j.status === 'pending' && j.expiresAtMs > nowMs
+          );
+          type UnifiedJudgment =
+            | { source: 'firestore'; id: string; item: WinJudgment; displayName: string; prizeName: string; createdMs: number; expiresMs: number }
+            | { source: 'guest'; id: string; item: GuestJudgmentPrompt; displayName: string; prizeName: string; createdMs: number; expiresMs: number };
+
+          const pending: UnifiedJudgment[] = [
+            ...activeFs.map((j) => ({
+              source: 'firestore' as const,
+              id: j.id,
+              item: j,
+              displayName: j.displayName,
+              prizeName: j.prizeName || j.boothName,
+              createdMs: j.createdAt?.toMillis?.() || nowMs,
+              expiresMs: j.expiresAt?.toMillis?.() || (j.createdAt?.toMillis?.() || nowMs) + 300_000,
+            })),
+            ...activeGuest.map((j) => ({
+              source: 'guest' as const,
+              id: j.id,
+              item: j,
+              displayName: `${j.displayName}（ログインなし）`,
+              prizeName: j.prizeName || j.boothName,
+              createdMs: j.createdAtMs,
+              expiresMs: j.expiresAtMs,
+            })),
+          ].sort((a, b) => a.createdMs - b.createdMs);
+
+          if (pending.length === 0) return null;
+          const current = pending[0];
+          const remainSec = Math.max(0, Math.ceil((current.expiresMs - nowMs) / 1000));
+          const rm = Math.floor(remainSec / 60);
+          const rs = String(remainSec % 60).padStart(2, '0');
+          const awardPts = getAuthoritativeRewardPoints(current.item.prizeId);
+          const isBusy = judgingId === current.id;
+
+          return (
+            <div className="bg-violet-950/60 border-2 border-violet-400/70 rounded-2xl p-4 space-y-3 shadow-lg shadow-violet-950/40">
+              <div className="flex items-start justify-between gap-2">
+                <div className="space-y-0.5">
+                  <p className="text-sm font-bold text-white flex items-center gap-1.5">
+                    <Trophy className="w-4 h-4 text-amber-300" />
+                    前回のプレイは獲得でしたか？
+                  </p>
+                  <p className="text-xs text-violet-200">
+                    {current.displayName} / {current.prizeName}
+                  </p>
+                </div>
+                <div className="text-right shrink-0">
+                  <p className="text-[11px] font-mono text-amber-200 tabular-nums">
+                    あと {rm}:{rs} で削除
+                  </p>
+                  {pending.length > 1 && (
+                    <p className="text-[10px] text-violet-300 tabular-nums">
+                      他 {pending.length - 1} 件待ち
+                    </p>
+                  )}
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-2.5">
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={() =>
+                    current.source === 'firestore'
+                      ? handleResolveFirestoreJudgment(current.item, true)
+                      : handleResolveGuestJudgment(current.item, true)
+                  }
+                  className="min-h-[48px] px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-sm font-bold inline-flex items-center justify-center gap-1.5"
+                >
+                  <CheckCircle2 className="w-4 h-4" />
+                  獲得（+{awardPts}pt）
+                </button>
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={() =>
+                    current.source === 'firestore'
+                      ? handleResolveFirestoreJudgment(current.item, false)
+                      : handleResolveGuestJudgment(current.item, false)
+                  }
+                  className="min-h-[48px] px-3 rounded-xl bg-[#2f2f3b] hover:bg-[#3a3a48] border border-white/15 disabled:opacity-50 text-zinc-100 text-sm font-bold inline-flex items-center justify-center gap-1.5"
+                >
+                  <XCircle className="w-4 h-4" />
+                  ハズレ
+                </button>
+              </div>
+            </div>
+          );
+        })()}
 
         {/* Controls & Booth ID Camera Management */}
         <div className="bg-[#23232b] border border-white/10 rounded-2xl p-4 space-y-3 text-xs">

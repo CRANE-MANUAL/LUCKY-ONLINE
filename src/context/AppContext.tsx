@@ -12,6 +12,7 @@ import {
   setDoc,
   where,
 } from 'firebase/firestore';
+import { apiUrl } from '../lib/api';
 import {
   auth,
   BOOTSTRAP_ADMIN_EMAIL,
@@ -22,7 +23,9 @@ import {
   OperationType,
   testFirestoreConnection,
 } from '../lib/firebase';
+import { applyGuestWinReward, generateDefaultUserName, GuestState, loadGuestState } from '../lib/guestStore';
 import { cleanupExpiredHistory } from '../lib/historyCleanup';
+import { cleanupExpiredWinJudgments } from '../lib/winJudgmentCleanup';
 import {
   Booth,
   GlobalSettings,
@@ -43,6 +46,9 @@ interface AppContextValue {
   authReady: boolean;
   firebaseUser: User | null;
   profile: UserProfile | null;
+  guestState: GuestState;
+  refreshGuestState: () => void;
+  winRewardPoints: number;
   isAdmin: boolean;
   isBroadcaster: boolean;
   dbConnected: boolean;
@@ -53,10 +59,11 @@ interface AppContextValue {
   settings: GlobalSettings | null;
   route: RouteId;
   selectedBoothId: string | null;
+  selectedPrizeId: string | null;
   lastWinInfo: { boothName: string; prizeName: string; sessionId: string } | null;
   mqttCreds: MqttCredentials;
   setMqttCreds: (creds: MqttCredentials) => void;
-  navigate: (nextRoute: RouteId, boothId?: string | null) => void;
+  navigate: (nextRoute: RouteId, boothId?: string | null, prizeId?: string | null) => void;
   setLastWinInfo: (info: { boothName: string; prizeName: string; sessionId: string } | null) => void;
   loginWithGoogle: () => Promise<void>;
   logout: () => Promise<void>;
@@ -77,9 +84,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [authReady, setAuthReady] = useState(false);
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [profile, setProfile] = useState<UserProfile | null>(null);
+  const [guestState, setGuestState] = useState<GuestState>(() => loadGuestState());
   const [isAdmin, setIsAdmin] = useState(false);
   const [isBroadcasterDoc, setIsBroadcasterDoc] = useState(false);
   const [dbConnected, setDbConnected] = useState(false);
+
+  const refreshGuestState = useCallback(() => {
+    setGuestState(loadGuestState());
+  }, []);
 
   const [booths, setBooths] = useState<Booth[]>([]);
   const [boothsLoading, setBoothsLoading] = useState(true);
@@ -98,8 +110,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     return 'home';
   });
   const [selectedBoothId, setSelectedBoothId] = useState<string | null>(() => {
-    const parts = window.location.hash.split('booth=');
-    return parts[1] ? decodeURIComponent(parts[1].split('&')[0]) : null;
+    const queryStr = window.location.hash.split('?')[1] || '';
+    const params = new URLSearchParams(queryStr);
+    return params.get('booth');
+  });
+  const [selectedPrizeId, setSelectedPrizeId] = useState<string | null>(() => {
+    const queryStr = window.location.hash.split('?')[1] || '';
+    const params = new URLSearchParams(queryStr);
+    return params.get('prize');
   });
   const [lastWinInfo, setLastWinInfo] = useState<{ boothName: string; prizeName: string; sessionId: string } | null>(null);
 
@@ -119,12 +137,20 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
-  const navigate = useCallback((nextRoute: RouteId, boothId?: string | null) => {
+  const navigate = useCallback((nextRoute: RouteId, boothId?: string | null, prizeId?: string | null) => {
     setRoute(nextRoute);
     if (boothId !== undefined) {
       setSelectedBoothId(boothId);
     }
-    const qs = boothId ? `?booth=${encodeURIComponent(boothId)}` : '';
+    if (prizeId !== undefined) {
+      setSelectedPrizeId(prizeId);
+    } else if (boothId === null || nextRoute !== 'play') {
+      setSelectedPrizeId(null);
+    }
+    const params = new URLSearchParams();
+    if (boothId) params.set('booth', boothId);
+    if (prizeId) params.set('prize', prizeId);
+    const qs = params.toString() ? `?${params.toString()}` : '';
     window.location.hash = `#/${nextRoute}${qs}`;
     window.scrollTo({ top: 0, behavior: 'auto' });
   }, []);
@@ -189,15 +215,16 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         if (!snap.exists()) {
           await setDoc(userRef, {
             uid,
-            displayName: (firebaseUser.displayName || 'プレイヤー').slice(0, 64),
+            displayName: generateDefaultUserName(),
             email: firebaseUser.email || '',
             shortId: generateShortId(uid),
-            coins: 0,
-            freeCoins: 0,
+            coins: 2000,
+            freeCoins: 2000,
             paidCoins: 0,
             tickets: 0,
             totalPlays: 0,
             totalWins: 0,
+            rewardPoints: 0,
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
           });
@@ -233,6 +260,59 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     const timer = window.setInterval(run, 60_000);
     return () => window.clearInterval(timer);
   }, [authReady, firebaseUser?.uid, isAdmin]);
+
+  // Periodically auto-delete winJudgments records older than 5 minutes (broadcasters/admins)
+  const isBroadcaster = isAdmin || isBroadcasterDoc;
+  useEffect(() => {
+    if (!authReady || !firebaseUser || !isBroadcaster) return;
+    const run = () => {
+      cleanupExpiredWinJudgments().catch(() => {});
+    };
+    run();
+    const timer = window.setInterval(run, 60_000);
+    return () => window.clearInterval(timer);
+  }, [authReady, firebaseUser?.uid, isBroadcaster]);
+
+  // Poll pending win-reward awards for login-free guests (5-min server RAM TTL)
+  useEffect(() => {
+    if (!authReady || firebaseUser) return;
+    let cancelled = false;
+    const checkAwards = async () => {
+      if (cancelled || (typeof document !== 'undefined' && document.visibilityState !== 'visible')) return;
+      try {
+        const current = loadGuestState();
+        const res = await fetch(apiUrl('/api/guest/win-awards'), {
+          headers: { 'X-Guest-Id': current.uid },
+          cache: 'no-store',
+        });
+        if (!res.ok) return;
+        const json = (await res.json()) as {
+          awards?: { id: string; sessionId?: string; points: number }[];
+        };
+        if (Array.isArray(json.awards) && json.awards.length > 0) {
+          let totalPts = 0;
+          let latest = current;
+          for (const a of json.awards) {
+            const pts = Math.max(0, Math.round(Number(a.points) || 0));
+            latest = applyGuestWinReward({ sessionId: a.sessionId, points: pts });
+            totalPts += pts;
+          }
+          if (!cancelled) {
+            setGuestState(latest);
+            showToast(`獲得判定で +${totalPts} pt を獲得しました！`, 'success');
+          }
+        }
+      } catch {
+        // ignore transient network errors
+      }
+    };
+    const timer = window.setInterval(checkAwards, 8_000);
+    checkAwards();
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [authReady, firebaseUser, showToast]);
 
   // Live listener for database-backed booths (NO hardcoded fallback!)
   useEffect(() => {
@@ -344,8 +424,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         authReady,
         firebaseUser,
         profile,
+        guestState,
+        refreshGuestState,
+        winRewardPoints:
+          typeof settings?.winRewardPoints === 'number' && settings.winRewardPoints >= 0
+            ? settings.winRewardPoints
+            : 100,
         isAdmin,
-        isBroadcaster: isAdmin || isBroadcasterDoc,
+        isBroadcaster,
         dbConnected,
         booths,
         boothsLoading,
@@ -354,6 +440,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         settings,
         route,
         selectedBoothId,
+        selectedPrizeId,
         lastWinInfo,
         mqttCreds,
         setMqttCreds,

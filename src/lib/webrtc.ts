@@ -11,6 +11,7 @@ import {
 } from 'firebase/firestore';
 import { apiUrl } from './api';
 import { auth, db } from './firebase';
+import { loadGuestState } from './guestStore';
 
 export type WebRtcStatus =
   | 'idle'
@@ -46,11 +47,28 @@ export interface WebRtcPublisherHandle extends WebRtcSessionHandle {
   replaceStream: (nextStream: MediaStream) => Promise<void>;
 }
 
+export interface GuestJudgmentPrompt {
+  id: string;
+  uid: string;
+  displayName: string;
+  boothId: string;
+  boothCode: string;
+  boothName: string;
+  prizeId?: string;
+  prizeName: string;
+  sessionId: string;
+  rewardPoints: number;
+  status: 'pending' | 'won' | 'lost';
+  createdAtMs: number;
+  expiresAtMs: number;
+}
+
 interface TicketResponse {
   ticket: string;
   clientKey: string;
   boothId: string;
   role: 'publisher' | 'viewer';
+  maxViewers?: number;
   iceServers: RTCIceServer[];
 }
 
@@ -103,17 +121,36 @@ async function getIdToken(): Promise<string> {
   return user.getIdToken();
 }
 
+async function getViewerAuthHeaders(): Promise<Record<string, string>> {
+  const user = auth.currentUser;
+  if (user) {
+    const token = await user.getIdToken();
+    return { Authorization: `Bearer ${token}` };
+  }
+  return { 'X-Guest-Id': loadGuestState().uid };
+}
+
+class BoothFullError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'BoothFullError';
+  }
+}
+
 async function requestSignalingTicket(
   boothId: string,
   role: 'publisher' | 'viewer',
   extraStun?: string
 ): Promise<TicketResponse> {
-  const token = await getIdToken();
+  const authHeaders =
+    role === 'publisher'
+      ? { Authorization: `Bearer ${await getIdToken()}` }
+      : await getViewerAuthHeaders();
   const res = await fetch(apiUrl('/api/webrtc/ticket'), {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`,
+      ...authHeaders,
     },
     body: JSON.stringify({
       boothId,
@@ -125,6 +162,9 @@ async function requestSignalingTicket(
     throw new ServerSignalingUnavailableError(res.status);
   }
   const json = (await res.json().catch(() => ({}))) as Partial<TicketResponse> & { error?: string };
+  if (res.status === 429) {
+    throw new BoothFullError(json.error || 'このブースは満員です（同時閲覧上限15人）。しばらくお待ちください。');
+  }
   if (!res.ok || !json.ticket || !json.clientKey) {
     throw new Error(json.error || `シグナリング認証に失敗しました (${res.status})`);
   }
@@ -133,18 +173,22 @@ async function requestSignalingTicket(
     clientKey: json.clientKey,
     boothId: json.boothId || boothId,
     role: json.role || role,
+    maxViewers: typeof json.maxViewers === 'number' ? json.maxViewers : undefined,
     iceServers: Array.isArray(json.iceServers) && json.iceServers.length > 0 ? json.iceServers : DEFAULT_ICE_SERVERS,
   };
 }
 
 async function postSignal(payload: Record<string, unknown>): Promise<{ ok: boolean; status: number; viewerCount?: number; error?: string }> {
   try {
-    const token = await getIdToken();
+    const authHeaders =
+      payload.role === 'viewer'
+        ? await getViewerAuthHeaders()
+        : { Authorization: `Bearer ${await getIdToken()}` };
     const res = await fetch(apiUrl('/api/webrtc/signal'), {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
+        ...authHeaders,
       },
       body: JSON.stringify(payload),
     });
@@ -284,8 +328,18 @@ export function startCameraPublisher(params: {
   stunUrlsText?: string;
   adaptiveQuality?: boolean;
   onStats: (stats: WebRtcStats) => void;
+  onGuestJudgment?: (judgment: GuestJudgmentPrompt) => void;
+  onGuestJudgmentsSync?: (judgments: GuestJudgmentPrompt[]) => void;
 }): WebRtcPublisherHandle {
-  const { boothId, previewVideoEl, stunUrlsText, adaptiveQuality = true, onStats } = params;
+  const {
+    boothId,
+    previewVideoEl,
+    stunUrlsText,
+    adaptiveQuality = true,
+    onStats,
+    onGuestJudgment,
+    onGuestJudgmentsSync,
+  } = params;
   let currentStream = params.stream;
   let stopped = false;
   let es: EventSource | null = null;
@@ -586,6 +640,8 @@ export function startCameraPublisher(params: {
       relayCount?: number;
       sdp?: string;
       candidate?: string;
+      pendingGuestJudgments?: GuestJudgmentPrompt[];
+      judgment?: GuestJudgmentPrompt;
     };
     try {
       data = JSON.parse(raw);
@@ -597,6 +653,14 @@ export function startCameraPublisher(params: {
       if (data.relayNeeded) {
         syncRelayLoop(true, data.relayCount);
       }
+      if (Array.isArray(data.pendingGuestJudgments) && onGuestJudgmentsSync) {
+        onGuestJudgmentsSync(data.pendingGuestJudgments);
+      }
+      return;
+    }
+
+    if (data.type === 'win_judgment_prompt' && data.judgment && onGuestJudgment) {
+      onGuestJudgment(data.judgment);
       return;
     }
 
@@ -1627,6 +1691,17 @@ export function startCameraViewer(params: {
       if (stopped) return;
       if (err instanceof ServerSignalingUnavailableError) {
         startFirestoreViewerMode();
+        return;
+      }
+      if (err instanceof BoothFullError || (err instanceof Error && err.message.includes('満員'))) {
+        stopped = true;
+        onStats({
+          status: 'error',
+          rttMs: null,
+          fps: null,
+          cameraOnline: false,
+          error: err instanceof Error ? err.message : 'このブースは満員です（同時閲覧上限15人）。しばらくお待ちください。',
+        });
         return;
       }
       scheduleSignalingReconnect(err instanceof Error ? err.message : '映像接続認証エラー');

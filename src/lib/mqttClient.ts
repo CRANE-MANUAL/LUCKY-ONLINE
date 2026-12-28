@@ -1,5 +1,6 @@
 import { apiUrl } from './api';
 import { auth } from './firebase';
+import { loadGuestState } from './guestStore';
 
 export type ServerBrokerState =
   | 'unconfigured'
@@ -197,22 +198,27 @@ export class ServerMqttBridge {
     return user.getIdToken();
   }
 
+  private async getAuthHeaders(): Promise<Record<string, string>> {
+    const token = await this.getIdToken();
+    if (token) {
+      return { Authorization: `Bearer ${token}` };
+    }
+    return { 'X-Guest-Id': loadGuestState().uid };
+  }
+
   public async sendCommand(
     boothId: string,
     cmd: PlaintextCraneCommand,
     sessionId?: string,
     proof?: { historyId?: string; txId?: string; tabId?: string }
   ): Promise<{ ok: boolean; error?: string; status?: ServerMqttStatus }> {
-    const token = await this.getIdToken();
-    if (!token) {
-      return { ok: false, error: 'ログインが必要です。' };
-    }
+    const authHeaders = await this.getAuthHeaders();
     try {
       const res = await fetch(apiUrl('/api/mqtt/command'), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
+          ...authHeaders,
         },
         body: JSON.stringify({
           boothId,
@@ -270,18 +276,13 @@ export class ServerMqttBridge {
   public startKeepalive(onFail: () => void, tabId?: string): void {
     this.stopKeepalive();
     this.keepaliveTimer = window.setInterval(async () => {
-      const token = await this.getIdToken();
-      if (!token) {
-        this.stopKeepalive();
-        onFail();
-        return;
-      }
+      const authHeaders = await this.getAuthHeaders();
       try {
         const res = await fetch(apiUrl('/api/mqtt/keepalive'), {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            Authorization: `Bearer ${token}`,
+            ...authHeaders,
           },
           body: JSON.stringify({ tabId: tabId || '' }),
         });

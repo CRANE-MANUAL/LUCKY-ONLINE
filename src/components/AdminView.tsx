@@ -8,6 +8,7 @@ import {
   MessageSquareWarning,
   OctagonAlert,
   Package,
+  Pencil,
   Plus,
   Power,
   Settings,
@@ -45,7 +46,7 @@ import {
   ServerMqttBridge,
   ServerMqttStatus,
 } from '../lib/mqttClient';
-import { Booth, BoothStatus, NoticeCategory, SupportRequest, SupportRequestStatus, UserProfile } from '../types';
+import { Booth, BoothStatus, NoticeCategory, Prize, SupportRequest, SupportRequestStatus, UserProfile } from '../types';
 
 type AdminTab = 'booths' | 'prizes' | 'users' | 'support' | 'notices' | 'relay' | 'settings';
 
@@ -88,7 +89,18 @@ export function AdminView() {
   const [pSize, setPSize] = useState('');
   const [pImageUrl, setPImageUrl] = useState('');
   const [pStock, setPStock] = useState(1);
+  const [pBoothId, setPBoothId] = useState('');
+  const [pPriceCoins, setPPriceCoins] = useState('');
+  const [pWinRewardPoints, setPWinRewardPoints] = useState('');
   const [pDesc, setPDesc] = useState('');
+
+  // Prize edit modal
+  const [editPrize, setEditPrize] = useState<Prize | null>(null);
+  const [editPrizeTitle, setEditPrizeTitle] = useState('');
+  const [editPrizeStock, setEditPrizeStock] = useState(0);
+  const [editPrizeBoothId, setEditPrizeBoothId] = useState('');
+  const [editPrizePrice, setEditPrizePrice] = useState('');
+  const [editPrizeReward, setEditPrizeReward] = useState('');
 
   // Notice creation form
   const [nTitle, setNTitle] = useState('');
@@ -109,6 +121,7 @@ export function AdminView() {
   const [sStunUrls, setSStunUrls] = useState(settings?.stunUrls ?? 'stun:stun.l.google.com:19302');
   const [sDefaultTurn, setSDefaultTurn] = useState(settings?.defaultTurnTimeSec ?? 45);
   const [sDefaultMaxMove, setSDefaultMaxMove] = useState(settings?.defaultMaxMoveMs ?? 5000);
+  const [sWinRewardPoints, setSWinRewardPoints] = useState(settings?.winRewardPoints ?? 100);
 
   // Server-proxied MQTT status bridge
   const mqttRef = useRef<ServerMqttBridge | null>(null);
@@ -124,6 +137,7 @@ export function AdminView() {
       setSStunUrls(settings.stunUrls || 'stun:stun.l.google.com:19302');
       setSDefaultTurn(settings.defaultTurnTimeSec);
       setSDefaultMaxMove(settings.defaultMaxMoveMs);
+      setSWinRewardPoints(typeof settings.winRewardPoints === 'number' ? settings.winRewardPoints : 100);
     }
   }, [settings]);
 
@@ -311,6 +325,14 @@ export function AdminView() {
       return;
     }
     const id = `prize_${Date.now()}`;
+    const parsedPrice =
+      pPriceCoins.trim() === ''
+        ? null
+        : Math.max(0, Math.min(100000, Math.round(Number(pPriceCoins))));
+    const parsedReward =
+      pWinRewardPoints.trim() === ''
+        ? null
+        : Math.max(0, Math.min(100000, Math.round(Number(pWinRewardPoints))));
     try {
       await setDoc(doc(db, 'prizes', id), {
         id,
@@ -320,6 +342,9 @@ export function AdminView() {
         imageUrl: pImageUrl.trim().slice(0, 500),
         stock: Math.max(0, Math.round(pStock)),
         description: pDesc.trim().slice(0, 600),
+        boothId: pBoothId || '',
+        priceCoins: parsedPrice !== null && Number.isFinite(parsedPrice) ? parsedPrice : null,
+        winRewardPoints: parsedReward !== null && Number.isFinite(parsedReward) ? parsedReward : null,
         isNew: true,
         isFeatured: false,
         createdAt: serverTimestamp(),
@@ -328,10 +353,49 @@ export function AdminView() {
       setPTitle('');
       setPSize('');
       setPImageUrl('');
+      setPBoothId('');
+      setPPriceCoins('');
+      setPWinRewardPoints('');
       setPDesc('');
       showToast('景品を登録しました。', 'success');
     } catch (err) {
       handleFirestoreError(err, OperationType.CREATE, `prizes/${id}`);
+    }
+  };
+
+  const openEditPrize = (p: Prize) => {
+    setEditPrize(p);
+    setEditPrizeTitle(p.title);
+    setEditPrizeStock(p.stock);
+    setEditPrizeBoothId(p.boothId || '');
+    setEditPrizePrice(typeof p.priceCoins === 'number' ? String(p.priceCoins) : '');
+    setEditPrizeReward(typeof p.winRewardPoints === 'number' ? String(p.winRewardPoints) : '');
+  };
+
+  const handleSaveEditPrize = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editPrize || !editPrizeTitle.trim()) return;
+    const parsedPrice =
+      editPrizePrice.trim() === ''
+        ? null
+        : Math.max(0, Math.min(100000, Math.round(Number(editPrizePrice))));
+    const parsedReward =
+      editPrizeReward.trim() === ''
+        ? null
+        : Math.max(0, Math.min(100000, Math.round(Number(editPrizeReward))));
+    try {
+      await updateDoc(doc(db, 'prizes', editPrize.id), {
+        title: editPrizeTitle.trim().slice(0, 100),
+        stock: Math.max(0, Math.round(editPrizeStock)),
+        boothId: editPrizeBoothId || '',
+        priceCoins: parsedPrice !== null && Number.isFinite(parsedPrice) ? parsedPrice : null,
+        winRewardPoints: parsedReward !== null && Number.isFinite(parsedReward) ? parsedReward : null,
+        updatedAt: serverTimestamp(),
+      });
+      setEditPrize(null);
+      showToast('景品情報を更新しました。', 'success');
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `prizes/${editPrize.id}`);
     }
   };
 
@@ -374,7 +438,7 @@ export function AdminView() {
           expiresAt: createHistoryExpiresAt(),
         });
       });
-      showToast(`${delta >= 0 ? '+' : ''}${delta} CP を反映しました。`, 'success');
+      showToast(`${delta >= 0 ? '+' : ''}${delta} LP を反映しました。`, 'success');
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, `users/${grantUid}`);
     }
@@ -442,6 +506,7 @@ export function AdminView() {
         stunUrls: sStunUrls.trim().slice(0, 500),
         defaultTurnTimeSec: Math.min(Math.max(15, Math.round(sDefaultTurn)), 180),
         defaultMaxMoveMs: Math.min(Math.max(500, Math.round(sDefaultMaxMove)), 15000),
+        winRewardPoints: Math.min(Math.max(0, Math.round(sWinRewardPoints)), 100000),
         updatedAt: serverTimestamp(),
       });
       showToast('全体設定を保存しました。', 'success');
@@ -621,7 +686,7 @@ export function AdminView() {
             </label>
             <div className="grid grid-cols-3 gap-2">
               <label className="space-y-1">
-                <span className="text-zinc-300">料金(CP)</span>
+                <span className="text-zinc-300">料金(LP)</span>
                 <input
                   type="number"
                   min={0}
@@ -700,7 +765,7 @@ export function AdminView() {
 
                     <div className="flex flex-wrap items-center gap-3 text-zinc-300 tabular-nums">
                       <span>状態: <strong className={b.emergencyStopped ? 'text-red-400' : b.status === 'active' ? 'text-emerald-400' : 'text-amber-300'}>{b.emergencyStopped ? '緊急停止' : b.status === 'active' ? '稼働中' : b.status === 'maintenance' ? 'メンテ' : '停止中'}</strong></span>
-                      <span>料金: <strong>{b.priceCoins} CP</strong></span>
+                      <span>料金: <strong>{b.priceCoins} LP</strong></span>
                       <span>プレイ中: <strong>{b.currentPlayerName || 'なし'}</strong></span>
                       <span>待機: <strong>{b.queueCount}人</strong></span>
                     </div>
@@ -796,6 +861,47 @@ export function AdminView() {
               </label>
             </div>
             <label className="block space-y-1">
+              <span className="text-zinc-300">紐づけブース（複数景品を同じブースに紐づけ可）</span>
+              <select
+                value={pBoothId}
+                onChange={(e) => setPBoothId(e.target.value)}
+                className="w-full min-h-[40px] px-3 rounded-xl bg-[#18181f] border border-white/10 text-white"
+              >
+                <option value="">未指定（ブース側の設定を使用）</option>
+                {booths.map((b) => (
+                  <option key={b.id} value={b.id}>
+                    {b.name} ({b.code})
+                  </option>
+                ))}
+              </select>
+            </label>
+            <div className="grid grid-cols-2 gap-2.5">
+              <label className="space-y-1">
+                <span className="text-zinc-300">1プレイ料金（LP）</span>
+                <input
+                  type="number"
+                  min={0}
+                  max={100000}
+                  value={pPriceCoins}
+                  onChange={(e) => setPPriceCoins(e.target.value)}
+                  placeholder="空欄=ブース標準"
+                  className="w-full min-h-[40px] px-3 rounded-xl bg-[#18181f] border border-white/10 text-white tabular-nums placeholder:text-zinc-500"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-zinc-300">獲得時付与pt</span>
+                <input
+                  type="number"
+                  min={0}
+                  max={100000}
+                  value={pWinRewardPoints}
+                  onChange={(e) => setPWinRewardPoints(e.target.value)}
+                  placeholder="空欄=全体設定"
+                  className="w-full min-h-[40px] px-3 rounded-xl bg-[#18181f] border border-white/10 text-white tabular-nums placeholder:text-zinc-500"
+                />
+              </label>
+            </div>
+            <label className="block space-y-1">
               <span className="text-zinc-300">サイズ表記（任意）</span>
               <input value={pSize} onChange={(e) => setPSize(e.target.value)} placeholder="約20cm" className="w-full min-h-[40px] px-3 rounded-xl bg-[#18181f] border border-white/10 text-white" />
             </label>
@@ -818,21 +924,48 @@ export function AdminView() {
                 登録された景品はありません。
               </div>
             ) : (
-              prizes.map((p) => (
-                <div key={p.id} className="bg-[#23232b] border border-white/10 rounded-xl p-4 flex items-center justify-between gap-3 text-xs">
-                  <div>
-                    <p className="text-sm font-bold text-white">{p.title}</p>
-                    <p className="text-zinc-400 tabular-nums">{p.category} · 在庫 {p.stock} {p.sizeText ? `· ${p.sizeText}` : ''}</p>
+              prizes.map((p) => {
+                const linkedBooth = p.boothId ? booths.find((b) => b.id === p.boothId) : null;
+                return (
+                  <div key={p.id} className="bg-[#23232b] border border-white/10 rounded-xl p-4 flex items-center justify-between gap-3 text-xs">
+                    <div className="space-y-1 min-w-0">
+                      <p className="text-sm font-bold text-white truncate">{p.title}</p>
+                      <p className="text-zinc-400 tabular-nums">
+                        {p.category} · 在庫 {p.stock} {p.sizeText ? `· ${p.sizeText}` : ''}
+                      </p>
+                      <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-[11px] tabular-nums">
+                        <span className="text-zinc-300">
+                          ブース: <strong className={linkedBooth ? 'text-emerald-400' : 'text-zinc-400'}>{linkedBooth ? `${linkedBooth.name} (${linkedBooth.code})` : '未指定'}</strong>
+                        </span>
+                        <span className="text-violet-300">
+                          料金: <strong>{typeof p.priceCoins === 'number' ? `${p.priceCoins} LP` : 'ブース標準'}</strong>
+                        </span>
+                        <span className="text-amber-300">
+                          獲得時: <strong>{typeof p.winRewardPoints === 'number' ? `+${p.winRewardPoints} pt` : '全体設定'}</strong>
+                        </span>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => openEditPrize(p)}
+                        className="min-h-[36px] px-3 rounded-lg bg-[#2f2f3b] hover:bg-[#3a3a48] text-zinc-100 font-semibold inline-flex items-center gap-1"
+                      >
+                        <Pencil className="w-3.5 h-3.5" />
+                        編集
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => deleteDoc(doc(db, 'prizes', p.id)).then(() => showToast('景品を削除しました。', 'info'))}
+                        className="p-2 rounded-lg text-zinc-400 hover:text-red-300 hover:bg-red-500/15"
+                        aria-label="削除"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => deleteDoc(doc(db, 'prizes', p.id)).then(() => showToast('景品を削除しました。', 'info'))}
-                    className="p-2 rounded-lg text-zinc-400 hover:text-red-300 hover:bg-red-500/15"
-                  >
-                    <Trash2 className="w-4 h-4" />
-                  </button>
-                </div>
-              ))
+                );
+              })
             )}
           </div>
         </div>
@@ -857,7 +990,7 @@ export function AdminView() {
                 <option value="">選択してください</option>
                 {users.map((u) => (
                   <option key={u.uid} value={u.uid}>
-                    {u.displayName} ({u.shortId}) — {u.coins} CP
+                    {u.displayName} ({u.shortId}) — {u.coins} LP
                   </option>
                 ))}
               </select>
@@ -870,12 +1003,12 @@ export function AdminView() {
                   onChange={(e) => setGrantKind(e.target.value as 'free' | 'paid')}
                   className="w-full min-h-[40px] px-3 rounded-xl bg-[#18181f] border border-white/10 text-white"
                 >
-                  <option value="free">無償CP</option>
-                  <option value="paid">有償CP</option>
+                  <option value="free">無償LP</option>
+                  <option value="paid">有償LP</option>
                 </select>
               </label>
               <label className="space-y-1">
-                <span className="text-zinc-300">増減数（CP）</span>
+                <span className="text-zinc-300">増減数（LP）</span>
                 <input
                   type="number"
                   value={grantAmount}
@@ -968,7 +1101,7 @@ export function AdminView() {
                             {hasBroadcaster ? '配信権限を解除' : '配信権限を付与'}
                           </button>
                           <div className="text-right tabular-nums">
-                            <p className="font-mono font-bold text-violet-300">{u.coins} CP</p>
+                            <p className="font-mono font-bold text-violet-300">{u.coins} LP</p>
                             <p className="text-[10px] text-zinc-500">有償:{u.paidCoins} / 無償:{u.freeCoins}</p>
                           </div>
                         </div>
@@ -1222,6 +1355,13 @@ export function AdminView() {
               <input type="number" min={500} max={15000} value={sDefaultMaxMove} onChange={(e) => setSDefaultMaxMove(Number(e.target.value))} className="w-full min-h-[40px] px-3 rounded-xl bg-[#18181f] border border-white/10 text-white tabular-nums" />
             </label>
           </div>
+          <label className="block space-y-1">
+            <span className="text-zinc-300">獲得時に付与するポイント（pt）</span>
+            <input type="number" min={0} max={100000} value={sWinRewardPoints} onChange={(e) => setSWinRewardPoints(Number(e.target.value))} className="w-full min-h-[40px] px-3 rounded-xl bg-[#18181f] border border-white/10 text-white font-mono tabular-nums" />
+            <span className="text-[11px] text-zinc-400 block">
+              配信アカウントが「獲得」を押した際にプレイヤーへ付与されるポイントです（0〜100000）。
+            </span>
+          </label>
           <button type="submit" className="w-full min-h-[44px] rounded-xl bg-violet-600 hover:bg-violet-500 text-white font-semibold">
             設定を保存
           </button>
@@ -1236,7 +1376,7 @@ export function AdminView() {
               await updateBoothField(
                 priceEditBooth.id,
                 { priceCoins: Math.max(0, Math.round(priceEditValue)) },
-                `${priceEditBooth.name} の料金を ${Math.max(0, Math.round(priceEditValue))} CP に変更しました。`
+                `${priceEditBooth.name} の料金を ${Math.max(0, Math.round(priceEditValue))} LP に変更しました。`
               );
               setPriceEditBooth(null);
             }}
@@ -1244,7 +1384,7 @@ export function AdminView() {
           >
             <h3 className="text-sm font-bold text-white">料金変更：{priceEditBooth.name}</h3>
             <label className="block space-y-1">
-              <span className="text-zinc-300">1プレイ料金（CP）</span>
+              <span className="text-zinc-300">1プレイ料金（LP）</span>
               <input
                 type="number"
                 min={0}
@@ -1260,6 +1400,94 @@ export function AdminView() {
               <button
                 type="button"
                 onClick={() => setPriceEditBooth(null)}
+                className="min-h-[40px] px-4 rounded-xl bg-zinc-700 hover:bg-zinc-600 text-white font-semibold"
+              >
+                キャンセル
+              </button>
+              <button
+                type="submit"
+                className="min-h-[40px] px-5 rounded-xl bg-violet-600 hover:bg-violet-500 text-white font-semibold"
+              >
+                保存
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+      {editPrize && (
+        <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
+          <form
+            onSubmit={handleSaveEditPrize}
+            className="w-full max-w-md bg-[#23232b] border border-white/10 rounded-2xl p-5 space-y-4 text-xs"
+          >
+            <h3 className="text-sm font-bold text-white">景品編集：{editPrize.title}</h3>
+            <label className="block space-y-1">
+              <span className="text-zinc-300">景品名</span>
+              <input
+                value={editPrizeTitle}
+                onChange={(e) => setEditPrizeTitle(e.target.value)}
+                required
+                className="w-full min-h-[42px] px-3 rounded-xl bg-[#18181f] border border-white/10 text-white"
+              />
+            </label>
+            <label className="block space-y-1">
+              <span className="text-zinc-300">紐づけブース</span>
+              <select
+                value={editPrizeBoothId}
+                onChange={(e) => setEditPrizeBoothId(e.target.value)}
+                className="w-full min-h-[42px] px-3 rounded-xl bg-[#18181f] border border-white/10 text-white"
+              >
+                <option value="">未指定（ブース側の設定を使用）</option>
+                {booths.map((b) => (
+                  <option key={b.id} value={b.id}>
+                    {b.name} ({b.code})
+                  </option>
+                ))}
+              </select>
+            </label>
+            <div className="grid grid-cols-3 gap-2.5">
+              <label className="space-y-1">
+                <span className="text-zinc-300">在庫数</span>
+                <input
+                  type="number"
+                  min={0}
+                  value={editPrizeStock}
+                  onChange={(e) => setEditPrizeStock(Number(e.target.value))}
+                  className="w-full min-h-[42px] px-2.5 rounded-xl bg-[#18181f] border border-white/10 text-white tabular-nums"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-zinc-300">料金(LP)</span>
+                <input
+                  type="number"
+                  min={0}
+                  max={100000}
+                  value={editPrizePrice}
+                  onChange={(e) => setEditPrizePrice(e.target.value)}
+                  placeholder="ブース標準"
+                  className="w-full min-h-[42px] px-2.5 rounded-xl bg-[#18181f] border border-white/10 text-white tabular-nums placeholder:text-zinc-500"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-zinc-300">獲得時pt</span>
+                <input
+                  type="number"
+                  min={0}
+                  max={100000}
+                  value={editPrizeReward}
+                  onChange={(e) => setEditPrizeReward(e.target.value)}
+                  placeholder="全体設定"
+                  className="w-full min-h-[42px] px-2.5 rounded-xl bg-[#18181f] border border-white/10 text-white tabular-nums placeholder:text-zinc-500"
+                />
+              </label>
+            </div>
+            <p className="text-[11px] text-zinc-400">
+              料金・獲得時ptを空欄にすると、それぞれブース標準・全体設定が適用されます。
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setEditPrize(null)}
                 className="min-h-[40px] px-4 rounded-xl bg-zinc-700 hover:bg-zinc-600 text-white font-semibold"
               >
                 キャンセル

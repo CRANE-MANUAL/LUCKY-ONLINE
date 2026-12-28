@@ -12,12 +12,14 @@ import { Booth, Prize } from '../types';
 
 interface PlayablePrizeItem {
   key: string;
+  prizeId?: string;
   title: string;
   imageUrl?: string;
   category: string;
   sizeText?: string;
   stock?: number;
   priceCoins: number;
+  winRewardPoints?: number;
   boothId: string;
   boothCount: number;
   hasEmptyBooth: boolean;
@@ -36,12 +38,12 @@ function PrizePlayCard({
   onOpen,
 }: {
   item: PlayablePrizeItem;
-  onOpen: (boothId: string) => void;
+  onOpen: (boothId: string, prizeId?: string) => void;
 }) {
   return (
     <button
       type="button"
-      onClick={() => onOpen(item.boothId)}
+      onClick={() => onOpen(item.boothId, item.prizeId)}
       className="group bg-[#23232b] hover:bg-[#2a2a35] border border-white/10 rounded-xl overflow-hidden flex flex-col text-left transition-colors active:scale-[0.99]"
     >
       <div className="relative aspect-square w-full bg-[#2a2a35] flex items-center justify-center overflow-hidden">
@@ -71,7 +73,7 @@ function PrizePlayCard({
         <div className="mt-auto space-y-1.5">
           <div className="flex items-center justify-between gap-1 text-[10px] sm:text-[11px] tabular-nums">
             <span className="font-mono font-semibold text-violet-300">
-              {item.priceCoins} CP
+              {item.priceCoins} LP
             </span>
             <span
               className={`font-semibold truncate ${
@@ -81,6 +83,11 @@ function PrizePlayCard({
               {item.hasEmptyBooth ? '空台' : `待機 ${item.totalQueueCount}`}
             </span>
           </div>
+          {typeof item.winRewardPoints === 'number' && (
+            <p className="text-[9px] sm:text-[10px] text-amber-300/90 font-medium tabular-nums leading-none">
+              獲得 +{item.winRewardPoints}pt
+            </p>
+          )}
 
           <span className="w-full min-h-[30px] sm:min-h-[34px] px-2 py-1 rounded-lg bg-violet-600 group-hover:bg-violet-500 text-white text-[11px] sm:text-xs font-semibold flex items-center justify-center whitespace-nowrap">
             {item.hasEmptyBooth ? 'プレイ' : '予約・観戦'}
@@ -92,7 +99,7 @@ function PrizePlayCard({
 }
 
 export function HomeAndBoothsView({ mode }: { mode: 'home' | 'booths' }) {
-  const { booths, boothsLoading, prizes, notices, settings, isAdmin, navigate } = useApp();
+  const { booths, boothsLoading, prizes, notices, settings, winRewardPoints, isAdmin, navigate } = useApp();
   const [search, setSearch] = useState('');
   const [category, setCategory] = useState('ALL');
   // Show all active booths (not stopped / emergency stopped), even if ESP32 or camera is offline
@@ -101,8 +108,14 @@ export function HomeAndBoothsView({ mode }: { mode: 'home' | 'booths' }) {
     [booths]
   );
 
-  // Build prize-centric catalog from active booths
+  // Build prize-centric catalog:
+  // 1) Every prize explicitly linked to an active booth via prize.boothId gets its own card
+  //    (so one booth can offer multiple prizes with individual prices & win rewards).
+  // 2) Legacy active booths with no prize.boothId links fall back to booth.prizeId / booth.prizeName.
   const prizeItems = useMemo<PlayablePrizeItem[]>(() => {
+    const liveBoothMap = new Map<string, Booth>();
+    liveBooths.forEach((b) => liveBoothMap.set(b.id, b));
+
     const prizeById = new Map<string, Prize>();
     const prizeByTitle = new Map<string, Prize>();
     prizes.forEach((p) => {
@@ -110,26 +123,77 @@ export function HomeAndBoothsView({ mode }: { mode: 'home' | 'booths' }) {
       if (p.title) prizeByTitle.set(p.title.trim().toLowerCase(), p);
     });
 
+    const items: PlayablePrizeItem[] = [];
+    const coveredBoothIds = new Set<string>();
+
+    // Step 1: Explicitly linked prizes (prize.boothId -> active booth)
+    for (const prize of prizes) {
+      if (!prize.boothId) continue;
+      const booth = liveBoothMap.get(prize.boothId);
+      if (!booth) continue;
+      coveredBoothIds.add(booth.id);
+
+      const priceCoins =
+        typeof prize.priceCoins === 'number' && prize.priceCoins >= 0
+          ? prize.priceCoins
+          : booth.priceCoins;
+      const rewardPts =
+        typeof prize.winRewardPoints === 'number' && prize.winRewardPoints >= 0
+          ? prize.winRewardPoints
+          : winRewardPoints;
+
+      items.push({
+        key: `prize:${prize.id}:booth:${booth.id}`,
+        prizeId: prize.id,
+        title: prize.title.trim(),
+        imageUrl: prize.imageUrl || booth.prizeImageUrl,
+        category: prize.category || booth.category || '',
+        sizeText: prize.sizeText,
+        stock: prize.stock,
+        priceCoins,
+        winRewardPoints: rewardPts,
+        boothId: booth.id,
+        boothCount: 1,
+        hasEmptyBooth: !isBoothOccupied(booth),
+        totalQueueCount: booth.queueCount || 0,
+        searchableText: [
+          prize.title,
+          prize.category,
+          prize.description || '',
+          booth.name,
+          booth.code,
+        ]
+          .join(' ')
+          .toLowerCase(),
+      });
+    }
+
+    // Step 2: Legacy fallback for active booths that have no prizes linked via prize.boothId
     const grouped = new Map<
       string,
       {
+        prizeId?: string;
         title: string;
         imageUrl?: string;
         category: string;
         sizeText?: string;
         stock?: number;
+        priceOverride?: number;
+        rewardOverride?: number;
         booths: Booth[];
         extraTerms: string[];
       }
     >();
 
     for (const booth of liveBooths) {
+      if (coveredBoothIds.has(booth.id)) continue;
+
       const matchedPrize =
         (booth.prizeId ? prizeById.get(booth.prizeId) : undefined) ||
         (booth.prizeName ? prizeByTitle.get(booth.prizeName.trim().toLowerCase()) : undefined);
 
       const title = (matchedPrize?.title || booth.prizeName || booth.name).trim();
-      const key = matchedPrize ? `prize:${matchedPrize.id}` : `title:${title.toLowerCase()}`;
+      const key = matchedPrize ? `legacy:${matchedPrize.id}` : `title:${title.toLowerCase()}`;
       const imageUrl = matchedPrize?.imageUrl || booth.prizeImageUrl;
       const itemCategory = matchedPrize?.category || booth.category || '';
 
@@ -140,18 +204,27 @@ export function HomeAndBoothsView({ mode }: { mode: 'home' | 'booths' }) {
         existing.extraTerms.push(booth.name, booth.code);
       } else {
         grouped.set(key, {
+          prizeId: matchedPrize?.id,
           title,
           imageUrl,
           category: itemCategory,
           sizeText: matchedPrize?.sizeText,
           stock: matchedPrize?.stock,
+          priceOverride:
+            typeof matchedPrize?.priceCoins === 'number' && matchedPrize.priceCoins >= 0
+              ? matchedPrize.priceCoins
+              : undefined,
+          rewardOverride:
+            typeof matchedPrize?.winRewardPoints === 'number' && matchedPrize.winRewardPoints >= 0
+              ? matchedPrize.winRewardPoints
+              : undefined,
           booths: [booth],
           extraTerms: [booth.name, booth.code, matchedPrize?.description || booth.prizeDescription || ''],
         });
       }
     }
 
-    return Array.from(grouped.entries()).map(([key, g]) => {
+    for (const [key, g] of grouped.entries()) {
       const sortedBooths = [...g.booths].sort((a, b) => {
         const aOcc = isBoothOccupied(a) ? 1 : 0;
         const bOcc = isBoothOccupied(b) ? 1 : 0;
@@ -161,24 +234,28 @@ export function HomeAndBoothsView({ mode }: { mode: 'home' | 'booths' }) {
       const primary = sortedBooths[0];
       const hasEmptyBooth = g.booths.some((b) => !isBoothOccupied(b));
       const totalQueueCount = g.booths.reduce((sum, b) => sum + (b.queueCount || 0), 0);
-      const minPrice = Math.min(...g.booths.map((b) => b.priceCoins));
+      const minPrice = g.priceOverride ?? Math.min(...g.booths.map((b) => b.priceCoins));
 
-      return {
+      items.push({
         key,
+        prizeId: g.prizeId,
         title: g.title,
         imageUrl: g.imageUrl,
         category: g.category,
         sizeText: g.sizeText,
         stock: g.stock,
         priceCoins: minPrice,
+        winRewardPoints: g.rewardOverride ?? winRewardPoints,
         boothId: primary.id,
         boothCount: g.booths.length,
         hasEmptyBooth,
         totalQueueCount,
         searchableText: [g.title, g.category, ...g.extraTerms].join(' ').toLowerCase(),
-      };
-    });
-  }, [liveBooths, prizes]);
+      });
+    }
+
+    return items;
+  }, [liveBooths, prizes, winRewardPoints]);
 
   const categories = useMemo(() => {
     const set = new Set<string>();
@@ -306,7 +383,7 @@ export function HomeAndBoothsView({ mode }: { mode: 'home' | 'booths' }) {
               <PrizePlayCard
                 key={item.key}
                 item={item}
-                onOpen={(boothId) => navigate('play', boothId)}
+                onOpen={(boothId, prizeId) => navigate('play', boothId, prizeId ?? null)}
               />
             ))}
           </div>

@@ -37,6 +37,7 @@
         "tickets": { "type": "number" },
         "totalPlays": { "type": "number" },
         "totalWins": { "type": "number" },
+        "rewardPoints": { "type": "number" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -115,6 +116,9 @@
         "imageUrl": { "type": "string", "maxLength": 500 },
         "stock": { "type": "number" },
         "description": { "type": "string", "maxLength": 600 },
+        "boothId": { "type": "string", "maxLength": 64 },
+        "priceCoins": { "type": "number" },
+        "winRewardPoints": { "type": "number" },
         "isNew": { "type": "boolean" },
         "isFeatured": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" },
@@ -201,6 +205,31 @@
       },
       "required": ["id", "uid", "displayName", "boothId", "boothName", "type", "status", "createdAt", "updatedAt"]
     },
+    "WinJudgment": {
+      "title": "WinJudgment",
+      "description": "Broadcaster win judgment prompt shown after each play and auto-deleted after 5 minutes.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "isGuest": { "type": "boolean" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "boothId": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "boothCode": { "type": "string", "maxLength": 24 },
+        "boothName": { "type": "string", "maxLength": 80 },
+        "prizeId": { "type": "string", "maxLength": 64 },
+        "prizeName": { "type": "string", "maxLength": 100 },
+        "sessionId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "historyId": { "type": "string", "maxLength": 128 },
+        "rewardPoints": { "type": "number" },
+        "status": { "type": "string", "enum": ["pending", "won", "lost"] },
+        "judgedByUid": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "judgedAt": { "type": "string", "format": "date-time" },
+        "expiresAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "uid", "displayName", "boothId", "boothName", "sessionId", "rewardPoints", "status", "createdAt"]
+    },
     "GlobalSettings": {
       "title": "GlobalSettings",
       "description": "Public global platform settings (non-secret).",
@@ -213,6 +242,7 @@
         "stunUrls": { "type": "string", "maxLength": 500 },
         "defaultTurnTimeSec": { "type": "number" },
         "defaultMaxMoveMs": { "type": "number" },
+        "winRewardPoints": { "type": "number" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["maintenanceMode", "defaultTurnTimeSec", "defaultMaxMoveMs", "updatedAt"]
@@ -274,6 +304,10 @@
     "/supportRequests/{requestId}": {
       "schema": { "$ref": "#/entities/SupportRequest" },
       "description": "Player support requests submitted from the play screen."
+    },
+    "/winJudgments/{judgmentId}": {
+      "schema": { "$ref": "#/entities/WinJudgment" },
+      "description": "Per-play win judgment records shown to broadcasters and auto-deleted after 5 minutes."
     },
     "/settings/{settingId}": {
       "schema": { "$ref": "#/entities/GlobalSettings" },
