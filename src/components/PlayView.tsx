@@ -114,6 +114,9 @@ export function PlayView() {
   const videoAbortTimerRef = useRef<number | null>(null);
   const turnStartDeadlineRef = useRef<number | null>(null);
   const autoYieldingRef = useRef(false);
+  const inQueueRef = useRef<{ boothId: string; uid: string } | null>(null);
+  const selfLeavingQueueRef = useRef(false);
+  const prevMyQueueIndexRef = useRef(-1);
   const tabIdRef = useRef<string>(
     typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
       ? crypto.randomUUID()
@@ -729,6 +732,85 @@ export function PlayView() {
     return () => document.removeEventListener('visibilitychange', onHidden);
   }, [stage, endPlaySession]);
 
+  // Helper: release waiting queue reservation atomically if still queued and not actively playing
+  const leaveQueueOnExit = useCallback(async (targetBoothId: string, uid: string) => {
+    selfLeavingQueueRef.current = true;
+    try {
+      const boothRef = doc(db, 'booths', targetBoothId);
+      const entryRef = doc(db, 'booths', targetBoothId, 'queue', uid);
+      await runTransaction(db, async (trx) => {
+        const [boothSnap, entrySnap] = await Promise.all([
+          trx.get(boothRef),
+          trx.get(entryRef),
+        ]);
+        if (!entrySnap.exists() || !boothSnap.exists()) return;
+        const b = boothSnap.data() as Booth;
+        if (b.currentPlayerId === uid) return;
+        trx.delete(entryRef);
+        if ((b.queueCount || 0) > 0) {
+          trx.update(boothRef, {
+            queueCount: b.queueCount - 1,
+            updatedAt: serverTimestamp(),
+          });
+        }
+      });
+    } catch {
+      // ignore best-effort exit cleanup failure
+    }
+  }, []);
+
+  // Track active queue membership so unmount / booth change / tab close cancels reservation
+  useEffect(() => {
+    if (booth && firebaseUser && myQueueIndex >= 0 && stage === 'idle') {
+      inQueueRef.current = { boothId: booth.id, uid: firebaseUser.uid };
+    } else if (myQueueIndex < 0) {
+      inQueueRef.current = null;
+    }
+  }, [booth?.id, firebaseUser?.uid, myQueueIndex, stage]);
+
+  // Notify if broadcaster skipped or removed our waiting queue entry
+  useEffect(() => {
+    const prev = prevMyQueueIndexRef.current;
+    prevMyQueueIndexRef.current = myQueueIndex;
+    if (prev >= 0 && myQueueIndex === -1 && stage === 'idle') {
+      if (selfLeavingQueueRef.current) {
+        selfLeavingQueueRef.current = false;
+      } else {
+        showToast('順番がスキップまたは解除されました。', 'info');
+      }
+    }
+  }, [myQueueIndex, stage, showToast]);
+
+  // Invalidate reservation immediately when leaving the booth screen or switching booths
+  useEffect(() => {
+    const activeBoothId = booth?.id;
+    const activeUserUid = firebaseUser?.uid;
+    return () => {
+      const queued = inQueueRef.current;
+      if (
+        queued &&
+        (!activeBoothId || queued.boothId === activeBoothId) &&
+        (!activeUserUid || queued.uid === activeUserUid)
+      ) {
+        inQueueRef.current = null;
+        void leaveQueueOnExit(queued.boothId, queued.uid);
+      }
+    };
+  }, [booth?.id, firebaseUser?.uid, leaveQueueOnExit]);
+
+  // Best-effort cancellation when closing/reloading tab or leaving the app
+  useEffect(() => {
+    const onPageHide = () => {
+      const queued = inQueueRef.current;
+      if (queued) {
+        inQueueRef.current = null;
+        void leaveQueueOnExit(queued.boothId, queued.uid);
+      }
+    };
+    window.addEventListener('pagehide', onPageHide);
+    return () => window.removeEventListener('pagehide', onPageHide);
+  }, [leaveQueueOnExit]);
+
   // Auto-yield turn after 20s if it's my turn and another player is waiting behind me
   const shouldCountTurnStart = Boolean(
     booth &&
@@ -754,6 +836,8 @@ export function PlayView() {
     const yieldTurn = async () => {
       if (autoYieldingRef.current) return;
       autoYieldingRef.current = true;
+      selfLeavingQueueRef.current = true;
+      inQueueRef.current = null;
       try {
         const boothRef = doc(db, 'booths', booth.id);
         const entryRef = doc(db, 'booths', booth.id, 'queue', firebaseUser.uid);
@@ -985,6 +1069,7 @@ export function PlayView() {
 
     let committedSplit = { free: 0, paid: 0 };
     try {
+      selfLeavingQueueRef.current = true;
       await runTransaction(db, async (trx) => {
         const userRef = doc(db, 'users', firebaseUser.uid);
         const boothRef = doc(db, 'booths', booth.id);
@@ -1160,6 +1245,8 @@ export function PlayView() {
       const entryRef = doc(db, 'booths', booth.id, 'queue', firebaseUser.uid);
 
       if (myQueueIndex >= 0) {
+        selfLeavingQueueRef.current = true;
+        inQueueRef.current = null;
         await runTransaction(db, async (trx) => {
           const [boothSnap, entrySnap] = await Promise.all([
             trx.get(boothRef),
@@ -1213,7 +1300,7 @@ export function PlayView() {
             updatedAt: serverTimestamp(),
           });
         });
-        showToast('順番待ちに予約しました。', 'success');
+        showToast('順番待ちに予約しました（ブースから離れると解除されます）。', 'success');
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : null;
@@ -1375,6 +1462,9 @@ export function PlayView() {
           onClick={() => {
             if (isMyTurn) {
               endPlaySession('cancelled', true, false);
+            } else if (booth && firebaseUser && myQueueIndex >= 0) {
+              inQueueRef.current = null;
+              void leaveQueueOnExit(booth.id, firebaseUser.uid);
             }
             navigate('booths', null, null);
           }}
@@ -1797,6 +1887,7 @@ export function PlayView() {
               <li>「↑」ボタンを長押しして奥へ移動し、離すと自動でアームが下降します（最大10秒）。</li>
               <li>下降開始から8秒経過すると自動で終了し、次の予約者へ交代します（続けて遊ぶ場合は再度予約できます）。</li>
               <li>同じアカウントで複数端末・複数タブ・複数ブースを同時に予約・プレイすることはできません。</li>
+              <li>予約中にこのブース画面から離れると、予約は自動で無効（解除）になります。</li>
               <li>映像や通信が途切れた場合は、安全のため自動で停止します。</li>
             </ol>
             {booth.playRule && (

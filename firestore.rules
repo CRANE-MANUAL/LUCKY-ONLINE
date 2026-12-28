@@ -470,7 +470,7 @@ service cloud.firestore {
           && isValidQueueEntry(incoming(), uid)
           && incoming().joinedAt == request.time;
         allow update: if false;
-        allow delete: if isValidId(boothId) && isValidId(uid) && (isOwner(uid) || isAdmin());
+        allow delete: if isValidId(boothId) && isValidId(uid) && (isOwner(uid) || isBroadcaster());
       }
 
       // WebRTC Signaling Subcollection (used when server SSE signaling is unavailable, e.g. static deployments)

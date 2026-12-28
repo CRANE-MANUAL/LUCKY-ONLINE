@@ -7,6 +7,7 @@ import {
   RefreshCw,
   RotateCcw,
   ShieldAlert,
+  SkipForward,
   Square,
   Sun,
   Trophy,
@@ -21,6 +22,7 @@ import {
   doc,
   limit,
   onSnapshot,
+  orderBy,
   query,
   runTransaction,
   serverTimestamp,
@@ -45,7 +47,7 @@ import {
   WebRtcStats,
 } from '../lib/webrtc';
 import { isWinJudgmentExpired } from '../lib/winJudgmentCleanup';
-import { SupportRequest, SupportRequestStatus, UserProfile, WinJudgment } from '../types';
+import { Booth, QueueEntry, SupportRequest, SupportRequestStatus, UserProfile, WinJudgment } from '../types';
 
 interface WakeLockSentinelLike {
   release: () => Promise<void>;
@@ -90,6 +92,8 @@ export function CameraPublisherView() {
   const [supportRequests, setSupportRequests] = useState<SupportRequest[]>([]);
   const [updatingSupportId, setUpdatingSupportId] = useState<string | null>(null);
   const [showResolvedSupport, setShowResolvedSupport] = useState(false);
+  const [boothQueue, setBoothQueue] = useState<QueueEntry[]>([]);
+  const [skippingQueueUid, setSkippingQueueUid] = useState<string | null>(null);
   const supportInitializedRef = useRef(false);
   const seenSupportIdsRef = useRef<Set<string>>(new Set());
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -182,6 +186,31 @@ export function CameraPublisherView() {
     );
     return unsub;
   }, [firebaseUser?.uid, isBroadcaster, showToast]);
+
+  // Subscribe to waiting queue of the selected booth so broadcasters can skip no-show turns
+  useEffect(() => {
+    if (!firebaseUser || !isBroadcaster || !boothId) {
+      setBoothQueue([]);
+      return;
+    }
+    const q = query(
+      collection(db, 'booths', boothId, 'queue'),
+      orderBy('joinedAtMs', 'asc'),
+      limit(30)
+    );
+    const unsub = onSnapshot(
+      q,
+      (snap) => {
+        setBoothQueue(
+          snap.docs.map((d) => ({ ...(d.data() as QueueEntry), uid: d.id }))
+        );
+      },
+      (err) => {
+        console.warn('Broadcaster queue listener error:', err.message);
+      }
+    );
+    return unsub;
+  }, [firebaseUser?.uid, isBroadcaster, boothId]);
 
   useEffect(() => {
     publishingRef.current = publishing;
@@ -635,6 +664,45 @@ export function CameraPublisherView() {
     }
   };
 
+  const handleSkipQueueEntry = async (entry: QueueEntry) => {
+    if (!boothId) return;
+    setSkippingQueueUid(entry.uid);
+    try {
+      const boothRef = doc(db, 'booths', boothId);
+      const entryRef = doc(db, 'booths', boothId, 'queue', entry.uid);
+      await runTransaction(db, async (trx) => {
+        const [boothSnap, entrySnap] = await Promise.all([
+          trx.get(boothRef),
+          trx.get(entryRef),
+        ]);
+        if (!entrySnap.exists()) {
+          throw new Error('この予約は既に解除またはスキップされています。');
+        }
+        trx.delete(entryRef);
+        if (boothSnap.exists()) {
+          const b = boothSnap.data() as Booth;
+          if ((b.queueCount || 0) > 0) {
+            trx.update(boothRef, {
+              queueCount: b.queueCount - 1,
+              updatedAt: serverTimestamp(),
+            });
+          }
+        }
+      });
+      showToast(`${entry.displayName} さんの順番をとばしました。`, 'info');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : null;
+      if (msg && !msg.includes('permission') && !msg.includes('PERMISSION_DENIED')) {
+        showToast(msg, 'info');
+      } else {
+        handleFirestoreError(err, OperationType.DELETE, `booths/${boothId}/queue/${entry.uid}`);
+        showToast('順番のスキップに失敗しました。', 'error');
+      }
+    } finally {
+      setSkippingQueueUid(null);
+    }
+  };
+
   // Strict broadcaster / admin gate
   if (!firebaseUser || !isBroadcaster) {
     return (
@@ -908,6 +976,86 @@ export function CameraPublisherView() {
                 </button>
               </div>
             </div>
+          );
+        })()}
+
+        {/* Waiting Queue Panel (Broadcaster can skip no-show players when it's their turn) */}
+        {(() => {
+          const selectedBooth = booths.find((b) => b.id === boothId) || null;
+          const isBoothPlaying = Boolean(
+            selectedBooth &&
+              selectedBooth.currentPlayerId &&
+              (!selectedBooth.turnExpiresAt || selectedBooth.turnExpiresAt > nowMs)
+          );
+          return (
+            <section className="bg-[#23232b] border border-white/10 rounded-2xl p-4 space-y-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="text-sm font-bold text-white flex items-center gap-1.5">
+                  <Users className="w-4 h-4 text-violet-400" />
+                  順番待ち予約
+                  <span className="text-[11px] font-semibold text-zinc-400 tabular-nums">
+                    （{boothQueue.length} 人）
+                  </span>
+                </h2>
+                <span className="text-[11px] text-zinc-400">
+                  {isBoothPlaying
+                    ? `プレイ中: ${selectedBooth?.currentPlayerName || 'プレイヤー'}`
+                    : '空台（先頭の順番）'}
+                </span>
+              </div>
+
+              {boothQueue.length === 0 ? (
+                <p className="text-zinc-400 py-1.5 text-center">
+                  現在このブースに順番待ち予約はありません。
+                </p>
+              ) : (
+                <div className="space-y-2">
+                  {boothQueue.map((entry, idx) => {
+                    const isTurnWaiting = idx === 0 && !isBoothPlaying;
+                    const isSkipping = skippingQueueUid === entry.uid;
+                    return (
+                      <div
+                        key={entry.uid}
+                        className={`rounded-xl px-3.5 py-2.5 border flex items-center justify-between gap-3 ${
+                          isTurnWaiting
+                            ? 'bg-amber-950/30 border-amber-400/50'
+                            : 'bg-[#18181f] border-white/10'
+                        }`}
+                      >
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span className="font-mono text-xs font-bold text-violet-300 tabular-nums shrink-0">
+                              {idx + 1}番目
+                            </span>
+                            <span className="text-xs font-bold text-white truncate">
+                              {entry.displayName}
+                            </span>
+                          </div>
+                          {isTurnWaiting && (
+                            <p className="text-[11px] text-amber-200 font-semibold">
+                              順番が来ています（開始しない場合はとばせます）
+                            </p>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          disabled={isSkipping}
+                          onClick={() => handleSkipQueueEntry(entry)}
+                          className={`min-h-[38px] px-3 rounded-lg text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-50 ${
+                            isTurnWaiting
+                              ? 'bg-amber-600 hover:bg-amber-500 text-white'
+                              : 'bg-[#2f2f3b] hover:bg-[#3a3a48] border border-white/10 text-zinc-200'
+                          }`}
+                        >
+                          <SkipForward className="w-3.5 h-3.5" />
+                          {isTurnWaiting ? 'とばす' : '解除'}
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
           );
         })()}
 
