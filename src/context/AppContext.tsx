@@ -27,6 +27,7 @@ import {
 } from '../lib/firebase';
 import { applyGuestRefund, applyGuestWinReward, generateDefaultUserName, GuestState, loadGuestState } from '../lib/guestStore';
 import { cleanupExpiredHistory, createHistoryExpiresAt } from '../lib/historyCleanup';
+import { playGetSfx, setBgmSuppressed } from '../lib/sound';
 import { cleanupExpiredWinJudgments } from '../lib/winJudgmentCleanup';
 import {
   Booth,
@@ -37,6 +38,56 @@ import {
   RouteId,
   UserProfile,
 } from '../types';
+
+export interface LastWinInfo {
+  boothName: string;
+  prizeName: string;
+  sessionId: string;
+  rewardPoints?: number;
+  awardedAt?: number;
+}
+
+export interface LastPlayedInfo {
+  boothId: string;
+  boothName: string;
+  prizeName: string;
+  sessionId: string;
+  rewardPoints: number;
+}
+
+const LAST_PLAYED_STORAGE_KEY = 'lucky_online_last_played_v1';
+
+function loadLastPlayedInfo(): LastPlayedInfo | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.sessionStorage.getItem(LAST_PLAYED_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<LastPlayedInfo>;
+    if (!parsed || typeof parsed.sessionId !== 'string') return null;
+    return {
+      boothId: typeof parsed.boothId === 'string' ? parsed.boothId : '',
+      boothName: typeof parsed.boothName === 'string' ? parsed.boothName : '',
+      prizeName: typeof parsed.prizeName === 'string' ? parsed.prizeName : '',
+      sessionId: parsed.sessionId,
+      rewardPoints: typeof parsed.rewardPoints === 'number' ? parsed.rewardPoints : 0,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function saveLastPlayedInfo(info: LastPlayedInfo | null): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (info) {
+      window.sessionStorage.setItem(LAST_PLAYED_STORAGE_KEY, JSON.stringify(info));
+    } else {
+      window.sessionStorage.removeItem(LAST_PLAYED_STORAGE_KEY);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
 
 export interface ToastMessage {
   id: string;
@@ -62,11 +113,12 @@ interface AppContextValue {
   route: RouteId;
   selectedBoothId: string | null;
   selectedPrizeId: string | null;
-  lastWinInfo: { boothName: string; prizeName: string; sessionId: string } | null;
+  lastWinInfo: LastWinInfo | null;
+  setLastPlayedInfo: (info: LastPlayedInfo | null) => void;
   mqttCreds: MqttCredentials;
   setMqttCreds: (creds: MqttCredentials) => void;
   navigate: (nextRoute: RouteId, boothId?: string | null, prizeId?: string | null) => void;
-  setLastWinInfo: (info: { boothName: string; prizeName: string; sessionId: string } | null) => void;
+  setLastWinInfo: (info: LastWinInfo | null) => void;
   loginWithGoogle: () => Promise<void>;
   logout: () => Promise<void>;
   toasts: ToastMessage[];
@@ -124,7 +176,20 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     const params = new URLSearchParams(queryStr);
     return params.get('prize');
   });
-  const [lastWinInfo, setLastWinInfo] = useState<{ boothName: string; prizeName: string; sessionId: string } | null>(null);
+  const [lastWinInfo, setLastWinInfo] = useState<LastWinInfo | null>(null);
+  const lastPlayedRef = useRef<LastPlayedInfo | null>(loadLastPlayedInfo());
+  const prevWinsStateRef = useRef<{ uid: string; totalWins: number; totalWonPoints: number } | null>(null);
+  const routeRef = useRef<RouteId>(route);
+
+  const setLastPlayedInfo = useCallback((info: LastPlayedInfo | null) => {
+    lastPlayedRef.current = info;
+    saveLastPlayedInfo(info);
+  }, []);
+
+  useEffect(() => {
+    routeRef.current = route;
+    setBgmSuppressed(route === 'camera');
+  }, [route]);
 
   // Kept strictly in JS memory (never written to localStorage or source code)
   const [mqttCreds, setMqttCreds] = useState<MqttCredentials>(INITIAL_MQTT_CREDS);
@@ -175,6 +240,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         setProfile(null);
         setIsAdmin(false);
         setIsBroadcasterDoc(false);
+        prevWinsStateRef.current = null;
         setAuthReady(true);
         return;
       }
@@ -248,7 +314,36 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       userRef,
       (snap) => {
         if (snap.exists()) {
-          setProfile(snap.data() as UserProfile);
+          const nextProfile = snap.data() as UserProfile;
+          const nextWins = nextProfile.totalWins || 0;
+          const nextWonPoints = nextProfile.totalWonPoints || 0;
+          const prev = prevWinsStateRef.current;
+
+          if (prev && prev.uid === uid && nextWins > prev.totalWins) {
+            const played = lastPlayedRef.current;
+            const deltaPts = Math.max(0, nextWonPoints - prev.totalWonPoints);
+            const winPayload: LastWinInfo = {
+              boothName: played?.boothName || '',
+              prizeName: played?.prizeName || '獲得した景品',
+              sessionId: played?.sessionId || '',
+              rewardPoints: deltaPts > 0 ? deltaPts : played?.rewardPoints || 0,
+              awardedAt: Date.now(),
+            };
+            setLastWinInfo(winPayload);
+            if (routeRef.current === 'camera') {
+              playGetSfx();
+              showToast('景品を獲得しました！', 'success');
+            } else {
+              navigate('win');
+            }
+          }
+
+          prevWinsStateRef.current = {
+            uid,
+            totalWins: nextWins,
+            totalWonPoints: nextWonPoints,
+          };
+          setProfile(nextProfile);
         }
       },
       (err) => {
@@ -256,7 +351,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       }
     );
     return unsub;
-  }, [authReady, firebaseUser]);
+  }, [authReady, firebaseUser, navigate, showToast]);
 
   // One-time migration moving any legacy rewardPoints into playable freeCoins (LP)
   useEffect(() => {
@@ -395,6 +490,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         if (Array.isArray(json.awards) && json.awards.length > 0) {
           let totalPts = 0;
           let totalRefund = 0;
+          let hasWinAward = false;
+          let winSessionId = '';
           let latest = current;
           for (const a of json.awards) {
             if (a.type === 'refund') {
@@ -416,12 +513,45 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
                 orderCode: `WIN-${a.id.slice(-8).toUpperCase()}`,
               });
               totalPts += pts;
+              hasWinAward = true;
+              if (a.sessionId) winSessionId = a.sessionId;
             }
           }
           if (!cancelled) {
             setGuestState(latest);
-            if (totalPts > 0) {
-              showToast(`獲得判定で +${totalPts} LP を獲得しました！`, 'success');
+            if (hasWinAward) {
+              const played = lastPlayedRef.current;
+              const matchedHistory = winSessionId
+                ? latest.playHistory.find((h) => h.sessionId === winSessionId)
+                : latest.playHistory[0];
+              setLastWinInfo({
+                boothName:
+                  (played && (!winSessionId || played.sessionId === winSessionId)
+                    ? played.boothName
+                    : '') ||
+                  matchedHistory?.boothName ||
+                  '',
+                prizeName:
+                  (played && (!winSessionId || played.sessionId === winSessionId)
+                    ? played.prizeName
+                    : '') ||
+                  matchedHistory?.boothName ||
+                  '獲得した景品',
+                sessionId: winSessionId || played?.sessionId || '',
+                rewardPoints: totalPts,
+                awardedAt: Date.now(),
+              });
+              if (routeRef.current === 'camera') {
+                playGetSfx();
+                showToast(
+                  totalPts > 0
+                    ? `景品を獲得しました！（+${totalPts} LP）`
+                    : '景品を獲得しました！',
+                  'success'
+                );
+              } else {
+                navigate('win');
+              }
             }
             if (totalRefund > 0) {
               showToast(`返金対応で ${totalRefund} LPが戻りました。`, 'info');
@@ -438,7 +568,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [authReady, firebaseUser, showToast]);
+  }, [authReady, firebaseUser, navigate, showToast]);
 
   // Live listener for database-backed booths (NO hardcoded fallback!)
   useEffect(() => {
@@ -568,6 +698,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         selectedBoothId,
         selectedPrizeId,
         lastWinInfo,
+        setLastPlayedInfo,
         mqttCreds,
         setMqttCreds,
         navigate,

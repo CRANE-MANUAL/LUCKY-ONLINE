@@ -16,6 +16,8 @@ import {
   ShieldCheck,
   Trophy,
   User,
+  Volume2,
+  VolumeX,
   X,
 } from 'lucide-react';
 import { collection, doc, getDoc, limit, onSnapshot, query, serverTimestamp, updateDoc, where } from 'firebase/firestore';
@@ -23,6 +25,7 @@ import { useApp } from '../context/AppContext';
 import { db } from '../lib/firebase';
 import { updateGuestDisplayName } from '../lib/guestStore';
 import { cleanupExpiredHistory, isRecordExpired } from '../lib/historyCleanup';
+import { playStartSfx, useSoundPreferences } from '../lib/sound';
 import { getSupportStatusMeta, getSupportTypeLabel } from '../lib/supportStatus';
 import { CoinHistory, PlayHistory, SupportRequest } from '../types';
 import { Logo } from './Logo';
@@ -112,6 +115,7 @@ export function MyPageView() {
   const totalPlays = isGuest ? guestState.totalPlays : profile.totalPlays;
   const totalWins = isGuest ? guestState.totalWins : profile.totalWins;
 
+  const { prefs: soundPrefs, setBgmEnabled, setSfxEnabled, setBgmVolume, setSfxVolume } = useSoundPreferences();
   const [editingName, setEditingName] = useState(false);
   const [nameInput, setNameInput] = useState(displayName);
   const [savingName, setSavingName] = useState(false);
@@ -300,6 +304,89 @@ export function MyPageView() {
             </button>
           );
         })}
+      </div>
+
+      {/* Sound settings (BGM & SFX) */}
+      <div className="bg-[#23232b] border border-white/10 rounded-2xl p-4 space-y-4">
+        <h2 className="text-sm font-bold text-white flex items-center gap-2">
+          <Volume2 className="w-4 h-4 text-violet-400" />
+          サウンド設定
+        </h2>
+
+        <div className="space-y-3">
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-medium text-zinc-200">BGM</span>
+              <button
+                type="button"
+                onClick={() => setBgmEnabled(!soundPrefs.bgmEnabled)}
+                className={`min-h-[32px] px-3 rounded-lg text-xs font-semibold inline-flex items-center gap-1 transition-colors ${
+                  soundPrefs.bgmEnabled
+                    ? 'bg-violet-600 text-white'
+                    : 'bg-[#2f2f3b] text-zinc-400'
+                }`}
+              >
+                {soundPrefs.bgmEnabled ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
+                {soundPrefs.bgmEnabled ? 'ON' : 'OFF'}
+              </button>
+            </div>
+            <div className="flex items-center gap-3">
+              <input
+                type="range"
+                min={0}
+                max={100}
+                value={Math.round(soundPrefs.bgmVolume * 100)}
+                onChange={(e) => setBgmVolume(Number(e.target.value) / 100)}
+                aria-label="BGM音量"
+                className="flex-1 accent-violet-500 h-1.5 bg-zinc-700 rounded-lg cursor-pointer"
+              />
+              <span className="w-9 text-right text-[11px] font-mono text-zinc-400 tabular-nums">
+                {Math.round(soundPrefs.bgmVolume * 100)}%
+              </span>
+            </div>
+          </div>
+
+          <div className="border-t border-white/10 pt-3 space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-medium text-zinc-200">効果音（SE）</span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => playStartSfx()}
+                  className="min-h-[32px] px-2.5 rounded-lg bg-[#2f2f3b] hover:bg-[#3a3a48] text-[11px] font-semibold text-zinc-200"
+                >
+                  試聴
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSfxEnabled(!soundPrefs.sfxEnabled)}
+                  className={`min-h-[32px] px-3 rounded-lg text-xs font-semibold inline-flex items-center gap-1 transition-colors ${
+                    soundPrefs.sfxEnabled
+                      ? 'bg-violet-600 text-white'
+                      : 'bg-[#2f2f3b] text-zinc-400'
+                  }`}
+                >
+                  {soundPrefs.sfxEnabled ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
+                  {soundPrefs.sfxEnabled ? 'ON' : 'OFF'}
+                </button>
+              </div>
+            </div>
+            <div className="flex items-center gap-3">
+              <input
+                type="range"
+                min={0}
+                max={100}
+                value={Math.round(soundPrefs.sfxVolume * 100)}
+                onChange={(e) => setSfxVolume(Number(e.target.value) / 100)}
+                aria-label="効果音音量"
+                className="flex-1 accent-violet-500 h-1.5 bg-zinc-700 rounded-lg cursor-pointer"
+              />
+              <span className="w-9 text-right text-[11px] font-mono text-zinc-400 tabular-nums">
+                {Math.round(soundPrefs.sfxVolume * 100)}%
+              </span>
+            </div>
+          </div>
+        </div>
       </div>
 
       {!isGuest && (

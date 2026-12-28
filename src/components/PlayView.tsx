@@ -13,6 +13,8 @@ import {
   Settings,
   Video,
   VideoOff,
+  Volume2,
+  VolumeX,
   X,
 } from 'lucide-react';
 import {
@@ -48,6 +50,16 @@ import {
   ServerMqttStatus,
 } from '../lib/mqttClient';
 import { createHistoryExpiresAt } from '../lib/historyCleanup';
+import {
+  playDownSfx,
+  playStartSfx,
+  playUpSfx,
+  startMoveSfx,
+  stopAllLoopSfx,
+  stopMoveSfx,
+  unlockAudio,
+  useSoundPreferences,
+} from '../lib/sound';
 import { createWinJudgmentExpiresAt } from '../lib/winJudgmentCleanup';
 import { startCameraViewer, WebRtcSessionHandle, WebRtcStats } from '../lib/webrtc';
 import { Booth, QueueEntry, SupportRequestType, UserProfile } from '../types';
@@ -56,6 +68,7 @@ type ControlStage = 'idle' | 'right' | 'depth' | 'dropping' | 'locked';
 
 const MAX_MOVE_MS = 10_000;
 const DROP_AUTO_END_MS = 8_000;
+const UP_SFX_DELAY_MS = 3_800;
 const VIDEO_RECONNECT_GRACE_MS = 5_000;
 const TURN_START_TIMEOUT_MS = 20_000;
 
@@ -79,9 +92,12 @@ export function PlayView() {
     selectedBoothId,
     selectedPrizeId,
     settings,
+    setLastPlayedInfo,
     navigate,
     showToast,
   } = useApp();
+  const { prefs: soundPrefs, toggleAllSound } = useSoundPreferences();
+  const isSoundEnabled = soundPrefs.bgmEnabled || soundPrefs.sfxEnabled;
 
   const booth = booths.find((b) => b.id === selectedBoothId) || null;
   const selectedPrize =
@@ -111,6 +127,7 @@ export function PlayView() {
   const depthMovedMsRef = useRef(0);
   const activeChannelRef = useRef<'CH1' | 'CH2' | null>(null);
   const endingRef = useRef(false);
+  const upSfxTimerRef = useRef<number | null>(null);
   const videoAbortTimerRef = useRef<number | null>(null);
   const turnStartDeadlineRef = useRef<number | null>(null);
   const autoYieldingRef = useRef(false);
@@ -521,6 +538,11 @@ export function PlayView() {
           window.clearTimeout(safetyTimerRef.current);
           safetyTimerRef.current = null;
         }
+        if (upSfxTimerRef.current !== null) {
+          window.clearTimeout(upSfxTimerRef.current);
+          upSfxTimerRef.current = null;
+        }
+        stopAllLoopSfx();
         dropDeadlineRef.current = null;
         activeChannelRef.current = null;
         bridgeRef.current?.stopKeepalive();
@@ -724,8 +746,11 @@ export function PlayView() {
   // Safety: send STOP if tab becomes hidden while holding movement button
   useEffect(() => {
     const onHidden = () => {
-      if (document.hidden && (stage === 'right' || stage === 'depth')) {
-        endPlaySession('emergency_stopped', true);
+      if (document.hidden) {
+        stopAllLoopSfx();
+        if (stage === 'right' || stage === 'depth') {
+          endPlaySession('emergency_stopped', true);
+        }
       }
     };
     document.addEventListener('visibilitychange', onHidden);
@@ -957,6 +982,11 @@ export function PlayView() {
         window.clearTimeout(videoAbortTimerRef.current);
         videoAbortTimerRef.current = null;
       }
+      if (upSfxTimerRef.current !== null) {
+        window.clearTimeout(upSfxTimerRef.current);
+        upSfxTimerRef.current = null;
+      }
+      stopAllLoopSfx();
     };
   }, []);
 
@@ -1034,8 +1064,17 @@ export function PlayView() {
         dropDeadlineRef.current = null;
         setActiveSessionId(sessionId);
         setActiveHistoryId(historyId);
+        setLastPlayedInfo({
+          boothId: booth.id,
+          boothName: booth.name,
+          prizeName: effectivePrizeName,
+          sessionId,
+          rewardPoints: effectiveWinRewardPoints,
+        });
         setTimeLeftSec(booth.turnTimeSec);
         setStage('right');
+        unlockAudio();
+        playStartSfx();
         bridgeRef.current?.startKeepalive(() => {
           endPlaySession('emergency_stopped', false, true, true);
           showToast('通信が途絶えたため、プレイを中断しました。', 'error');
@@ -1213,8 +1252,17 @@ export function PlayView() {
       dropDeadlineRef.current = null;
       setActiveSessionId(sessionId);
       setActiveHistoryId(historyId);
+      setLastPlayedInfo({
+        boothId: booth.id,
+        boothName: booth.name,
+        prizeName: effectivePrizeName,
+        sessionId,
+        rewardPoints: effectiveWinRewardPoints,
+      });
       setTimeLeftSec(booth.turnTimeSec);
       setStage('right');
+      unlockAudio();
+      playStartSfx();
 
       // Keep browser alive signal going so server continues 100ms HEARTBEAT until BACK_OFF
       bridgeRef.current?.startKeepalive(() => {
@@ -1320,11 +1368,13 @@ export function PlayView() {
     if (activeChannelRef.current) return;
     activeChannelRef.current = 'CH1';
     moveStartRef.current = Date.now();
+    startMoveSfx();
     const res = await bridgeRef.current?.sendCommand(booth.id, 'RIGHT_ON', activeSessionId, {
       tabId: tabIdRef.current,
     });
     if (!res?.ok) {
       activeChannelRef.current = null;
+      stopMoveSfx();
       showToast(res?.error || '操作を送信できませんでした。', 'error');
       return;
     }
@@ -1340,6 +1390,7 @@ export function PlayView() {
       safetyTimerRef.current = null;
     }
     activeChannelRef.current = null;
+    stopMoveSfx();
     if (moveStartRef.current) {
       rightMovedMsRef.current = Date.now() - moveStartRef.current;
       moveStartRef.current = null;
@@ -1356,11 +1407,13 @@ export function PlayView() {
     if (activeChannelRef.current) return;
     activeChannelRef.current = 'CH2';
     moveStartRef.current = Date.now();
+    startMoveSfx();
     const res = await bridgeRef.current?.sendCommand(booth.id, 'BACK_ON', activeSessionId, {
       tabId: tabIdRef.current,
     });
     if (!res?.ok) {
       activeChannelRef.current = null;
+      stopMoveSfx();
       showToast(res?.error || '操作を送信できませんでした。', 'error');
       return;
     }
@@ -1376,10 +1429,21 @@ export function PlayView() {
       safetyTimerRef.current = null;
     }
     activeChannelRef.current = null;
+    stopMoveSfx();
     if (moveStartRef.current) {
       depthMovedMsRef.current = Date.now() - moveStartRef.current;
       moveStartRef.current = null;
     }
+
+    // Play drop SFX immediately and schedule return/up SFX halfway through the 8s cycle
+    playDownSfx();
+    if (upSfxTimerRef.current !== null) {
+      window.clearTimeout(upSfxTimerRef.current);
+    }
+    upSfxTimerRef.current = window.setTimeout(() => {
+      upSfxTimerRef.current = null;
+      playUpSfx();
+    }, UP_SFX_DELAY_MS);
 
     // Stop keepalive, start 8-second auto-end timer, and send BACK_OFF (no standalone DROP command)
     bridgeRef.current?.stopKeepalive();
@@ -1479,18 +1543,29 @@ export function PlayView() {
             {booth.code} · 獲得 +{effectiveWinRewardPoints} LP
           </p>
         </div>
-        {isAdmin ? (
+        <div className="flex items-center gap-1 shrink-0">
           <button
             type="button"
-            onClick={() => setShowMqttModal(true)}
-            className="inline-flex flex-col items-center justify-center min-w-[44px] min-h-[40px] text-zinc-300 hover:text-white shrink-0"
+            onClick={toggleAllSound}
+            aria-label={isSoundEnabled ? '音声をミュート' : '音声をオン'}
+            className={`inline-flex flex-col items-center justify-center min-w-[40px] min-h-[40px] rounded-lg hover:bg-white/10 transition-colors ${
+              isSoundEnabled ? 'text-violet-300' : 'text-zinc-500'
+            }`}
           >
-            <Settings className="w-4 h-4" />
-            <span className="text-[9px]">管理</span>
+            {isSoundEnabled ? <Volume2 className="w-4 h-4" /> : <VolumeX className="w-4 h-4" />}
+            <span className="text-[9px]">{isSoundEnabled ? '音ON' : '消音'}</span>
           </button>
-        ) : (
-          <span className="min-w-[44px] shrink-0" />
-        )}
+          {isAdmin && (
+            <button
+              type="button"
+              onClick={() => setShowMqttModal(true)}
+              className="inline-flex flex-col items-center justify-center min-w-[40px] min-h-[40px] text-zinc-300 hover:text-white shrink-0"
+            >
+              <Settings className="w-4 h-4" />
+              <span className="text-[9px]">管理</span>
+            </button>
+          )}
+        </div>
       </header>
 
       <div className="flex-1 w-full max-w-5xl mx-auto flex flex-col lg:grid lg:grid-cols-[minmax(0,1fr)_360px] lg:gap-4 lg:p-4">

@@ -1,5 +1,5 @@
-import React from 'react';
-import { X } from 'lucide-react';
+import React, { useEffect } from 'react';
+import { Volume2, VolumeX, X } from 'lucide-react';
 import { AdminView } from './components/AdminView';
 import {
   CoinHistoryView,
@@ -19,6 +19,7 @@ import { PlayView } from './components/PlayView';
 import { RankingView } from './components/RankingView';
 import { WinView } from './components/WinView';
 import { AppProvider, useApp } from './context/AppContext';
+import { installAudioUnlockListeners, useSoundPreferences } from './lib/sound';
 import { RouteId } from './types';
 
 function ToastStack() {
@@ -54,6 +55,12 @@ function ToastStack() {
 
 function AppShell() {
   const { route, navigate, firebaseUser, profile, isAdmin, authReady } = useApp();
+  const { prefs: soundPrefs, toggleAllSound } = useSoundPreferences();
+  const isSoundEnabled = soundPrefs.bgmEnabled || soundPrefs.sfxEnabled;
+
+  useEffect(() => {
+    return installAudioUnlockListeners();
+  }, []);
 
   if (!authReady) {
     return (
@@ -124,7 +131,19 @@ function AppShell() {
             ))}
           </nav>
 
-          <div className="flex items-center shrink-0">
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={toggleAllSound}
+              aria-label={isSoundEnabled ? '音声をミュート' : '音声をオン'}
+              className={`min-h-[38px] min-w-[38px] rounded-xl border flex items-center justify-center transition-colors ${
+                isSoundEnabled
+                  ? 'bg-[#262530] border-white/10 text-violet-300 hover:bg-[#302e3d]'
+                  : 'bg-[#201f27] border-white/10 text-zinc-500 hover:text-zinc-300'
+              }`}
+            >
+              {isSoundEnabled ? <Volume2 className="w-4 h-4" /> : <VolumeX className="w-4 h-4" />}
+            </button>
             {firebaseUser ? (
               <button
                 type="button"
