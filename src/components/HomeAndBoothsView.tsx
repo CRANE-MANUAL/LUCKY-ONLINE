@@ -85,7 +85,7 @@ function PrizePlayCard({
           </div>
           {typeof item.winRewardPoints === 'number' && (
             <p className="text-[9px] sm:text-[10px] text-amber-300/90 font-medium tabular-nums leading-none">
-              獲得 +{item.winRewardPoints}pt
+              獲得 +{item.winRewardPoints} LP
             </p>
           )}
 

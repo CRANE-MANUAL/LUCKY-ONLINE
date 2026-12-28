@@ -898,7 +898,7 @@ export function AdminView() {
                 />
               </label>
               <label className="space-y-1">
-                <span className="text-zinc-300">獲得時付与pt</span>
+                <span className="text-zinc-300">獲得時付与LP</span>
                 <input
                   type="number"
                   min={0}
@@ -950,7 +950,7 @@ export function AdminView() {
                           料金: <strong>{typeof p.priceCoins === 'number' ? `${p.priceCoins} LP` : 'ブース標準'}</strong>
                         </span>
                         <span className="text-amber-300">
-                          獲得時: <strong>{typeof p.winRewardPoints === 'number' ? `+${p.winRewardPoints} pt` : '全体設定'}</strong>
+                          獲得時: <strong>{typeof p.winRewardPoints === 'number' ? `+${p.winRewardPoints} LP` : '全体設定'}</strong>
                         </span>
                       </div>
                     </div>
@@ -1354,10 +1354,10 @@ export function AdminView() {
             </label>
           </div>
           <label className="block space-y-1">
-            <span className="text-zinc-300">獲得時に付与するポイント（pt）</span>
+            <span className="text-zinc-300">獲得時に付与するLP</span>
             <input type="number" min={0} max={100000} value={sWinRewardPoints} onChange={(e) => setSWinRewardPoints(Number(e.target.value))} className="w-full min-h-[40px] px-3 rounded-xl bg-[#18181f] border border-white/10 text-white font-mono tabular-nums" />
             <span className="text-[11px] text-zinc-400 block">
-              配信アカウントが「獲得」を押した際にプレイヤーへ付与されるポイントです（0〜100000）。
+              配信アカウントが「獲得」を押した際にプレイヤーへ付与されるLP（プレイ可能）です（0〜100000）。
             </span>
           </label>
           <button type="submit" className="w-full min-h-[44px] rounded-xl bg-violet-600 hover:bg-violet-500 text-white font-semibold">
@@ -1467,7 +1467,7 @@ export function AdminView() {
                 />
               </label>
               <label className="space-y-1">
-                <span className="text-zinc-300">獲得時pt</span>
+                <span className="text-zinc-300">獲得時LP</span>
                 <input
                   type="number"
                   min={0}
@@ -1480,7 +1480,7 @@ export function AdminView() {
               </label>
             </div>
             <p className="text-[11px] text-zinc-400">
-              料金・獲得時ptを空欄にすると、それぞれブース標準・全体設定が適用されます。
+              料金・獲得時LPを空欄にすると、それぞれブース標準・全体設定が適用されます。
             </p>
             <div className="flex justify-end gap-2">
               <button

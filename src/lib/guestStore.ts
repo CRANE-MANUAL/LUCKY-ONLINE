@@ -3,6 +3,7 @@ import { PlayResult } from '../types';
 export const GUEST_STORAGE_KEY = 'lucky_online_guest_v1';
 export const GUEST_INITIAL_FREE_COINS = 2000;
 const GUEST_HISTORY_TTL_MS = 30 * 60 * 1000;
+let memoryGuestState: GuestState | null = null;
 
 export interface GuestPlayRecord {
   id: string;
@@ -78,20 +79,23 @@ function createInitialGuestState(): GuestState {
 
 export function loadGuestState(): GuestState {
   if (typeof window === 'undefined' || !window.localStorage) {
-    return createInitialGuestState();
+    if (!memoryGuestState) {
+      memoryGuestState = createInitialGuestState();
+    }
+    return memoryGuestState;
   }
   try {
     const raw = window.localStorage.getItem(GUEST_STORAGE_KEY);
     if (!raw) {
+      if (memoryGuestState) return memoryGuestState;
       const initial = createInitialGuestState();
-      saveGuestState(initial);
-      return initial;
+      return saveGuestState(initial);
     }
     const parsed = JSON.parse(raw) as Partial<GuestState>;
     if (!parsed.uid || !/^guest_[a-zA-Z0-9_-]{8,64}$/.test(parsed.uid)) {
+      if (memoryGuestState) return memoryGuestState;
       const initial = createInitialGuestState();
-      saveGuestState(initial);
-      return initial;
+      return saveGuestState(initial);
     }
     let needsSave = false;
     let displayName =
@@ -115,14 +119,39 @@ export function loadGuestState(): GuestState {
       initialBonusGranted = true;
       needsSave = true;
     }
+    const legacyRewardPoints =
+      typeof parsed.rewardPoints === 'number' && parsed.rewardPoints > 0
+        ? Math.round(parsed.rewardPoints)
+        : 0;
+    const coinHistoryBase = pruneHistory(
+      Array.isArray(parsed.coinHistory) ? parsed.coinHistory : [],
+      (r) => r.createdAtMs || 0
+    );
+    let nextCoinHistory = coinHistoryBase;
+    if (legacyRewardPoints > 0) {
+      freeCoins += legacyRewardPoints;
+      const migNow = Date.now();
+      nextCoinHistory = [
+        {
+          id: `g_mig_${migNow}`,
+          type: 'grant' as const,
+          amount: legacyRewardPoints,
+          balanceAfter: freeCoins + paidCoins,
+          reason: '獲得ポイント統合',
+          orderCode: `MIG-${migNow.toString(36).toUpperCase()}`,
+          createdAtMs: migNow,
+        },
+        ...coinHistoryBase,
+      ];
+      needsSave = true;
+    }
     const state: GuestState = {
       uid: parsed.uid,
       displayName,
       coins: freeCoins + paidCoins,
       freeCoins,
       paidCoins,
-      rewardPoints:
-        typeof parsed.rewardPoints === 'number' && parsed.rewardPoints >= 0 ? parsed.rewardPoints : 0,
+      rewardPoints: 0,
       totalPlays:
         typeof parsed.totalPlays === 'number' && parsed.totalPlays >= 0 ? parsed.totalPlays : 0,
       totalWins:
@@ -132,19 +161,17 @@ export function loadGuestState(): GuestState {
         Array.isArray(parsed.playHistory) ? parsed.playHistory : [],
         (r) => r.startedAtMs || 0
       ),
-      coinHistory: pruneHistory(
-        Array.isArray(parsed.coinHistory) ? parsed.coinHistory : [],
-        (r) => r.createdAtMs || 0
-      ),
+      coinHistory: nextCoinHistory,
     };
     if (needsSave) {
       return saveGuestState(state);
     }
+    memoryGuestState = state;
     return state;
   } catch {
+    if (memoryGuestState) return memoryGuestState;
     const initial = createInitialGuestState();
-    saveGuestState(initial);
-    return initial;
+    return saveGuestState(initial);
   }
 }
 
@@ -158,11 +185,12 @@ export function saveGuestState(state: GuestState): GuestState {
     playHistory: pruneHistory(state.playHistory, (r) => r.startedAtMs || 0),
     coinHistory: pruneHistory(state.coinHistory, (r) => r.createdAtMs || 0),
   };
+  memoryGuestState = cleaned;
   if (typeof window !== 'undefined' && window.localStorage) {
     try {
       window.localStorage.setItem(GUEST_STORAGE_KEY, JSON.stringify(cleaned));
     } catch {
-      // ignore storage quota errors
+      // ignore storage quota / privacy mode errors (memory cache remains active)
     }
   }
   return cleaned;
@@ -244,19 +272,52 @@ export function finishGuestPlayRecord(historyId: string, result: PlayResult): Gu
 export function applyGuestWinReward(params: {
   sessionId?: string | null;
   points: number;
+  orderCode?: string;
 }): GuestState {
   const current = loadGuestState();
-  const reward = Math.max(0, Math.round(params.points));
+  const reward = Math.max(0, Math.min(100_000, Math.round(params.points)));
+  const orderCode = params.orderCode || `WIN-${Date.now().toString(36).toUpperCase()}`;
+  if (
+    params.orderCode &&
+    current.coinHistory.some((c) => c.type === 'grant' && c.orderCode === orderCode)
+  ) {
+    return current;
+  }
+  const now = Date.now();
+  const nextFree = current.freeCoins + reward;
+  const balanceAfter = nextFree + current.paidCoins;
+  const target = params.sessionId
+    ? current.playHistory.find((item) => item.sessionId === params.sessionId)
+    : undefined;
   const nextHistory = params.sessionId
     ? current.playHistory.map((item) =>
         item.sessionId === params.sessionId ? { ...item, result: 'won' as PlayResult } : item
       )
     : current.playHistory;
+  const nextCoinHistory =
+    reward > 0
+      ? [
+          {
+            id: `g_win_${now}_${Math.random().toString(16).slice(2, 6)}`,
+            type: 'grant' as const,
+            amount: reward,
+            balanceAfter,
+            reason: '獲得報酬',
+            orderCode,
+            boothId: target?.boothId,
+            createdAtMs: now,
+          },
+          ...current.coinHistory,
+        ]
+      : current.coinHistory;
   return saveGuestState({
     ...current,
+    freeCoins: nextFree,
+    coins: balanceAfter,
     totalWins: current.totalWins + 1,
-    rewardPoints: current.rewardPoints + reward,
+    rewardPoints: 0,
     playHistory: nextHistory,
+    coinHistory: nextCoinHistory,
   });
 }
 

@@ -1150,6 +1150,7 @@ export function PlayView() {
   const handleToggleQueue = async () => {
     if (!booth) return;
     if (!firebaseUser || !profile) {
+      showToast('順番待ち予約はログインが必要です。空き台になるとログイン不要でプレイできます。', 'info');
       navigate('login');
       return;
     }
@@ -1385,7 +1386,7 @@ export function PlayView() {
         <div className="text-center min-w-0 flex-1">
           <p className="text-sm font-bold truncate">{effectivePrizeName || booth.name}</p>
           <p className="text-[10px] font-mono text-zinc-400 truncate">
-            {booth.code} · 獲得 +{effectiveWinRewardPoints}pt
+            {booth.code} · 獲得 +{effectiveWinRewardPoints} LP
           </p>
         </div>
         {isAdmin ? (

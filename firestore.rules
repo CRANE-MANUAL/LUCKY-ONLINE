@@ -353,10 +353,22 @@ service cloud.firestore {
             && incoming().coins - existing().coins == get(/databases/$(database)/documents/playHistory/$(incoming().lastRefundedPlayId)).data.costCoins
           )
           || (
-            // Broadcasters confirming a win may increment totalWins and rewardPoints only
+            // One-time migration moving legacy rewardPoints into playable freeCoins (LP)
+            isOwner(uid)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['coins', 'freeCoins', 'rewardPoints', 'updatedAt'])
+            && existing().get('rewardPoints', 0) > 0
+            && incoming().rewardPoints == 0
+            && incoming().freeCoins - existing().freeCoins == existing().get('rewardPoints', 0)
+            && incoming().coins == incoming().freeCoins + incoming().paidCoins
+          )
+          || (
+            // Broadcasters confirming a win may increment totalWins and award playable LP into freeCoins/coins
             isBroadcaster()
-            && incoming().diff(existing()).affectedKeys().hasOnly(['totalWins', 'rewardPoints', 'updatedAt'])
+            && incoming().diff(existing()).affectedKeys().hasOnly(['totalWins', 'coins', 'freeCoins', 'rewardPoints', 'updatedAt'])
             && incoming().totalWins == existing().totalWins + 1
+            && incoming().freeCoins >= existing().freeCoins
+            && incoming().freeCoins - existing().freeCoins <= 100000
+            && incoming().coins == incoming().freeCoins + incoming().paidCoins
             && (
               !('rewardPoints' in incoming())
               || (!('rewardPoints' in existing()) && incoming().rewardPoints >= 0 && incoming().rewardPoints <= 100000)
@@ -537,9 +549,19 @@ service cloud.firestore {
                != get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('lastRefundedPlayId', '')
           )
           || (
+            // One-time migration ledger entry when moving legacy rewardPoints into playable freeCoins (LP)
+            incoming().uid == request.auth.uid
+            && incoming().createdByUid == request.auth.uid
+            && incoming().type == 'grant'
+            && incoming().amount > 0
+            && incoming().amount <= 100000
+            && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('rewardPoints', 0) == incoming().amount
+            && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.rewardPoints == 0
+          )
+          || (
             isBroadcaster()
             && incoming().createdByUid == request.auth.uid
-            && incoming().type == 'refund'
+            && incoming().type in ['refund', 'grant']
             && incoming().amount >= 0
             && incoming().amount <= 100000
           )

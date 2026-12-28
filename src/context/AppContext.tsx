@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { onAuthStateChanged, signInWithPopup, signOut, User } from 'firebase/auth';
 import {
   collection,
@@ -8,6 +8,7 @@ import {
   onSnapshot,
   orderBy,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
   where,
@@ -17,6 +18,7 @@ import {
   auth,
   BOOTSTRAP_ADMIN_EMAIL,
   db,
+  generateOrderCode,
   generateShortId,
   googleProvider,
   handleFirestoreError,
@@ -24,7 +26,7 @@ import {
   testFirestoreConnection,
 } from '../lib/firebase';
 import { applyGuestRefund, applyGuestWinReward, generateDefaultUserName, GuestState, loadGuestState } from '../lib/guestStore';
-import { cleanupExpiredHistory } from '../lib/historyCleanup';
+import { cleanupExpiredHistory, createHistoryExpiresAt } from '../lib/historyCleanup';
 import { cleanupExpiredWinJudgments } from '../lib/winJudgmentCleanup';
 import {
   Booth,
@@ -124,6 +126,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   // Kept strictly in JS memory (never written to localStorage or source code)
   const [mqttCreds, setMqttCreds] = useState<MqttCredentials>(INITIAL_MQTT_CREDS);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const migratingPointsRef = useRef<string | null>(null);
 
   const showToast = useCallback((text: string, type: 'info' | 'success' | 'error' = 'info') => {
     const id = `${Date.now()}_${Math.random().toString(16).slice(2, 6)}`;
@@ -250,6 +253,61 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     return unsub;
   }, [authReady, firebaseUser]);
 
+  // One-time migration moving any legacy rewardPoints into playable freeCoins (LP)
+  useEffect(() => {
+    if (!authReady || !firebaseUser || !profile) return;
+    const legacyPts = Math.round(profile.rewardPoints || 0);
+    if (legacyPts <= 0) return;
+    if (migratingPointsRef.current === firebaseUser.uid) return;
+    migratingPointsRef.current = firebaseUser.uid;
+    const uid = firebaseUser.uid;
+
+    const migrate = async () => {
+      try {
+        let migratedAmount = 0;
+        await runTransaction(db, async (trx) => {
+          const userRef = doc(db, 'users', uid);
+          const snap = await trx.get(userRef);
+          if (!snap.exists()) return;
+          const u = snap.data() as UserProfile;
+          const pts = Math.max(0, Math.round(u.rewardPoints || 0));
+          if (pts <= 0) return;
+          const nextFree = (u.freeCoins || 0) + pts;
+          const nextPaid = u.paidCoins || 0;
+          const nextCoins = nextFree + nextPaid;
+          trx.update(userRef, {
+            freeCoins: nextFree,
+            coins: nextCoins,
+            rewardPoints: 0,
+            updatedAt: serverTimestamp(),
+          });
+          const txId = `mig_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`;
+          trx.set(doc(db, 'coinHistory', txId), {
+            id: txId,
+            uid,
+            type: 'grant',
+            amount: pts,
+            balanceAfter: nextCoins,
+            reason: '獲得ポイント統合',
+            orderCode: generateOrderCode('MIG'),
+            createdByUid: uid,
+            createdAt: serverTimestamp(),
+            expiresAt: createHistoryExpiresAt(),
+          });
+          migratedAmount = pts;
+        });
+        if (migratedAmount > 0) {
+          showToast(`保有ポイント ${migratedAmount} をプレイ可能な LP に統合しました。`, 'success');
+        }
+      } catch (err) {
+        console.warn('Legacy rewardPoints migration skipped:', err);
+        migratingPointsRef.current = null;
+      }
+    };
+
+    migrate().catch(() => {});
+  }, [authReady, firebaseUser, profile?.rewardPoints, showToast]);
+
   // Periodically auto-delete playHistory & coinHistory records older than 30 minutes
   useEffect(() => {
     if (!authReady || !firebaseUser) return;
@@ -313,14 +371,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
               }
             } else {
               const pts = Math.max(0, Math.round(Number(a.points) || 0));
-              latest = applyGuestWinReward({ sessionId: a.sessionId, points: pts });
+              latest = applyGuestWinReward({
+                sessionId: a.sessionId,
+                points: pts,
+                orderCode: `WIN-${a.id.slice(-8).toUpperCase()}`,
+              });
               totalPts += pts;
             }
           }
           if (!cancelled) {
             setGuestState(latest);
             if (totalPts > 0) {
-              showToast(`獲得判定で +${totalPts} pt を獲得しました！`, 'success');
+              showToast(`獲得判定で +${totalPts} LP を獲得しました！`, 'success');
             }
             if (totalRefund > 0) {
               showToast(`返金対応で ${totalRefund} LPが戻りました。`, 'info');

@@ -13,7 +13,6 @@ import {
   Pencil,
   Settings,
   ShieldCheck,
-  Trophy,
   User,
   X,
 } from 'lucide-react';
@@ -91,7 +90,6 @@ export function MyPageView() {
   const freeCoins = isGuest ? guestState.freeCoins : profile.freeCoins;
   const totalPlays = isGuest ? guestState.totalPlays : profile.totalPlays;
   const totalWins = isGuest ? guestState.totalWins : profile.totalWins;
-  const rewardPoints = isGuest ? guestState.rewardPoints : profile.rewardPoints ?? 0;
 
   const [editingName, setEditingName] = useState(false);
   const [nameInput, setNameInput] = useState(displayName);
@@ -213,19 +211,12 @@ export function MyPageView() {
           )}
         </div>
 
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-1">
+        <div className="grid grid-cols-3 gap-3 pt-1">
           <div className="bg-[#2d2d37] rounded-xl p-3.5 text-center space-y-1">
-            <p className="text-[11px] text-zinc-400">保有コイン</p>
+            <p className="text-[11px] text-zinc-400">保有LP</p>
             <p className="font-mono text-xl font-bold text-white tabular-nums">{coins} LP</p>
             <p className="text-[10px] text-zinc-400 tabular-nums">
               有償: {paidCoins} / 無償: {freeCoins}
-            </p>
-          </div>
-          <div className="bg-[#2d2d37] rounded-xl p-3.5 text-center space-y-1">
-            <p className="text-[11px] text-zinc-400">獲得ポイント</p>
-            <p className="font-mono text-xl font-bold text-amber-300 tabular-nums flex items-center justify-center gap-1">
-              <Trophy className="w-4 h-4" />
-              {rewardPoints} pt
             </p>
           </div>
           <div className="bg-[#2d2d37] rounded-xl p-3.5 text-center space-y-1">

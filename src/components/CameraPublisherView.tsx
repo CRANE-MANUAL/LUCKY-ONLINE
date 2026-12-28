@@ -19,7 +19,6 @@ import {
   collection,
   deleteDoc,
   doc,
-  increment,
   limit,
   onSnapshot,
   query,
@@ -465,28 +464,75 @@ export function CameraPublisherView() {
       }
 
       const won = outcome === 'won';
-      await updateDoc(doc(db, 'winJudgments', item.id), {
-        status: won ? 'won' : 'lost',
-        judgedByUid: firebaseUser.uid,
-        judgedAt: serverTimestamp(),
-      });
       if (won) {
-        await updateDoc(doc(db, 'users', item.uid), {
-          totalWins: increment(1),
-          rewardPoints: increment(pts),
-          updatedAt: serverTimestamp(),
+        const awardPts = Math.max(0, Math.min(100_000, Math.round(pts)));
+        await runTransaction(db, async (trx) => {
+          const jRef = doc(db, 'winJudgments', item.id);
+          const uRef = doc(db, 'users', item.uid);
+          const hRef = item.historyId ? doc(db, 'playHistory', item.historyId) : null;
+          const [jSnap, uSnap, hSnap] = await Promise.all([
+            trx.get(jRef),
+            trx.get(uRef),
+            hRef ? trx.get(hRef) : Promise.resolve(null),
+          ]);
+          if (!jSnap.exists()) {
+            throw new Error('判定データは既に処理済みまたは期限切れです。');
+          }
+          const jData = jSnap.data() as WinJudgment;
+          if (jData.status !== 'pending') {
+            throw new Error('この判定は既に処理済みです。');
+          }
+          if (!uSnap.exists()) {
+            throw new Error('対象ユーザーが見つかりませんでした。');
+          }
+          const u = uSnap.data() as UserProfile;
+          const nextFree = (u.freeCoins || 0) + awardPts;
+          const nextPaid = u.paidCoins || 0;
+          const nextCoins = nextFree + nextPaid;
+
+          trx.update(jRef, {
+            status: 'won',
+            judgedByUid: firebaseUser.uid,
+            judgedAt: serverTimestamp(),
+          });
+          trx.update(uRef, {
+            totalWins: (u.totalWins || 0) + 1,
+            freeCoins: nextFree,
+            coins: nextCoins,
+            updatedAt: serverTimestamp(),
+          });
+          if (awardPts > 0) {
+            const txId = `win_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`;
+            trx.set(doc(db, 'coinHistory', txId), {
+              id: txId,
+              uid: item.uid,
+              type: 'grant',
+              amount: awardPts,
+              balanceAfter: nextCoins,
+              reason: `${item.prizeName || item.boothName} 獲得報酬`.slice(0, 160),
+              orderCode: generateOrderCode('WIN'),
+              boothId: item.boothId,
+              createdByUid: firebaseUser.uid,
+              createdAt: serverTimestamp(),
+              expiresAt: createHistoryExpiresAt(),
+            });
+          }
+          if (hRef && hSnap && hSnap.exists()) {
+            trx.update(hRef, { result: 'won' });
+          }
         });
-        if (item.historyId) {
-          await updateDoc(doc(db, 'playHistory', item.historyId), {
-            result: 'won',
-          }).catch(() => {});
-        }
+      } else {
+        await updateDoc(doc(db, 'winJudgments', item.id), {
+          status: 'lost',
+          judgedByUid: firebaseUser.uid,
+          judgedAt: serverTimestamp(),
+        });
       }
       // Immediately clean up resolved judgment record
       await deleteDoc(doc(db, 'winJudgments', item.id)).catch(() => {});
       showToast(
         won
-          ? `${item.displayName} さんを獲得判定にしました（+${pts} pt 付与）。`
+          ? `${item.displayName} さんを獲得判定にしました（+${pts} LP 付与）。`
           : `${item.displayName} さんを非獲得（ハズレ）にしました。`,
         won ? 'success' : 'info'
       );
@@ -541,7 +587,7 @@ export function CameraPublisherView() {
       } else {
         showToast(
           outcome === 'won'
-            ? `ゲストを獲得判定にしました（+${json.rewardPoints ?? pts} pt 付与）。`
+            ? `ゲストを獲得判定にしました（+${json.rewardPoints ?? pts} LP 付与）。`
             : 'ゲストを非獲得（ハズレ）にしました。',
           outcome === 'won' ? 'success' : 'info'
         );
@@ -810,7 +856,7 @@ export function CameraPublisherView() {
                   className="min-h-[48px] px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-sm font-bold inline-flex items-center justify-center gap-1.5"
                 >
                   <CheckCircle2 className="w-4 h-4 shrink-0" />
-                  <span>獲得（+{awardPts}pt）</span>
+                  <span>獲得（+{awardPts}LP）</span>
                 </button>
                 <button
                   type="button"
