@@ -1003,20 +1003,26 @@ export function PlayView() {
               autoPlay
               playsInline
               muted
-              className={`w-full h-full object-cover bg-black ${isVideoLive ? 'block' : 'hidden'}`}
+              onLoadedMetadata={(e) => {
+                e.currentTarget.play().catch(() => {});
+              }}
+              onCanPlay={(e) => {
+                e.currentTarget.play().catch(() => {});
+              }}
+              className={`w-full h-full object-cover bg-black transition-opacity duration-150 ${isVideoLive ? 'opacity-100' : 'opacity-0 pointer-events-none'}`}
             />
             {isVideoLive && (
               <button
                 type="button"
                 onClick={toggleFullscreen}
                 aria-label={isFullscreen ? '全画面を終了' : '全画面表示'}
-                className="absolute bottom-3 right-3 w-10 h-10 rounded-xl bg-black/65 hover:bg-black/80 border border-white/15 flex items-center justify-center text-white transition-colors"
+                className="absolute bottom-3 right-3 z-10 w-10 h-10 rounded-xl bg-black/65 hover:bg-black/80 border border-white/15 flex items-center justify-center text-white transition-colors"
               >
                 {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
               </button>
             )}
             {!isVideoLive && (
-              <div className="w-full h-full flex flex-col items-center justify-center p-6 text-center space-y-3 bg-[#18181f]">
+              <div className="absolute inset-0 w-full h-full flex flex-col items-center justify-center p-6 text-center space-y-3 bg-[#18181f]">
                 <VideoOff className="w-10 h-10 text-zinc-600" />
                 <div className="space-y-1">
                   <p className="text-sm font-semibold text-zinc-200">

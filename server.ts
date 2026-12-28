@@ -698,8 +698,9 @@ async function startServer() {
   // Public non-PII SSE stream for live MQTT/ESP32 status
   app.get('/api/mqtt/stream', (req: Request, res: Response) => {
     res.setHeader('Content-Type', 'text/event-stream');
-    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
     res.flushHeaders?.();
     sseClients.add(res);
     res.write(`data: ${JSON.stringify(buildPublicStatus())}\n\n`);
@@ -1042,7 +1043,7 @@ async function startServer() {
     webrtcTickets.delete(rawTicket);
 
     res.setHeader('Content-Type', 'text/event-stream');
-    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.setHeader('Connection', 'keep-alive');
     res.setHeader('X-Accel-Buffering', 'no');
     res.flushHeaders?.();

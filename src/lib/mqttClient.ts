@@ -81,7 +81,9 @@ export class ServerMqttBridge {
   private es: EventSource | null = null;
   private keepaliveTimer: number | null = null;
   private reconnectTimer: number | null = null;
+  private pollTimer: number | null = null;
   private closed = false;
+  private backendUnavailable = false;
   private onStatus: (status: ServerMqttStatus) => void;
 
   constructor(onStatus: (status: ServerMqttStatus) => void) {
@@ -90,11 +92,54 @@ export class ServerMqttBridge {
 
   public startStream(): void {
     this.closed = false;
+    this.backendUnavailable = false;
+    void this.pollStatusOnce();
     this.openEventSource();
   }
 
+  private stopPolling(): void {
+    if (this.pollTimer !== null) {
+      window.clearInterval(this.pollTimer);
+      this.pollTimer = null;
+    }
+  }
+
+  private startPolling(intervalMs = 2500): void {
+    if (this.closed || this.pollTimer !== null) return;
+    this.pollTimer = window.setInterval(() => {
+      void this.pollStatusOnce();
+    }, intervalMs);
+  }
+
+  private async pollStatusOnce(): Promise<boolean> {
+    if (this.closed) return false;
+    try {
+      const res = await fetch('/api/mqtt/status', { cache: 'no-store' });
+      const contentType = res.headers.get('content-type') || '';
+      if (res.status === 404 || res.status === 405 || (res.ok && !contentType.includes('application/json'))) {
+        this.backendUnavailable = true;
+        this.onStatus({
+          ...INITIAL_SERVER_MQTT_STATUS,
+          brokerState: 'error',
+          brokerError: 'この公開先ではMQTT中継サーバーが稼働していないため接続できません。',
+          esp32Status: 'OFFLINE',
+        });
+        return false;
+      }
+      if (!res.ok || !contentType.includes('application/json')) {
+        return false;
+      }
+      const data = (await res.json()) as ServerMqttStatus;
+      this.backendUnavailable = false;
+      this.onStatus(data);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   private openEventSource(): void {
-    if (this.closed) return;
+    if (this.closed || this.backendUnavailable) return;
     if (this.es) {
       this.es.close();
       this.es = null;
@@ -106,6 +151,8 @@ export class ServerMqttBridge {
     es.onmessage = (event) => {
       try {
         const data = JSON.parse(event.data) as ServerMqttStatus;
+        this.backendUnavailable = false;
+        this.stopPolling();
         this.onStatus(data);
       } catch {
         // ignore malformed SSE event
@@ -115,16 +162,31 @@ export class ServerMqttBridge {
     es.onerror = () => {
       es.close();
       this.es = null;
-      this.onStatus({
-        ...INITIAL_SERVER_MQTT_STATUS,
-        brokerState: 'disconnected',
-        brokerError: 'サーバーとの状態ストリームが切断されました。自動再接続中...',
-        esp32Status: 'OFFLINE',
+      if (this.closed) return;
+      void this.pollStatusOnce().then((ok) => {
+        if (this.closed) return;
+        if (ok) {
+          // Server is reachable via JSON polling even if SSE is blocked by a proxy
+          this.startPolling(2500);
+          if (this.reconnectTimer !== null) window.clearTimeout(this.reconnectTimer);
+          this.reconnectTimer = window.setTimeout(() => this.openEventSource(), 10000);
+        } else if (this.backendUnavailable) {
+          this.stopPolling();
+          if (this.reconnectTimer !== null) {
+            window.clearTimeout(this.reconnectTimer);
+            this.reconnectTimer = null;
+          }
+        } else {
+          this.onStatus({
+            ...INITIAL_SERVER_MQTT_STATUS,
+            brokerState: 'disconnected',
+            brokerError: 'サーバーとの状態ストリームが切断されました。自動再接続中...',
+            esp32Status: 'OFFLINE',
+          });
+          if (this.reconnectTimer !== null) window.clearTimeout(this.reconnectTimer);
+          this.reconnectTimer = window.setTimeout(() => this.openEventSource(), 3000);
+        }
       });
-      if (!this.closed) {
-        if (this.reconnectTimer !== null) window.clearTimeout(this.reconnectTimer);
-        this.reconnectTimer = window.setTimeout(() => this.openEventSource(), 2500);
-      }
     };
   }
 
@@ -243,6 +305,7 @@ export class ServerMqttBridge {
   public dispose(): void {
     this.closed = true;
     this.stopKeepalive();
+    this.stopPolling();
     if (this.reconnectTimer !== null) {
       window.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;

@@ -355,10 +355,16 @@ export function CameraPublisherView() {
             autoPlay
             playsInline
             muted
-            className={`w-full h-full object-cover ${publishing ? 'block' : 'hidden'}`}
+            onLoadedMetadata={(e) => {
+              e.currentTarget.play().catch(() => {});
+            }}
+            onCanPlay={(e) => {
+              e.currentTarget.play().catch(() => {});
+            }}
+            className={`w-full h-full object-cover transition-opacity duration-150 ${publishing ? 'opacity-100' : 'opacity-0 pointer-events-none'}`}
           />
           {!publishing && (
-            <div className="text-center text-zinc-500 space-y-2 p-4">
+            <div className="absolute inset-0 flex flex-col items-center justify-center text-center text-zinc-500 space-y-2 p-4">
               <VideoOff className="w-10 h-10 mx-auto" />
               <p className="text-xs">カメラ配信停止中（未配信）</p>
             </div>

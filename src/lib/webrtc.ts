@@ -299,6 +299,7 @@ export function startCameraPublisher(params: {
   let fsUnsubSignals: (() => void) | null = null;
   const fsProcessedIds = new Set<string>();
   const fsSentSignalIds = new Set<string>();
+  const earlyIceBySession = new Map<string, RTCIceCandidateInit[]>();
 
   interface PeerState {
     pc: RTCPeerConnection;
@@ -664,7 +665,7 @@ export function startCameraPublisher(params: {
 
     const sigCol = collection(db, 'booths', boothId, 'signal');
     fsUnsubSignals = onSnapshot(
-      query(sigCol, limit(60)),
+      query(sigCol, limit(100)),
       (snap) => {
         if (stopped) return;
         for (const change of snap.docChanges()) {
@@ -688,6 +689,11 @@ export function startCameraPublisher(params: {
             (async () => {
               try {
                 const peerState = ensurePeer(viewerKey);
+                const buffered = earlyIceBySession.get(viewerKey);
+                if (buffered && buffered.length > 0) {
+                  peerState.pendingIce.push(...buffered);
+                  earlyIceBySession.delete(viewerKey);
+                }
                 await peerState.pc.setRemoteDescription(
                   new RTCSessionDescription({ type: 'offer', sdp: data.sdp })
                 );
@@ -736,18 +742,24 @@ export function startCameraPublisher(params: {
               }
             })();
           } else if (data.type === 'ice_view' && typeof data.candidate === 'string') {
-            const peerState = peers.get(viewerKey);
-            if (peerState) {
-              try {
-                const ice = JSON.parse(data.candidate) as RTCIceCandidateInit;
+            try {
+              const ice = JSON.parse(data.candidate) as RTCIceCandidateInit;
+              const peerState = peers.get(viewerKey);
+              if (peerState) {
                 if (peerState.pc.remoteDescription) {
                   peerState.pc.addIceCandidate(new RTCIceCandidate(ice)).catch(() => {});
                 } else {
                   peerState.pendingIce.push(ice);
                 }
-              } catch {
-                // ignore malformed ICE
+              } else {
+                const arr = earlyIceBySession.get(viewerKey) ?? [];
+                if (arr.length < 30) {
+                  arr.push(ice);
+                  earlyIceBySession.set(viewerKey, arr);
+                }
               }
+            } catch {
+              // ignore malformed ICE
             }
             deleteDoc(doc(db, 'booths', boothId, 'signal', sigId)).catch(() => {});
           }
@@ -908,6 +920,7 @@ export function startCameraPublisher(params: {
       }
       closeAllPeers();
       if (signalingMode === 'firestore') {
+        earlyIceBySession.clear();
         for (const sigId of fsSentSignalIds) {
           deleteDoc(doc(db, 'booths', boothId, 'signal', sigId)).catch(() => {});
         }
@@ -1015,18 +1028,29 @@ export function startCameraViewer(params: {
           // unsupported property
         }
       }
-      const [remoteStream] = ev.streams;
-      if (remoteStream) {
+      const remoteStream =
+        ev.streams && ev.streams[0] ? ev.streams[0] : new MediaStream([ev.track]);
+      videoEl.muted = true;
+      videoEl.playsInline = true;
+      videoEl.autoplay = true;
+      if (videoEl.srcObject !== remoteStream) {
         videoEl.srcObject = remoteStream;
-        videoEl.play().catch(() => {});
-        reconnectAttempts = 0;
-        onStats({
-          status: 'connected',
-          rttMs: null,
-          fps: null,
-          cameraOnline: true,
-        });
       }
+      const tryPlay = () => {
+        if (!stopped && pc === peer) {
+          videoEl.play().catch(() => {});
+        }
+      };
+      tryPlay();
+      videoEl.addEventListener('loadedmetadata', tryPlay, { once: true });
+      videoEl.addEventListener('canplay', tryPlay, { once: true });
+      reconnectAttempts = 0;
+      onStats({
+        status: 'connected',
+        rttMs: null,
+        fps: null,
+        cameraOnline: true,
+      });
     };
 
     peer.onicecandidate = (ev) => {
@@ -1367,7 +1391,9 @@ export function startCameraViewer(params: {
         if (stopped) return;
         const d = snap.data() as { cameraOnline?: boolean; cameraLastSeenAt?: number | null } | undefined;
         const nextOnline = Boolean(
-          d?.cameraOnline && typeof d.cameraLastSeenAt === 'number' && Date.now() - d.cameraLastSeenAt < 25000
+          d?.cameraOnline === true &&
+            typeof d.cameraLastSeenAt === 'number' &&
+            Math.abs(Date.now() - d.cameraLastSeenAt) < 120000
         );
         const wasOnline = cameraOnlineKnown;
         cameraOnlineKnown = nextOnline;
