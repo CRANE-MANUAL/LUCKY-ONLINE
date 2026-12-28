@@ -1,4 +1,15 @@
-import { auth } from './firebase';
+import {
+  collection,
+  deleteDoc,
+  doc,
+  limit,
+  onSnapshot,
+  query,
+  serverTimestamp,
+  setDoc,
+  where,
+} from 'firebase/firestore';
+import { auth, db } from './firebase';
 
 export type WebRtcStatus =
   | 'idle'
@@ -45,6 +56,36 @@ const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
   { urls: 'stun:stun.l.google.com:19302' },
 ];
 
+class ServerSignalingUnavailableError extends Error {
+  status: number;
+  constructor(status: number) {
+    super(`サーバーシグナリングが利用できません (${status})`);
+    this.name = 'ServerSignalingUnavailableError';
+    this.status = status;
+  }
+}
+
+function parseClientIceServers(stunUrlsText?: string): RTCIceServer[] {
+  const urls: string[] = [];
+  if (stunUrlsText) {
+    for (const raw of stunUrlsText.split(/[,\n]+/)) {
+      const u = raw.trim();
+      if (u && (u.startsWith('stun:') || u.startsWith('stuns:'))) {
+        urls.push(u);
+      }
+    }
+  }
+  if (urls.length === 0) {
+    return DEFAULT_ICE_SERVERS;
+  }
+  return urls.map((u) => ({ urls: u }));
+}
+
+function makeSafeId(prefix: string): string {
+  const rand = Math.random().toString(36).slice(2, 10);
+  return `${prefix}_${Date.now()}_${rand}`.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+}
+
 const QUALITY_PROFILES: Record<
   WebRtcQualityTier,
   { maxBitrate: number; maxFramerate: number; scaleResolutionDownBy: number }
@@ -78,6 +119,9 @@ async function requestSignalingTicket(
       ...(extraStun ? { extraStun } : {}),
     }),
   });
+  if (res.status === 404 || res.status === 405) {
+    throw new ServerSignalingUnavailableError(res.status);
+  }
   const json = (await res.json().catch(() => ({}))) as Partial<TicketResponse> & { error?: string };
   if (!res.ok || !json.ticket || !json.clientKey) {
     throw new Error(json.error || `シグナリング認証に失敗しました (${res.status})`);
@@ -251,6 +295,10 @@ export function startCameraPublisher(params: {
   let goodStreak = 0;
   let lastBytesSent = 0;
   let lastStatsAt = 0;
+  let signalingMode: 'server' | 'firestore' = 'server';
+  let fsUnsubSignals: (() => void) | null = null;
+  const fsProcessedIds = new Set<string>();
+  const fsSentSignalIds = new Set<string>();
 
   interface PeerState {
     pc: RTCPeerConnection;
@@ -336,14 +384,28 @@ export function startCameraPublisher(params: {
     }
 
     pc.onicecandidate = (ev) => {
-      if (ev.candidate && !stopped && clientKey) {
+      if (!ev.candidate || stopped) return;
+      const candJson = JSON.stringify(ev.candidate.toJSON());
+      if (signalingMode === 'firestore') {
+        const uid = auth.currentUser?.uid;
+        if (!uid) return;
+        const sigId = makeSafeId('ipub');
+        fsSentSignalIds.add(sigId);
+        setDoc(doc(db, 'booths', boothId, 'signal', sigId), {
+          type: 'ice_pub',
+          fromUid: uid,
+          sessionKey: viewerKey,
+          candidate: candJson,
+          createdAt: serverTimestamp(),
+        }).catch(() => {});
+      } else if (clientKey) {
         postSignal({
           boothId,
           role: 'publisher',
           clientKey,
           toKey: viewerKey,
           type: 'ice',
-          candidate: JSON.stringify(ev.candidate.toJSON()),
+          candidate: candJson,
         });
       }
     };
@@ -548,8 +610,12 @@ export function startCameraPublisher(params: {
       }, 5000);
     } catch (err) {
       if (stopped) return;
+      if (err instanceof ServerSignalingUnavailableError) {
+        startFirestorePublisherMode();
+        return;
+      }
       const msg = err instanceof Error ? err.message : 'カメラ配信認証エラー';
-      if (msg.includes('管理者のみ')) {
+      if (msg.includes('権限') || msg.includes('管理者のみ')) {
         stopped = true;
         onStats({
           status: 'error',
@@ -562,6 +628,142 @@ export function startCameraPublisher(params: {
       }
       scheduleReconnect(msg);
     }
+  };
+
+  const startFirestorePublisherMode = () => {
+    if (stopped) return;
+    const uid = auth.currentUser?.uid;
+    if (!uid) {
+      onStats({
+        status: 'error',
+        rttMs: null,
+        fps: null,
+        cameraOnline: false,
+        error: 'ログインが必要です。',
+      });
+      return;
+    }
+    signalingMode = 'firestore';
+    iceServers = parseClientIceServers(stunUrlsText);
+    reconnectAttempts = 0;
+
+    if (fsUnsubSignals) {
+      fsUnsubSignals();
+      fsUnsubSignals = null;
+    }
+
+    onStats({
+      status: peers.size > 0 ? 'connected' : 'waiting',
+      rttMs: null,
+      fps: null,
+      ...getTrackDimensions(),
+      viewerCount: peers.size,
+      qualityTier: currentTier,
+      cameraOnline: true,
+    });
+
+    const sigCol = collection(db, 'booths', boothId, 'signal');
+    fsUnsubSignals = onSnapshot(
+      query(sigCol, limit(60)),
+      (snap) => {
+        if (stopped) return;
+        for (const change of snap.docChanges()) {
+          if (change.type !== 'added') continue;
+          const sigId = change.doc.id;
+          if (fsProcessedIds.has(sigId)) continue;
+          const data = change.doc.data() as {
+            type?: string;
+            fromUid?: string;
+            sessionKey?: string;
+            sdp?: string;
+            candidate?: string;
+          };
+          if (data.type !== 'offer' && data.type !== 'ice_view') continue;
+          if (!data.sessionKey) continue;
+
+          fsProcessedIds.add(sigId);
+          const viewerKey = data.sessionKey;
+
+          if (data.type === 'offer' && typeof data.sdp === 'string') {
+            (async () => {
+              try {
+                const peerState = ensurePeer(viewerKey);
+                await peerState.pc.setRemoteDescription(
+                  new RTCSessionDescription({ type: 'offer', sdp: data.sdp })
+                );
+                while (peerState.pendingIce.length > 0) {
+                  const ice = peerState.pendingIce.shift();
+                  if (ice) {
+                    await peerState.pc.addIceCandidate(new RTCIceCandidate(ice)).catch(() => {});
+                  }
+                }
+                const answer = await peerState.pc.createAnswer();
+                await peerState.pc.setLocalDescription(answer);
+                if (!stopped && answer.sdp) {
+                  const ansId = makeSafeId('ans');
+                  fsSentSignalIds.add(ansId);
+                  await setDoc(doc(db, 'booths', boothId, 'signal', ansId), {
+                    type: 'answer',
+                    fromUid: uid,
+                    toUid: data.fromUid || null,
+                    sessionKey: viewerKey,
+                    sdp: answer.sdp,
+                    createdAt: serverTimestamp(),
+                  });
+                }
+                onStats({
+                  status: 'connecting',
+                  rttMs: null,
+                  fps: null,
+                  ...getTrackDimensions(),
+                  viewerCount: peers.size,
+                  qualityTier: currentTier,
+                  cameraOnline: true,
+                });
+              } catch (err) {
+                onStats({
+                  status: 'error',
+                  rttMs: null,
+                  fps: null,
+                  ...getTrackDimensions(),
+                  viewerCount: peers.size,
+                  qualityTier: currentTier,
+                  cameraOnline: true,
+                  error: err instanceof Error ? err.message : 'WebRTC応答エラー',
+                });
+              } finally {
+                deleteDoc(doc(db, 'booths', boothId, 'signal', sigId)).catch(() => {});
+              }
+            })();
+          } else if (data.type === 'ice_view' && typeof data.candidate === 'string') {
+            const peerState = peers.get(viewerKey);
+            if (peerState) {
+              try {
+                const ice = JSON.parse(data.candidate) as RTCIceCandidateInit;
+                if (peerState.pc.remoteDescription) {
+                  peerState.pc.addIceCandidate(new RTCIceCandidate(ice)).catch(() => {});
+                } else {
+                  peerState.pendingIce.push(ice);
+                }
+              } catch {
+                // ignore malformed ICE
+              }
+            }
+            deleteDoc(doc(db, 'booths', boothId, 'signal', sigId)).catch(() => {});
+          }
+        }
+      },
+      (err) => {
+        if (stopped) return;
+        onStats({
+          status: 'error',
+          rttMs: null,
+          fps: null,
+          cameraOnline: false,
+          error: `シグナリング待機エラー: ${err.message}`,
+        });
+      }
+    );
   };
 
   // Real outbound stats & adaptive quality adjustment loop
@@ -649,7 +851,7 @@ export function startCameraPublisher(params: {
         qualityTier: currentTier,
         cameraOnline: true,
       });
-    } else if (es && es.readyState === EventSource.OPEN) {
+    } else if ((es && es.readyState === EventSource.OPEN) || (signalingMode === 'firestore' && fsUnsubSignals)) {
       onStats({
         status: 'waiting',
         rttMs: null,
@@ -696,24 +898,35 @@ export function startCameraPublisher(params: {
       }
       const keyToStop = clientKey;
       clientKey = null;
+      if (fsUnsubSignals) {
+        fsUnsubSignals();
+        fsUnsubSignals = null;
+      }
       if (es) {
         es.close();
         es = null;
       }
       closeAllPeers();
-      // Tell server immediately so viewers turn offline & active play sends STOP
-      getIdToken()
-        .then((token) =>
-          fetch('/api/webrtc/stop-publisher', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${token}`,
-            },
-            body: JSON.stringify({ boothId, clientKey: keyToStop || undefined }),
-          })
-        )
-        .catch(() => {});
+      if (signalingMode === 'firestore') {
+        for (const sigId of fsSentSignalIds) {
+          deleteDoc(doc(db, 'booths', boothId, 'signal', sigId)).catch(() => {});
+        }
+        fsSentSignalIds.clear();
+      } else {
+        // Tell server immediately so viewers turn offline & active play sends STOP
+        getIdToken()
+          .then((token) =>
+            fetch('/api/webrtc/stop-publisher', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${token}`,
+              },
+              body: JSON.stringify({ boothId, clientKey: keyToStop || undefined }),
+            })
+          )
+          .catch(() => {});
+      }
       onStats({
         status: 'disconnected',
         rttMs: null,
@@ -749,6 +962,12 @@ export function startCameraViewer(params: {
   let lastBytesReceived = 0;
   let lastStatsAt = 0;
   let cameraOnlineKnown = false;
+  let signalingMode: 'server' | 'firestore' = 'server';
+  let fsUnsubBooth: (() => void) | null = null;
+  let fsUnsubSignals: (() => void) | null = null;
+  let fsSessionKey: string | null = null;
+  const fsProcessedIds = new Set<string>();
+  const fsSentSignalIds = new Set<string>();
 
   const closePeer = () => {
     pendingIce = [];
@@ -811,13 +1030,27 @@ export function startCameraViewer(params: {
     };
 
     peer.onicecandidate = (ev) => {
-      if (ev.candidate && !stopped && clientKey) {
+      if (!ev.candidate || stopped) return;
+      const candJson = JSON.stringify(ev.candidate.toJSON());
+      if (signalingMode === 'firestore') {
+        const uid = auth.currentUser?.uid;
+        if (!uid || !fsSessionKey) return;
+        const sigId = makeSafeId('iview');
+        fsSentSignalIds.add(sigId);
+        setDoc(doc(db, 'booths', boothId, 'signal', sigId), {
+          type: 'ice_view',
+          fromUid: uid,
+          sessionKey: fsSessionKey,
+          candidate: candJson,
+          createdAt: serverTimestamp(),
+        }).catch(() => {});
+      } else if (clientKey) {
         postSignal({
           boothId,
           role: 'viewer',
           clientKey,
           type: 'ice',
-          candidate: JSON.stringify(ev.candidate.toJSON()),
+          candidate: candJson,
         });
       }
     };
@@ -852,21 +1085,36 @@ export function startCameraViewer(params: {
         typeof peer.addTransceiver === 'function' ? undefined : { offerToReceiveVideo: true, offerToReceiveAudio: false }
       );
       await peer.setLocalDescription(offer);
-      if (!clientKey || !offer.sdp || stopped) return;
-      const sent = await postSignal({
-        boothId,
-        role: 'viewer',
-        clientKey,
-        type: 'offer',
-        sdp: offer.sdp,
-      });
-      if (!sent.ok && !stopped) {
-        if (sent.status === 503) {
-          cameraOnlineKnown = false;
-          closePeer();
-          onStats({ status: 'offline', rttMs: null, fps: null, cameraOnline: false });
-        } else {
-          schedulePeerRetry();
+      if (!offer.sdp || stopped) return;
+      if (signalingMode === 'firestore') {
+        const uid = auth.currentUser?.uid;
+        if (!uid || !fsSessionKey) return;
+        const offerId = makeSafeId('off');
+        fsSentSignalIds.add(offerId);
+        await setDoc(doc(db, 'booths', boothId, 'signal', offerId), {
+          type: 'offer',
+          fromUid: uid,
+          sessionKey: fsSessionKey,
+          sdp: offer.sdp,
+          createdAt: serverTimestamp(),
+        });
+      } else {
+        if (!clientKey) return;
+        const sent = await postSignal({
+          boothId,
+          role: 'viewer',
+          clientKey,
+          type: 'offer',
+          sdp: offer.sdp,
+        });
+        if (!sent.ok && !stopped) {
+          if (sent.status === 503) {
+            cameraOnlineKnown = false;
+            closePeer();
+            onStats({ status: 'offline', rttMs: null, fps: null, cameraOnline: false });
+          } else {
+            schedulePeerRetry();
+          }
         }
       }
     } catch (err) {
@@ -895,7 +1143,11 @@ export function startCameraViewer(params: {
     });
     if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
     reconnectTimer = window.setTimeout(() => {
-      if (cameraOnlineKnown) {
+      if (signalingMode === 'firestore') {
+        if (cameraOnlineKnown) {
+          startFirestoreViewerSession();
+        }
+      } else if (cameraOnlineKnown) {
         createOfferPeer();
       } else {
         connectSignaling();
@@ -1015,8 +1267,129 @@ export function startCameraViewer(params: {
       };
     } catch (err) {
       if (stopped) return;
+      if (err instanceof ServerSignalingUnavailableError) {
+        startFirestoreViewerMode();
+        return;
+      }
       scheduleSignalingReconnect(err instanceof Error ? err.message : '映像接続認証エラー');
     }
+  };
+
+  const cleanupFirestoreViewerSignals = () => {
+    if (fsUnsubSignals) {
+      fsUnsubSignals();
+      fsUnsubSignals = null;
+    }
+    for (const sigId of fsSentSignalIds) {
+      deleteDoc(doc(db, 'booths', boothId, 'signal', sigId)).catch(() => {});
+    }
+    fsSentSignalIds.clear();
+  };
+
+  const startFirestoreViewerSession = () => {
+    if (stopped || !cameraOnlineKnown) return;
+    cleanupFirestoreViewerSignals();
+    const sKey = makeSafeId('v');
+    fsSessionKey = sKey;
+    clientKey = sKey;
+
+    const sigCol = collection(db, 'booths', boothId, 'signal');
+    fsUnsubSignals = onSnapshot(
+      query(sigCol, where('sessionKey', '==', sKey), limit(40)),
+      async (snap) => {
+        if (stopped || fsSessionKey !== sKey) return;
+        for (const change of snap.docChanges()) {
+          if (change.type !== 'added') continue;
+          const sigId = change.doc.id;
+          if (fsProcessedIds.has(sigId)) continue;
+          const data = change.doc.data() as {
+            type?: string;
+            sdp?: string;
+            candidate?: string;
+          };
+          if (data.type !== 'answer' && data.type !== 'ice_pub') continue;
+          fsProcessedIds.add(sigId);
+
+          if (data.type === 'answer' && typeof data.sdp === 'string' && pc && !pc.remoteDescription) {
+            try {
+              await pc.setRemoteDescription(new RTCSessionDescription({ type: 'answer', sdp: data.sdp }));
+              while (pendingIce.length > 0) {
+                const ice = pendingIce.shift();
+                if (ice && pc) {
+                  await pc.addIceCandidate(new RTCIceCandidate(ice)).catch(() => {});
+                }
+              }
+            } catch (err) {
+              onStats({
+                status: 'error',
+                rttMs: null,
+                fps: null,
+                cameraOnline: cameraOnlineKnown,
+                error: err instanceof Error ? err.message : 'SDP応答エラー',
+              });
+            } finally {
+              deleteDoc(doc(db, 'booths', boothId, 'signal', sigId)).catch(() => {});
+            }
+          } else if (data.type === 'ice_pub' && typeof data.candidate === 'string' && pc) {
+            try {
+              const ice = JSON.parse(data.candidate) as RTCIceCandidateInit;
+              if (pc.remoteDescription) {
+                await pc.addIceCandidate(new RTCIceCandidate(ice));
+              } else {
+                pendingIce.push(ice);
+              }
+            } catch {
+              // ignore malformed ICE
+            } finally {
+              deleteDoc(doc(db, 'booths', boothId, 'signal', sigId)).catch(() => {});
+            }
+          }
+        }
+      }
+    );
+
+    createOfferPeer();
+  };
+
+  const startFirestoreViewerMode = () => {
+    if (stopped) return;
+    signalingMode = 'firestore';
+    iceServers = parseClientIceServers(stunUrlsText);
+
+    if (fsUnsubBooth) {
+      fsUnsubBooth();
+      fsUnsubBooth = null;
+    }
+
+    fsUnsubBooth = onSnapshot(
+      doc(db, 'booths', boothId),
+      (snap) => {
+        if (stopped) return;
+        const d = snap.data() as { cameraOnline?: boolean; cameraLastSeenAt?: number | null } | undefined;
+        const nextOnline = Boolean(
+          d?.cameraOnline && typeof d.cameraLastSeenAt === 'number' && Date.now() - d.cameraLastSeenAt < 25000
+        );
+        const wasOnline = cameraOnlineKnown;
+        cameraOnlineKnown = nextOnline;
+        if (!nextOnline) {
+          cleanupFirestoreViewerSignals();
+          closePeer();
+          onStats({
+            status: 'offline',
+            rttMs: null,
+            fps: null,
+            cameraOnline: false,
+          });
+        } else if (!wasOnline || !pc || pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+          startFirestoreViewerSession();
+        }
+      },
+      () => {
+        if (!stopped) {
+          onStats({ status: 'offline', rttMs: null, fps: null, cameraOnline: false });
+        }
+      }
+    );
   };
 
   // Honest real-time stats loop
@@ -1077,6 +1450,11 @@ export function startCameraViewer(params: {
         window.clearTimeout(reconnectTimer);
         reconnectTimer = null;
       }
+      if (fsUnsubBooth) {
+        fsUnsubBooth();
+        fsUnsubBooth = null;
+      }
+      cleanupFirestoreViewerSignals();
       if (es) {
         es.close();
         es = null;

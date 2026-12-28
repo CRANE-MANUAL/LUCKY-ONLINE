@@ -366,16 +366,20 @@ service cloud.firestore {
         allow delete: if isValidId(boothId) && isValidId(uid) && (isOwner(uid) || isAdmin());
       }
 
-      // WebRTC Signaling Subcollection
+      // WebRTC Signaling Subcollection (used when server SSE signaling is unavailable, e.g. static deployments)
       match /signal/{signalId} {
         allow get: if isValidId(boothId) && isValidId(signalId) && isSignedIn();
         allow list: if isValidId(boothId) && isSignedIn();
         allow create: if isValidId(boothId) && isValidId(signalId) && isSignedIn()
           && exists(/databases/$(database)/documents/booths/$(boothId))
           && isValidSignal(incoming())
-          && incoming().createdAt == request.time;
+          && incoming().createdAt == request.time
+          && (
+            (incoming().type in ['offer', 'ice_view'])
+            || (incoming().type in ['answer', 'ice_pub'] && isBroadcaster())
+          );
         allow update: if false;
-        allow delete: if isValidId(boothId) && isValidId(signalId) && (isAdmin() || (isSignedIn() && existing().fromUid == request.auth.uid));
+        allow delete: if isValidId(boothId) && isValidId(signalId) && (isBroadcaster() || (isSignedIn() && existing().fromUid == request.auth.uid));
       }
     }
 
