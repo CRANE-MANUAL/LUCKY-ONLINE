@@ -70,6 +70,7 @@ export function PlayView() {
 
   const booth = booths.find((b) => b.id === selectedBoothId) || null;
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const relayImgRef = useRef<HTMLImageElement | null>(null);
   const videoStageRef = useRef<HTMLDivElement | null>(null);
   const webrtcRef = useRef<WebRtcSessionHandle | null>(null);
   const bridgeRef = useRef<ServerMqttBridge | null>(null);
@@ -167,6 +168,8 @@ export function PlayView() {
   }, [booth?.id]);
 
   const isVideoLive = webrtcStats.status === 'connected';
+  const isRelayVideoLive = isVideoLive && webrtcStats.mode === 'relay';
+  const isWebRtcVideoLive = isVideoLive && !isRelayVideoLive;
   const canOperate = isEspOnline && isVideoLive;
 
   // Connect authenticated server-signaled WebRTC viewer automatically when user enters booth
@@ -176,6 +179,7 @@ export function PlayView() {
     webrtcRef.current = startCameraViewer({
       boothId: booth.id,
       videoEl: videoRef.current,
+      relayImgEl: relayImgRef.current,
       stunUrlsText: settings?.stunUrls,
       onStats: setWebrtcStats,
     });
@@ -1009,7 +1013,12 @@ export function PlayView() {
               onCanPlay={(e) => {
                 e.currentTarget.play().catch(() => {});
               }}
-              className={`w-full h-full object-cover bg-black transition-opacity duration-150 ${isVideoLive ? 'opacity-100' : 'opacity-0 pointer-events-none'}`}
+              className={`w-full h-full object-cover bg-black transition-opacity duration-150 ${isWebRtcVideoLive ? 'opacity-100' : 'opacity-0 pointer-events-none'}`}
+            />
+            <img
+              ref={relayImgRef}
+              alt="ライブ映像"
+              className={`absolute inset-0 w-full h-full object-cover bg-black transition-opacity duration-150 ${isRelayVideoLive ? 'opacity-100' : 'opacity-0 pointer-events-none'}`}
             />
             {isVideoLive && (
               <button

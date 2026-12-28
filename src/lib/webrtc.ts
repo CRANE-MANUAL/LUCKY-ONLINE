@@ -33,6 +33,7 @@ export interface WebRtcStats {
   viewerCount?: number;
   qualityTier?: WebRtcQualityTier;
   cameraOnline?: boolean;
+  mode?: 'webrtc' | 'relay';
   error?: string;
 }
 
@@ -278,17 +279,24 @@ async function applySenderQuality(sender: RTCRtpSender | undefined, tier: WebRtc
 export function startCameraPublisher(params: {
   boothId: string;
   stream: MediaStream;
+  previewVideoEl?: HTMLVideoElement | null;
   stunUrlsText?: string;
   adaptiveQuality?: boolean;
   onStats: (stats: WebRtcStats) => void;
 }): WebRtcPublisherHandle {
-  const { boothId, stunUrlsText, adaptiveQuality = true, onStats } = params;
+  const { boothId, previewVideoEl, stunUrlsText, adaptiveQuality = true, onStats } = params;
   let currentStream = params.stream;
   let stopped = false;
   let es: EventSource | null = null;
   let reconnectTimer: number | null = null;
   let reconnectAttempts = 0;
   let heartbeatTimer: number | null = null;
+  let relayTimer: number | null = null;
+  let relayNeeded = false;
+  let relayCount = 0;
+  let relayInFlight = false;
+  let relayCanvas: HTMLCanvasElement | null = null;
+  let cachedToken: { token: string; fetchedAt: number } | null = null;
   let clientKey: string | null = null;
   let iceServers: RTCIceServer[] = DEFAULT_ICE_SERVERS;
   let currentTier: WebRtcQualityTier = 'high';
@@ -338,8 +346,117 @@ export function startCameraPublisher(params: {
     };
   };
 
+  const getCachedToken = async (): Promise<string | null> => {
+    const now = Date.now();
+    if (cachedToken && now - cachedToken.fetchedAt < 240_000) {
+      return cachedToken.token;
+    }
+    try {
+      const token = await getIdToken();
+      cachedToken = { token, fetchedAt: now };
+      return token;
+    } catch {
+      return null;
+    }
+  };
+
+  const stopRelayLoop = () => {
+    if (relayTimer !== null) {
+      window.clearInterval(relayTimer);
+      relayTimer = null;
+    }
+    relayInFlight = false;
+  };
+
+  const pushRelayFrame = async () => {
+    if (stopped || !relayNeeded || relayInFlight || signalingMode !== 'server' || !clientKey) {
+      return;
+    }
+    const videoEl = previewVideoEl;
+    if (!videoEl || videoEl.readyState < 2 || !videoEl.videoWidth || !videoEl.videoHeight) {
+      return;
+    }
+    relayInFlight = true;
+    try {
+      const targetWidth = Math.min(640, videoEl.videoWidth);
+      const targetHeight = Math.max(1, Math.round((videoEl.videoHeight * targetWidth) / videoEl.videoWidth));
+      if (!relayCanvas) {
+        relayCanvas = document.createElement('canvas');
+      }
+      if (relayCanvas.width !== targetWidth) relayCanvas.width = targetWidth;
+      if (relayCanvas.height !== targetHeight) relayCanvas.height = targetHeight;
+      const ctx = relayCanvas.getContext('2d');
+      if (!ctx) return;
+      ctx.drawImage(videoEl, 0, 0, targetWidth, targetHeight);
+
+      const blob = await new Promise<Blob | null>((resolve) => {
+        try {
+          relayCanvas!.toBlob((b) => resolve(b), 'image/jpeg', 0.56);
+        } catch {
+          resolve(null);
+        }
+      });
+      if (!blob || blob.size === 0 || blob.size > 240_000 || stopped || !relayNeeded) return;
+
+      const token = await getCachedToken();
+      if (!token || !clientKey || stopped) return;
+
+      const res = await fetch(
+        `/api/camera/frame?boothId=${encodeURIComponent(boothId)}&clientKey=${encodeURIComponent(clientKey)}`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'image/jpeg',
+            Authorization: `Bearer ${token}`,
+          },
+          body: blob,
+        }
+      );
+      if (res.status === 401) {
+        cachedToken = null;
+      } else if (res.ok) {
+        const json = (await res.json().catch(() => ({}))) as { relayNeeded?: boolean };
+        if (json.relayNeeded === false) {
+          relayNeeded = false;
+          relayCount = 0;
+          stopRelayLoop();
+        }
+      }
+    } catch {
+      // ignore transient upload errors
+    } finally {
+      relayInFlight = false;
+    }
+  };
+
+  const syncRelayLoop = (needed: boolean, count?: number) => {
+    relayNeeded = needed;
+    if (typeof count === 'number') relayCount = count;
+    if (needed && !stopped && signalingMode === 'server') {
+      if (relayTimer === null) {
+        void pushRelayFrame();
+        relayTimer = window.setInterval(() => {
+          void pushRelayFrame();
+        }, 125);
+      }
+      onStats({
+        status: 'connected',
+        rttMs: null,
+        fps: 8,
+        ...getTrackDimensions(),
+        viewerCount: Math.max(peers.size, relayCount),
+        qualityTier: currentTier,
+        cameraOnline: true,
+        mode: 'relay',
+      });
+    } else {
+      stopRelayLoop();
+    }
+  };
+
   const scheduleReconnect = (reason: string) => {
     if (stopped) return;
+    stopRelayLoop();
     if (es) {
       es.close();
       es = null;
@@ -411,21 +528,34 @@ export function startCameraPublisher(params: {
       }
     };
 
+    const markPeerConnected = () => {
+      if (stopped) return;
+      onStats({
+        status: 'connected',
+        rttMs: null,
+        fps: null,
+        ...getTrackDimensions(),
+        viewerCount: Math.max(peers.size, relayCount),
+        qualityTier: currentTier,
+        cameraOnline: true,
+        mode: 'webrtc',
+      });
+    };
+
+    pc.oniceconnectionstatechange = () => {
+      if (stopped) return;
+      if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
+        markPeerConnected();
+      }
+    };
+
     pc.onconnectionstatechange = () => {
       if (stopped) return;
       if (pc.connectionState === 'connected') {
-        onStats({
-          status: 'connected',
-          rttMs: null,
-          fps: null,
-          ...getTrackDimensions(),
-          viewerCount: peers.size,
-          qualityTier: currentTier,
-          cameraOnline: true,
-        });
+        markPeerConnected();
       } else if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
         closePeer(viewerKey);
-        if (peers.size === 0) {
+        if (peers.size === 0 && !relayNeeded) {
           onStats({
             status: 'waiting',
             rttMs: null,
@@ -450,6 +580,9 @@ export function startCameraPublisher(params: {
       fromKey?: string;
       viewerKey?: string;
       viewerCount?: number;
+      relayNeeded?: boolean;
+      needed?: boolean;
+      relayCount?: number;
       sdp?: string;
       candidate?: string;
     };
@@ -459,8 +592,21 @@ export function startCameraPublisher(params: {
       return;
     }
 
+    if (data.type === 'ready') {
+      if (data.relayNeeded) {
+        syncRelayLoop(true, data.relayCount);
+      }
+      return;
+    }
+
+    if (data.type === 'relay_state') {
+      syncRelayLoop(Boolean(data.needed), data.relayCount);
+      return;
+    }
+
     if (data.type === 'replaced') {
       stopped = true;
+      stopRelayLoop();
       closeAllPeers();
       onStats({
         status: 'disconnected',
@@ -859,9 +1005,23 @@ export function startCameraPublisher(params: {
         width: width ?? dims.width,
         height: height ?? dims.height,
         bitrateKbps,
-        viewerCount: peers.size,
+        viewerCount: Math.max(peers.size, relayCount),
         qualityTier: currentTier,
         cameraOnline: true,
+        mode: 'webrtc',
+      });
+    } else if (relayNeeded && relayTimer !== null) {
+      onStats({
+        status: 'connected',
+        rttMs: null,
+        fps: 8,
+        width: dims.width,
+        height: dims.height,
+        bitrateKbps: null,
+        viewerCount: Math.max(peers.size, relayCount),
+        qualityTier: currentTier,
+        cameraOnline: true,
+        mode: 'relay',
       });
     } else if ((es && es.readyState === EventSource.OPEN) || (signalingMode === 'firestore' && fsUnsubSignals)) {
       onStats({
@@ -899,6 +1059,7 @@ export function startCameraPublisher(params: {
     stop: () => {
       if (stopped) return;
       stopped = true;
+      stopRelayLoop();
       window.clearInterval(statsTimer);
       if (heartbeatTimer !== null) {
         window.clearInterval(heartbeatTimer);
@@ -960,16 +1121,22 @@ export function startCameraPublisher(params: {
 export function startCameraViewer(params: {
   boothId: string;
   videoEl: HTMLVideoElement;
+  relayImgEl?: HTMLImageElement | null;
   stunUrlsText?: string;
   onStats: (stats: WebRtcStats) => void;
 }): WebRtcSessionHandle {
-  const { boothId, videoEl, stunUrlsText, onStats } = params;
+  const { boothId, videoEl, relayImgEl, stunUrlsText, onStats } = params;
   let stopped = false;
   let es: EventSource | null = null;
   let pc: RTCPeerConnection | null = null;
   let clientKey: string | null = null;
   let iceServers: RTCIceServer[] = DEFAULT_ICE_SERVERS;
   let reconnectTimer: number | null = null;
+  let relayFallbackTimer: number | null = null;
+  let relayWatchdogTimer: number | null = null;
+  let relayRequested = false;
+  let relayActive = false;
+  let webrtcConnected = false;
   let reconnectAttempts = 0;
   let pendingIce: RTCIceCandidateInit[] = [];
   let lastBytesReceived = 0;
@@ -982,8 +1149,63 @@ export function startCameraViewer(params: {
   const fsProcessedIds = new Set<string>();
   const fsSentSignalIds = new Set<string>();
 
+  const clearRelayTimers = () => {
+    if (relayFallbackTimer !== null) {
+      window.clearTimeout(relayFallbackTimer);
+      relayFallbackTimer = null;
+    }
+    if (relayWatchdogTimer !== null) {
+      window.clearTimeout(relayWatchdogTimer);
+      relayWatchdogTimer = null;
+    }
+  };
+
+  const resetRelayDisplay = () => {
+    relayActive = false;
+    if (relayWatchdogTimer !== null) {
+      window.clearTimeout(relayWatchdogTimer);
+      relayWatchdogTimer = null;
+    }
+    if (relayImgEl) {
+      relayImgEl.removeAttribute('src');
+    }
+  };
+
+  const requestRelayFallback = () => {
+    if (stopped || webrtcConnected || !cameraOnlineKnown || signalingMode !== 'server' || !clientKey) {
+      return;
+    }
+    if (relayRequested) return;
+    relayRequested = true;
+    void postSignal({
+      boothId,
+      role: 'viewer',
+      clientKey,
+      type: 'relay_request',
+    });
+  };
+
+  const releaseRelayFallback = () => {
+    if (!relayRequested && !relayActive) return;
+    relayRequested = false;
+    resetRelayDisplay();
+    if (signalingMode === 'server' && clientKey) {
+      void postSignal({
+        boothId,
+        role: 'viewer',
+        clientKey,
+        type: 'relay_release',
+      });
+    }
+  };
+
   const closePeer = () => {
     pendingIce = [];
+    webrtcConnected = false;
+    if (relayFallbackTimer !== null) {
+      window.clearTimeout(relayFallbackTimer);
+      relayFallbackTimer = null;
+    }
     if (pc) {
       try {
         pc.close();
@@ -1001,12 +1223,24 @@ export function startCameraViewer(params: {
     if (stopped || !clientKey || !cameraOnlineKnown) return;
     closePeer();
 
-    onStats({
-      status: reconnectAttempts > 0 ? 'reconnecting' : 'connecting',
-      rttMs: null,
-      fps: null,
-      cameraOnline: true,
-    });
+    if (!relayActive) {
+      onStats({
+        status: reconnectAttempts > 0 ? 'reconnecting' : 'connecting',
+        rttMs: null,
+        fps: null,
+        cameraOnline: true,
+      });
+    }
+
+    // If WebRTC P2P cannot connect within 4.5s (e.g. mobile CGNAT without TURN), switch seamlessly to live server relay
+    if (signalingMode === 'server' && !relayActive) {
+      if (relayFallbackTimer !== null) window.clearTimeout(relayFallbackTimer);
+      relayFallbackTimer = window.setTimeout(() => {
+        if (!stopped && !webrtcConnected && cameraOnlineKnown) {
+          requestRelayFallback();
+        }
+      }, 4500);
+    }
 
     const peer = new RTCPeerConnection({ iceServers });
     pc = peer;
@@ -1050,6 +1284,7 @@ export function startCameraViewer(params: {
         rttMs: null,
         fps: null,
         cameraOnline: true,
+        mode: 'webrtc',
       });
     };
 
@@ -1079,20 +1314,50 @@ export function startCameraViewer(params: {
       }
     };
 
+    const markViewerWebRtcConnected = () => {
+      if (stopped || pc !== peer) return;
+      webrtcConnected = true;
+      reconnectAttempts = 0;
+      if (relayFallbackTimer !== null) {
+        window.clearTimeout(relayFallbackTimer);
+        relayFallbackTimer = null;
+      }
+      releaseRelayFallback();
+      onStats({
+        status: 'connected',
+        rttMs: null,
+        fps: null,
+        cameraOnline: true,
+        mode: 'webrtc',
+      });
+    };
+
+    peer.oniceconnectionstatechange = () => {
+      if (stopped || pc !== peer) return;
+      if (peer.iceConnectionState === 'connected' || peer.iceConnectionState === 'completed') {
+        markViewerWebRtcConnected();
+      } else if (peer.iceConnectionState === 'failed') {
+        if (cameraOnlineKnown && signalingMode === 'server') {
+          requestRelayFallback();
+        }
+      }
+    };
+
     peer.onconnectionstatechange = () => {
       if (stopped || pc !== peer) return;
       if (peer.connectionState === 'connected') {
-        reconnectAttempts = 0;
-        onStats({
-          status: 'connected',
-          rttMs: null,
-          fps: null,
-          cameraOnline: true,
-        });
+        markViewerWebRtcConnected();
       } else if (peer.connectionState === 'disconnected' || peer.connectionState === 'failed') {
+        webrtcConnected = false;
         if (cameraOnlineKnown) {
-          schedulePeerRetry();
+          if (signalingMode === 'server') {
+            requestRelayFallback();
+          }
+          if (!relayActive) {
+            schedulePeerRetry();
+          }
         } else {
+          releaseRelayFallback();
           closePeer();
           onStats({
             status: 'offline',
@@ -1225,10 +1490,41 @@ export function startCameraViewer(params: {
           cameraOnline?: boolean;
           sdp?: string;
           candidate?: string;
+          data?: string;
+          ts?: number;
         };
         try {
           data = JSON.parse(event.data);
         } catch {
+          return;
+        }
+
+        if (data.type === 'relay_frame' && typeof data.data === 'string' && !webrtcConnected) {
+          cameraOnlineKnown = true;
+          relayActive = true;
+          reconnectAttempts = 0;
+          if (relayImgEl) {
+            relayImgEl.src = `data:image/jpeg;base64,${data.data}`;
+          }
+          if (relayWatchdogTimer !== null) window.clearTimeout(relayWatchdogTimer);
+          relayWatchdogTimer = window.setTimeout(() => {
+            if (!stopped && !webrtcConnected) {
+              resetRelayDisplay();
+              onStats({
+                status: cameraOnlineKnown ? 'reconnecting' : 'offline',
+                rttMs: null,
+                fps: null,
+                cameraOnline: cameraOnlineKnown,
+              });
+            }
+          }, 4000);
+          onStats({
+            status: 'connected',
+            rttMs: null,
+            fps: 8,
+            cameraOnline: true,
+            mode: 'relay',
+          });
           return;
         }
 
@@ -1237,6 +1533,9 @@ export function startCameraViewer(params: {
           const wasOnline = cameraOnlineKnown;
           cameraOnlineKnown = nextOnline;
           if (!nextOnline) {
+            relayRequested = false;
+            clearRelayTimers();
+            resetRelayDisplay();
             closePeer();
             onStats({
               status: 'offline',
@@ -1244,7 +1543,8 @@ export function startCameraViewer(params: {
               fps: null,
               cameraOnline: false,
             });
-          } else if (!wasOnline || !pc || pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+          } else if (!wasOnline || (!relayActive && (!pc || pc.connectionState === 'failed' || pc.connectionState === 'closed'))) {
+            relayRequested = false;
             createOfferPeer();
           }
           return;
@@ -1471,6 +1771,8 @@ export function startCameraViewer(params: {
   return {
     stop: () => {
       stopped = true;
+      clearRelayTimers();
+      releaseRelayFallback();
       window.clearInterval(statsTimer);
       if (reconnectTimer !== null) {
         window.clearTimeout(reconnectTimer);

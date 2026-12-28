@@ -167,6 +167,7 @@ export function CameraPublisherView() {
       pubRef.current = startCameraPublisher({
         boothId,
         stream,
+        previewVideoEl: videoRef.current,
         stunUrlsText: settings?.stunUrls,
         adaptiveQuality,
         onStats: setStats,

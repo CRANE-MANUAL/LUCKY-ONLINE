@@ -99,7 +99,7 @@ function buildIceServers(extraStunText?: string): ServerIceServer[] {
 }
 
 const WEBRTC_TICKET_TTL_MS = 30_000;
-const WEBRTC_PUBLISHER_TIMEOUT_MS = 15_000;
+const WEBRTC_PUBLISHER_TIMEOUT_MS = 25_000;
 
 interface WebRtcTicket {
   uid: string;
@@ -116,10 +116,19 @@ interface WebRtcStreamClient {
   lastSeenAt: number;
 }
 
+interface RelayFrame {
+  base64: string;
+  ts: number;
+  seq: number;
+}
+
 interface WebRtcBoothRoom {
   boothId: string;
   publisher: WebRtcStreamClient | null;
   viewers: Map<string, WebRtcStreamClient>;
+  relayViewers: Set<string>;
+  latestFrame: RelayFrame | null;
+  frameSeq: number;
   lastPublisherSeenAt: number | null;
 }
 
@@ -139,11 +148,24 @@ function getOrCreateRoom(boothId: string): WebRtcBoothRoom {
       boothId,
       publisher: null,
       viewers: new Map(),
+      relayViewers: new Set(),
+      latestFrame: null,
+      frameSeq: 0,
       lastPublisherSeenAt: null,
     };
     webrtcRooms.set(boothId, room);
   }
   return room;
+}
+
+function notifyPublisherRelayState(room: WebRtcBoothRoom) {
+  if (!room.publisher) return;
+  sendSseEvent(room.publisher.res, {
+    type: 'relay_state',
+    boothId: room.boothId,
+    needed: room.relayViewers.size > 0,
+    relayCount: room.relayViewers.size,
+  });
 }
 
 function sendSseEvent(res: Response, payload: Record<string, unknown>): boolean {
@@ -177,6 +199,7 @@ function teardownPublisher(room: WebRtcBoothRoom, reason: string, expectedClient
   if (expectedClientKey && room.publisher.clientKey !== expectedClientKey) return;
   const prevRes = room.publisher.res;
   room.publisher = null;
+  room.latestFrame = null;
   try {
     prevRes.end();
   } catch {
@@ -1084,6 +1107,8 @@ async function startServer() {
         boothId: room.boothId,
         clientKey: ticket.clientKey,
         viewerKeys: Array.from(room.viewers.keys()),
+        relayNeeded: room.relayViewers.size > 0,
+        relayCount: room.relayViewers.size,
       });
       notifyRoomCameraStatus(room);
 
@@ -1118,6 +1143,7 @@ async function startServer() {
       req.on('close', () => {
         clearInterval(ping);
         room.viewers.delete(ticket.clientKey);
+        const hadRelay = room.relayViewers.delete(ticket.clientKey);
         if (room.publisher) {
           sendSseEvent(room.publisher.res, {
             type: 'viewer_left',
@@ -1125,6 +1151,9 @@ async function startServer() {
             viewerKey: ticket.clientKey,
             viewerCount: room.viewers.size,
           });
+          if (hadRelay) {
+            notifyPublisherRelayState(room);
+          }
         }
       });
     }
@@ -1224,8 +1253,33 @@ async function startServer() {
     }
     viewer.lastSeenAt = Date.now();
 
+    if (msgType === 'relay_release') {
+      const removed = room.relayViewers.delete(clientKey);
+      if (removed) {
+        notifyPublisherRelayState(room);
+      }
+      res.json({ ok: true });
+      return;
+    }
+
     if (!room.publisher) {
       res.status(503).json({ error: 'カメラは現在配信停止中です。' });
+      return;
+    }
+
+    if (msgType === 'relay_request') {
+      room.relayViewers.add(clientKey);
+      notifyPublisherRelayState(room);
+      if (room.latestFrame && Date.now() - room.latestFrame.ts < 3500) {
+        sendSseEvent(viewer.res, {
+          type: 'relay_frame',
+          boothId,
+          ts: room.latestFrame.ts,
+          seq: room.latestFrame.seq,
+          data: room.latestFrame.base64,
+        });
+      }
+      res.json({ ok: true, relayCount: room.relayViewers.size });
       return;
     }
 
@@ -1253,6 +1307,85 @@ async function startServer() {
 
     res.status(400).json({ error: '不正な視聴シグナルです。' });
   });
+
+  // Authenticated live JPEG frame relay endpoint (used ONLY when WebRTC P2P cannot traverse NAT without TURN)
+  app.post(
+    '/api/camera/frame',
+    express.raw({ type: 'image/jpeg', limit: '256kb' }),
+    async (req: Request, res: Response) => {
+      const authResult = await verifyCaller(req);
+      if (!authResult) {
+        res.status(401).json({ error: 'ログインが必要です。' });
+        return;
+      }
+      const pubAuth = await checkIsBroadcaster(authResult.decoded, authResult.idToken);
+      if (!pubAuth.allowed) {
+        res.status(403).json({ error: 'カメラ配信権限がありません。' });
+        return;
+      }
+      const boothId = sanitizeBoothId(req.query.boothId);
+      const clientKey = typeof req.query.clientKey === 'string' ? req.query.clientKey.trim() : '';
+      if (!boothId || !clientKey) {
+        res.status(400).json({ error: 'パラメータが不足しています。' });
+        return;
+      }
+      const room = webrtcRooms.get(boothId);
+      if (
+        !room ||
+        !room.publisher ||
+        room.publisher.uid !== authResult.decoded.uid ||
+        room.publisher.clientKey !== clientKey
+      ) {
+        res.status(409).json({ error: '配信セッションが一致しません。' });
+        return;
+      }
+      if (!Buffer.isBuffer(req.body) || req.body.length === 0 || req.body.length > 262_144) {
+        res.status(400).json({ error: '不正な映像フレームです。' });
+        return;
+      }
+
+      const now = Date.now();
+      room.publisher.lastSeenAt = now;
+      room.lastPublisherSeenAt = now;
+
+      if (room.relayViewers.size === 0) {
+        room.latestFrame = null;
+        res.json({ ok: true, relayNeeded: false });
+        return;
+      }
+
+      const base64 = req.body.toString('base64');
+      room.frameSeq += 1;
+      const frame: RelayFrame = { base64, ts: now, seq: room.frameSeq };
+      room.latestFrame = frame;
+
+      const payload = `data: ${JSON.stringify({
+        type: 'relay_frame',
+        boothId,
+        ts: frame.ts,
+        seq: frame.seq,
+        data: frame.base64,
+      })}\n\n`;
+
+      for (const viewerKey of Array.from(room.relayViewers)) {
+        const viewer = room.viewers.get(viewerKey);
+        if (!viewer) {
+          room.relayViewers.delete(viewerKey);
+          continue;
+        }
+        // Drop frames for slow connections to avoid building up latency
+        if (viewer.res.writableLength > 256_000) continue;
+        try {
+          viewer.res.write(payload);
+        } catch {
+          room.relayViewers.delete(viewerKey);
+          room.viewers.delete(viewerKey);
+        }
+      }
+
+      res.json({ ok: true, relayNeeded: room.relayViewers.size > 0, relayCount: room.relayViewers.size });
+    }
+  );
 
   // Explicit admin stop publisher endpoint (closes stream & triggers safety STOP if active)
   app.post('/api/webrtc/stop-publisher', async (req: Request, res: Response) => {
