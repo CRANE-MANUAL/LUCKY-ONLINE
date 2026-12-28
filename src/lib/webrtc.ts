@@ -9,6 +9,7 @@ import {
   setDoc,
   where,
 } from 'firebase/firestore';
+import { apiUrl } from './api';
 import { auth, db } from './firebase';
 
 export type WebRtcStatus =
@@ -108,7 +109,7 @@ async function requestSignalingTicket(
   extraStun?: string
 ): Promise<TicketResponse> {
   const token = await getIdToken();
-  const res = await fetch('/api/webrtc/ticket', {
+  const res = await fetch(apiUrl('/api/webrtc/ticket'), {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -139,7 +140,7 @@ async function requestSignalingTicket(
 async function postSignal(payload: Record<string, unknown>): Promise<{ ok: boolean; status: number; viewerCount?: number; error?: string }> {
   try {
     const token = await getIdToken();
-    const res = await fetch('/api/webrtc/signal', {
+    const res = await fetch(apiUrl('/api/webrtc/signal'), {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -402,7 +403,7 @@ export function startCameraPublisher(params: {
       if (!token || !clientKey || stopped) return;
 
       const res = await fetch(
-        `/api/camera/frame?boothId=${encodeURIComponent(boothId)}&clientKey=${encodeURIComponent(clientKey)}`,
+        apiUrl(`/api/camera/frame?boothId=${encodeURIComponent(boothId)}&clientKey=${encodeURIComponent(clientKey)}`),
         {
           method: 'POST',
           headers: {
@@ -716,7 +717,7 @@ export function startCameraPublisher(params: {
       clientKey = ticketData.clientKey;
       iceServers = ticketData.iceServers;
 
-      const streamUrl = `/api/webrtc/stream?ticket=${encodeURIComponent(ticketData.ticket)}`;
+      const streamUrl = apiUrl(`/api/webrtc/stream?ticket=${encodeURIComponent(ticketData.ticket)}`);
       es = new EventSource(streamUrl);
 
       es.onopen = () => {
@@ -1090,7 +1091,7 @@ export function startCameraPublisher(params: {
         // Tell server immediately so viewers turn offline & active play sends STOP
         getIdToken()
           .then((token) =>
-            fetch('/api/webrtc/stop-publisher', {
+            fetch(apiUrl('/api/webrtc/stop-publisher'), {
               method: 'POST',
               headers: {
                 'Content-Type': 'application/json',
@@ -1134,6 +1135,7 @@ export function startCameraViewer(params: {
   let reconnectTimer: number | null = null;
   let relayFallbackTimer: number | null = null;
   let relayWatchdogTimer: number | null = null;
+  let peerDisconnectTimer: number | null = null;
   let relayRequested = false;
   let relayActive = false;
   let webrtcConnected = false;
@@ -1157,6 +1159,10 @@ export function startCameraViewer(params: {
     if (relayWatchdogTimer !== null) {
       window.clearTimeout(relayWatchdogTimer);
       relayWatchdogTimer = null;
+    }
+    if (peerDisconnectTimer !== null) {
+      window.clearTimeout(peerDisconnectTimer);
+      peerDisconnectTimer = null;
     }
   };
 
@@ -1345,9 +1351,37 @@ export function startCameraViewer(params: {
 
     peer.onconnectionstatechange = () => {
       if (stopped || pc !== peer) return;
+      if (peerDisconnectTimer !== null) {
+        window.clearTimeout(peerDisconnectTimer);
+        peerDisconnectTimer = null;
+      }
       if (peer.connectionState === 'connected') {
         markViewerWebRtcConnected();
-      } else if (peer.connectionState === 'disconnected' || peer.connectionState === 'failed') {
+      } else if (peer.connectionState === 'disconnected') {
+        // Brief mobile/Wi-Fi ICE blip: proactively ask for relay and allow 3.5s to recover
+        if (cameraOnlineKnown && signalingMode === 'server') {
+          requestRelayFallback();
+        }
+        peerDisconnectTimer = window.setTimeout(() => {
+          peerDisconnectTimer = null;
+          if (stopped || pc !== peer || peer.connectionState === 'connected') return;
+          webrtcConnected = false;
+          if (cameraOnlineKnown) {
+            if (!relayActive) {
+              schedulePeerRetry();
+            }
+          } else {
+            releaseRelayFallback();
+            closePeer();
+            onStats({
+              status: 'offline',
+              rttMs: null,
+              fps: null,
+              cameraOnline: false,
+            });
+          }
+        }, 3500);
+      } else if (peer.connectionState === 'failed') {
         webrtcConnected = false;
         if (cameraOnlineKnown) {
           if (signalingMode === 'server') {
@@ -1481,7 +1515,7 @@ export function startCameraViewer(params: {
       clientKey = ticketData.clientKey;
       iceServers = ticketData.iceServers;
 
-      es = new EventSource(`/api/webrtc/stream?ticket=${encodeURIComponent(ticketData.ticket)}`);
+      es = new EventSource(apiUrl(`/api/webrtc/stream?ticket=${encodeURIComponent(ticketData.ticket)}`));
 
       es.onmessage = async (event) => {
         if (stopped) return;
@@ -1517,7 +1551,7 @@ export function startCameraViewer(params: {
                 cameraOnline: cameraOnlineKnown,
               });
             }
-          }, 4000);
+          }, 7000);
           onStats({
             status: 'connected',
             rttMs: null,

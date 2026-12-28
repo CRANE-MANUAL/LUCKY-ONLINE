@@ -48,6 +48,8 @@ type ControlStage = 'idle' | 'right' | 'depth' | 'dropping' | 'locked';
 
 const MAX_MOVE_MS = 10_000;
 const DROP_AUTO_END_MS = 8_000;
+const VIDEO_RECONNECT_GRACE_MS = 5_000;
+const TURN_START_TIMEOUT_MS = 20_000;
 
 interface RemoteTabLockEntry {
   uid: string;
@@ -81,6 +83,9 @@ export function PlayView() {
   const depthMovedMsRef = useRef(0);
   const activeChannelRef = useRef<'CH1' | 'CH2' | null>(null);
   const endingRef = useRef(false);
+  const videoAbortTimerRef = useRef<number | null>(null);
+  const turnStartDeadlineRef = useRef<number | null>(null);
+  const autoYieldingRef = useRef(false);
   const tabIdRef = useRef<string>(
     typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
       ? crypto.randomUUID()
@@ -101,6 +106,7 @@ export function PlayView() {
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [activeHistoryId, setActiveHistoryId] = useState<string | null>(null);
   const [timeLeftSec, setTimeLeftSec] = useState<number>(0);
+  const [turnStartLeftSec, setTurnStartLeftSec] = useState<number | null>(null);
   const [busyAction, setBusyAction] = useState(false);
   const [hasRemoteTabLock, setHasRemoteTabLock] = useState(false);
 
@@ -497,30 +503,152 @@ export function PlayView() {
     return () => document.removeEventListener('visibilitychange', onHidden);
   }, [stage, endPlaySession]);
 
-  // Abort play immediately on broker disconnect, ESP32 OFFLINE, video stop/disconnect, or emergency stop (never auto-resume)
+  // Auto-yield turn after 20s if it's my turn and another player is waiting behind me
+  const shouldCountTurnStart = Boolean(
+    booth &&
+      firebaseUser &&
+      stage === 'idle' &&
+      myQueueIndex === 0 &&
+      queue.length > 1 &&
+      !isOccupiedByOther &&
+      !isBlockedByOtherTabOrDevice
+  );
+
   useEffect(() => {
+    if (!shouldCountTurnStart || !booth || !firebaseUser) {
+      turnStartDeadlineRef.current = null;
+      setTurnStartLeftSec(null);
+      return;
+    }
+
+    if (!turnStartDeadlineRef.current) {
+      turnStartDeadlineRef.current = Date.now() + TURN_START_TIMEOUT_MS;
+    }
+
+    const yieldTurn = async () => {
+      if (autoYieldingRef.current) return;
+      autoYieldingRef.current = true;
+      try {
+        const boothRef = doc(db, 'booths', booth.id);
+        const entryRef = doc(db, 'booths', booth.id, 'queue', firebaseUser.uid);
+        await runTransaction(db, async (trx) => {
+          const [boothSnap, entrySnap] = await Promise.all([
+            trx.get(boothRef),
+            trx.get(entryRef),
+          ]);
+          if (!entrySnap.exists() || !boothSnap.exists()) return;
+          const b = boothSnap.data() as Booth;
+          if (b.currentPlayerId === firebaseUser.uid) return;
+          trx.delete(entryRef);
+          if ((b.queueCount || 0) > 0) {
+            trx.update(boothRef, {
+              queueCount: b.queueCount - 1,
+              updatedAt: serverTimestamp(),
+            });
+          }
+        });
+        showToast('20秒以内にプレイを開始しなかったため、次の予約の方へ交代しました。', 'info');
+      } catch (err) {
+        console.warn('Auto-yield queue failed:', err);
+      } finally {
+        turnStartDeadlineRef.current = null;
+        setTurnStartLeftSec(null);
+        autoYieldingRef.current = false;
+      }
+    };
+
+    const tick = () => {
+      const deadline = turnStartDeadlineRef.current;
+      if (!deadline) return;
+      const remainMs = Math.max(0, deadline - Date.now());
+      setTurnStartLeftSec(Math.ceil(remainMs / 1000));
+      if (remainMs <= 0) {
+        void yieldTurn();
+      }
+    };
+
+    tick();
+    const id = window.setInterval(tick, 250);
+    return () => window.clearInterval(id);
+  }, [shouldCountTurnStart, booth?.id, firebaseUser?.uid, showToast]);
+
+  // Abort play immediately on broker disconnect, ESP32 OFFLINE, explicit camera offline, or emergency stop.
+  // For transient video reconnect blips, disable controls immediately and allow a 5s grace period to recover.
+  useEffect(() => {
+    const clearVideoAbortTimer = () => {
+      if (videoAbortTimerRef.current !== null) {
+        window.clearTimeout(videoAbortTimerRef.current);
+        videoAbortTimerRef.current = null;
+      }
+    };
+
     if (
       stage !== 'right' &&
       stage !== 'depth' &&
       stage !== 'dropping' &&
       stage !== 'locked'
     ) {
+      clearVideoAbortTimer();
       return;
     }
+
     if (
       mqttStatus.brokerState !== 'connected' ||
       mqttStatus.esp32Status === 'OFFLINE' ||
       booth?.emergencyStopped
     ) {
+      clearVideoAbortTimer();
       endPlaySession('emergency_stopped', false);
       showToast('通信が切断されたため、プレイを中断しました。', 'error');
       return;
     }
-    if (!isVideoLive) {
-      endPlaySession('emergency_stopped', true);
-      showToast('映像が途切れたため、安全のためプレイを中断しました。', 'error');
+
+    if (isVideoLive) {
+      clearVideoAbortTimer();
+      return;
     }
-  }, [mqttStatus.brokerState, mqttStatus.esp32Status, booth?.emergencyStopped, isVideoLive, stage, endPlaySession, showToast]);
+
+    // Explicit camera stop/offline aborts immediately for safety
+    if (webrtcStats.status === 'offline' || webrtcStats.cameraOnline === false) {
+      clearVideoAbortTimer();
+      endPlaySession('emergency_stopped', true);
+      showToast('映像が停止したため、安全のためプレイを中断しました。', 'error');
+      return;
+    }
+
+    // During auto-drop after BACK_OFF, allow the 8s auto-end timer to finish cleanly despite transient video blips
+    if (stage === 'dropping' || stage === 'locked') {
+      clearVideoAbortTimer();
+      return;
+    }
+
+    if (videoAbortTimerRef.current === null) {
+      videoAbortTimerRef.current = window.setTimeout(() => {
+        videoAbortTimerRef.current = null;
+        endPlaySession('emergency_stopped', true);
+        showToast('映像が途切れたため、安全のためプレイを中断しました。', 'error');
+      }, VIDEO_RECONNECT_GRACE_MS);
+    }
+  }, [
+    mqttStatus.brokerState,
+    mqttStatus.esp32Status,
+    booth?.emergencyStopped,
+    isVideoLive,
+    webrtcStats.status,
+    webrtcStats.cameraOnline,
+    stage,
+    endPlaySession,
+    showToast,
+  ]);
+
+  useEffect(() => {
+    return () => {
+      if (videoAbortTimerRef.current !== null) {
+        window.clearTimeout(videoAbortTimerRef.current);
+        videoAbortTimerRef.current = null;
+      }
+    };
+  }, []);
 
   // Start play: atomic Firestore lock/coin deduction + queue priority + plaintext START via server proxy
   const handleStartPlay = async () => {
@@ -1139,11 +1267,13 @@ export function PlayView() {
                         ? `${booth.currentPlayerName || '他のプレイヤー'} がプレイ中`
                         : isQueueAheadOfMe
                           ? '次の順番の方を案内中（予約優先）'
-                          : myQueueIndex === 0 && canOperate
-                            ? '順番が来ました！PLAYを押してください。'
-                            : canOperate
-                              ? 'PLAYを押してスタート！'
-                              : 'ただいま準備中です'}
+                          : myQueueIndex === 0 && turnStartLeftSec !== null
+                            ? `順番が来ました！あと ${turnStartLeftSec} 秒以内に開始しない場合は交代します`
+                            : myQueueIndex === 0 && canOperate
+                              ? '順番が来ました！PLAYを押してください。'
+                              : canOperate
+                                ? 'PLAYを押してスタート！'
+                                : 'ただいま準備中です'}
               </span>
             )}
             {stage === 'right' && <span className="text-violet-300">1/2：→ボタンを長押しして離すと次へ進みます</span>}
@@ -1200,6 +1330,11 @@ export function PlayView() {
                   <span className="text-[11px] font-mono font-semibold text-violet-100 tabular-nums">
                     {booth.priceCoins} CP
                   </span>
+                  {turnStartLeftSec !== null && (
+                    <span className="text-[10px] font-sans font-bold text-amber-200 tabular-nums">
+                      残り {turnStartLeftSec}秒
+                    </span>
+                  )}
                 </button>
               )}
 

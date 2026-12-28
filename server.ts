@@ -716,6 +716,30 @@ async function verifyBoothPlayPermission(
 // ============================================================
 async function startServer() {
   const app = express();
+
+  // CORS support for split static frontend deployments (e.g. https://lucky-online.pages.dev)
+  const allowedOrigins = new Set(
+    (process.env.CORS_ORIGINS || 'https://lucky-online.pages.dev')
+      .split(',')
+      .map((o) => o.trim().replace(/\/+$/, ''))
+      .filter(Boolean)
+  );
+  app.use((req, res, next) => {
+    const origin = typeof req.headers.origin === 'string' ? req.headers.origin.replace(/\/+$/, '') : '';
+    if (origin && (allowedOrigins.has('*') || allowedOrigins.has(origin))) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
+      res.setHeader('Access-Control-Max-Age', '86400');
+    }
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
+
   app.use(express.json({ limit: '16kb' }));
 
   // Public non-PII SSE stream for live MQTT/ESP32 status

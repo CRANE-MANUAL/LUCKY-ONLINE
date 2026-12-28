@@ -1,3 +1,4 @@
+import { apiUrl } from './api';
 import { auth } from './firebase';
 
 export type ServerBrokerState =
@@ -114,7 +115,7 @@ export class ServerMqttBridge {
   private async pollStatusOnce(): Promise<boolean> {
     if (this.closed) return false;
     try {
-      const res = await fetch('/api/mqtt/status', { cache: 'no-store' });
+      const res = await fetch(apiUrl('/api/mqtt/status'), { cache: 'no-store' });
       const contentType = res.headers.get('content-type') || '';
       if (res.status === 404 || res.status === 405 || (res.ok && !contentType.includes('application/json'))) {
         this.backendUnavailable = true;
@@ -145,7 +146,7 @@ export class ServerMqttBridge {
       this.es = null;
     }
 
-    const es = new EventSource('/api/mqtt/stream');
+    const es = new EventSource(apiUrl('/api/mqtt/stream'));
     this.es = es;
 
     es.onmessage = (event) => {
@@ -207,7 +208,7 @@ export class ServerMqttBridge {
       return { ok: false, error: 'ログインが必要です。' };
     }
     try {
-      const res = await fetch('/api/mqtt/command', {
+      const res = await fetch(apiUrl('/api/mqtt/command'), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -252,7 +253,7 @@ export class ServerMqttBridge {
     const token = await this.getIdToken();
     if (!token) return { ok: false, error: 'ログインが必要です。' };
     try {
-      const res = await fetch('/api/mqtt/reconnect', {
+      const res = await fetch(apiUrl('/api/mqtt/reconnect'), {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}` },
       });
@@ -276,7 +277,7 @@ export class ServerMqttBridge {
         return;
       }
       try {
-        const res = await fetch('/api/mqtt/keepalive', {
+        const res = await fetch(apiUrl('/api/mqtt/keepalive'), {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
