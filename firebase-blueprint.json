@@ -179,6 +179,28 @@
       },
       "required": ["id", "title", "category", "body", "published", "createdAt", "updatedAt"]
     },
+    "SupportRequest": {
+      "title": "SupportRequest",
+      "description": "In-play player support inquiry (reset position, malfunction, win judgment).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "boothId": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "boothCode": { "type": "string", "maxLength": 24 },
+        "boothName": { "type": "string", "maxLength": 80 },
+        "prizeName": { "type": "string", "maxLength": 100 },
+        "sessionId": { "type": "string", "maxLength": 128 },
+        "historyId": { "type": "string", "maxLength": 128 },
+        "type": { "type": "string", "enum": ["reset_position", "malfunction", "win_judgment"] },
+        "note": { "type": "string", "maxLength": 300 },
+        "status": { "type": "string", "enum": ["open", "resolved", "dismissed"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "uid", "displayName", "boothId", "boothName", "type", "status", "createdAt", "updatedAt"]
+    },
     "GlobalSettings": {
       "title": "GlobalSettings",
       "description": "Public global platform settings (non-secret).",
@@ -248,6 +270,10 @@
     "/notices/{noticeId}": {
       "schema": { "$ref": "#/entities/Notice" },
       "description": "Platform notices and maintenance announcements."
+    },
+    "/supportRequests/{requestId}": {
+      "schema": { "$ref": "#/entities/SupportRequest" },
+      "description": "Player support requests submitted from the play screen."
     },
     "/settings/{settingId}": {
       "schema": { "$ref": "#/entities/GlobalSettings" },

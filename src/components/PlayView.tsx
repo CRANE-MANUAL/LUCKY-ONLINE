@@ -6,6 +6,7 @@ import {
   HelpCircle,
   Lock,
   Maximize2,
+  MessageSquareWarning,
   Minimize2,
   OctagonAlert,
   RefreshCw,
@@ -24,6 +25,7 @@ import {
   query,
   runTransaction,
   serverTimestamp,
+  setDoc,
   updateDoc,
 } from 'firebase/firestore';
 import { useApp } from '../context/AppContext';
@@ -40,7 +42,7 @@ import {
 } from '../lib/mqttClient';
 import { createHistoryExpiresAt } from '../lib/historyCleanup';
 import { startCameraViewer, WebRtcSessionHandle, WebRtcStats } from '../lib/webrtc';
-import { Booth, QueueEntry, UserProfile } from '../types';
+import { Booth, QueueEntry, SupportRequestType, UserProfile } from '../types';
 
 type ControlStage = 'idle' | 'right' | 'depth' | 'dropping' | 'locked';
 
@@ -63,7 +65,6 @@ export function PlayView() {
     selectedBoothId,
     settings,
     navigate,
-    setLastWinInfo,
     showToast,
   } = useApp();
 
@@ -104,6 +105,10 @@ export function PlayView() {
 
   const [showMqttModal, setShowMqttModal] = useState(false);
   const [showRuleModal, setShowRuleModal] = useState(false);
+  const [showSupportModal, setShowSupportModal] = useState(false);
+  const [supportType, setSupportType] = useState<SupportRequestType>('win_judgment');
+  const [supportNote, setSupportNote] = useState('');
+  const [submittingSupport, setSubmittingSupport] = useState(false);
 
   const isMyTurn = Boolean(
     booth && firebaseUser && booth.currentPlayerId === firebaseUser.uid && stage !== 'idle'
@@ -861,14 +866,50 @@ export function PlayView() {
     });
   };
 
-  const handleWinReport = () => {
-    if (!booth || !activeSessionId) return;
-    setLastWinInfo({
-      boothName: booth.name,
-      prizeName: booth.prizeName || booth.name,
-      sessionId: activeSessionId,
-    });
-    navigate('win', booth.id);
+  const handleOpenSupport = () => {
+    if (!firebaseUser || !profile) {
+      navigate('login');
+      return;
+    }
+    setSupportType('win_judgment');
+    setSupportNote('');
+    setShowSupportModal(true);
+  };
+
+  const handleSubmitSupport = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!booth || !firebaseUser || !profile) {
+      navigate('login');
+      return;
+    }
+    setSubmittingSupport(true);
+    try {
+      const requestId = `sup_${Date.now()}_${Math.random().toString(16).slice(2, 6)}`;
+      await setDoc(doc(db, 'supportRequests', requestId), {
+        id: requestId,
+        uid: firebaseUser.uid,
+        displayName: (profile.displayName || 'プレイヤー').slice(0, 64),
+        boothId: booth.id,
+        boothCode: (booth.code || '').slice(0, 24),
+        boothName: (booth.name || '').slice(0, 80),
+        prizeName: (booth.prizeName || booth.name || '').slice(0, 100),
+        sessionId: activeSessionId || null,
+        historyId: activeHistoryId || null,
+        type: supportType,
+        note: supportNote.trim().slice(0, 300),
+        status: 'open',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      setShowSupportModal(false);
+      setSupportNote('');
+      showToast('サポートへ送信しました。スタッフの確認をお待ちください。', 'success');
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, 'supportRequests');
+      showToast('送信に失敗しました。時間をおいてお試しください。', 'error');
+    } finally {
+      setSubmittingSupport(false);
+    }
   };
 
   if (!booth) {
@@ -1203,27 +1244,32 @@ export function PlayView() {
                 </button>
               </div>
 
-              <div className="flex items-center justify-center gap-2.5">
-                <button
-                  type="button"
-                  onClick={() => endPlaySession('emergency_stopped', true)}
-                  className="min-h-[40px] px-4 py-2 rounded-xl bg-red-600/20 hover:bg-red-600/30 border border-red-500/40 text-red-200 text-xs font-semibold inline-flex items-center gap-1.5"
-                >
-                  <OctagonAlert className="w-4 h-4" />
-                  緊急停止
-                </button>
-                {(stage === 'dropping' || stage === 'locked') && (
+              <div className="flex items-center justify-center gap-2.5 flex-wrap">
+                {isAdmin && (
                   <button
                     type="button"
-                    onClick={handleWinReport}
-                    className="min-h-[40px] px-4 py-2 rounded-xl bg-violet-600 hover:bg-violet-500 text-white text-xs font-semibold"
+                    onClick={() => endPlaySession('emergency_stopped', true)}
+                    className="min-h-[40px] px-4 py-2 rounded-xl bg-red-600/20 hover:bg-red-600/30 border border-red-500/40 text-red-200 text-xs font-semibold inline-flex items-center gap-1.5"
                   >
-                    景品獲得画面へ
+                    <OctagonAlert className="w-4 h-4" />
+                    緊急停止
                   </button>
                 )}
               </div>
             </div>
           )}
+
+          {/* Always-accessible Support button (reset position / malfunction / win judgment) */}
+          <div className="pt-1 border-t border-white/10 flex justify-center">
+            <button
+              type="button"
+              onClick={handleOpenSupport}
+              className="min-h-[40px] px-4 py-2 rounded-xl bg-white/10 hover:bg-white/15 border border-white/10 text-zinc-100 text-xs font-semibold inline-flex items-center gap-1.5"
+            >
+              <MessageSquareWarning className="w-4 h-4 text-violet-300" />
+              サポート
+            </button>
+          </div>
         </div>
       </div>
 
@@ -1313,6 +1359,83 @@ export function PlayView() {
               </div>
             )}
           </div>
+        </div>
+      )}
+
+      {/* Support Request Modal */}
+      {showSupportModal && (
+        <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
+          <form
+            onSubmit={handleSubmitSupport}
+            className="w-full max-w-md bg-[#23232b] border border-white/10 rounded-2xl p-5 space-y-4"
+          >
+            <div className="flex items-center justify-between">
+              <h2 className="text-base font-bold text-white flex items-center gap-2">
+                <MessageSquareWarning className="w-5 h-5 text-violet-400" />
+                サポート依頼
+              </h2>
+              <button
+                type="button"
+                onClick={() => setShowSupportModal(false)}
+                className="w-9 h-9 rounded-lg hover:bg-white/10 flex items-center justify-center text-zinc-400"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="space-y-2">
+              <p className="text-xs text-zinc-400">ご希望の内容を選んで送信してください。</p>
+              {(
+                [
+                  { id: 'reset_position', label: '初期位置にしてほしい' },
+                  { id: 'malfunction', label: '機械の不具合' },
+                  { id: 'win_judgment', label: '獲得判定' },
+                ] as { id: SupportRequestType; label: string }[]
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setSupportType(opt.id)}
+                  className={`w-full min-h-[46px] px-4 rounded-xl border text-left text-sm font-semibold transition-colors ${
+                    supportType === opt.id
+                      ? 'bg-violet-600/25 border-violet-400 text-white'
+                      : 'bg-[#18181f] border-white/10 text-zinc-300 hover:bg-white/5'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+
+            <label className="block space-y-1 text-xs">
+              <span className="text-zinc-300">詳細メモ（任意）</span>
+              <textarea
+                value={supportNote}
+                onChange={(e) => setSupportNote(e.target.value)}
+                maxLength={300}
+                rows={3}
+                placeholder="状況があれば簡単にご記入ください"
+                className="w-full p-3 rounded-xl bg-[#18181f] border border-white/10 text-white placeholder:text-zinc-500 focus:outline-none focus:border-violet-500"
+              />
+            </label>
+
+            <div className="flex gap-2 justify-end pt-1">
+              <button
+                type="button"
+                onClick={() => setShowSupportModal(false)}
+                className="min-h-[42px] px-4 rounded-xl bg-zinc-700 hover:bg-zinc-600 text-xs font-semibold text-white"
+              >
+                キャンセル
+              </button>
+              <button
+                type="submit"
+                disabled={submittingSupport}
+                className="min-h-[42px] px-5 rounded-xl bg-violet-600 hover:bg-violet-500 text-xs font-semibold text-white disabled:opacity-50"
+              >
+                {submittingSupport ? '送信中...' : '送信する'}
+              </button>
+            </div>
+          </form>
         </div>
       )}
     </div>

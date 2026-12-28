@@ -4,6 +4,8 @@ export type BoothStatus = 'active' | 'stopped' | 'maintenance';
 export type PlayResult = 'playing' | 'completed' | 'won' | 'cancelled' | 'emergency_stopped';
 export type CoinTxType = 'consume' | 'grant' | 'refund' | 'adjust';
 export type NoticeCategory = 'info' | 'event' | 'maintenance' | 'prize';
+export type SupportRequestType = 'reset_position' | 'malfunction' | 'win_judgment';
+export type SupportRequestStatus = 'open' | 'resolved' | 'dismissed';
 
 export type RouteId =
   | 'home'
@@ -122,6 +124,23 @@ export interface Notice {
   category: NoticeCategory;
   body: string;
   published: boolean;
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
+export interface SupportRequest {
+  id: string;
+  uid: string;
+  displayName: string;
+  boothId: string;
+  boothCode?: string;
+  boothName: string;
+  prizeName?: string;
+  sessionId?: string | null;
+  historyId?: string | null;
+  type: SupportRequestType;
+  note?: string;
+  status: SupportRequestStatus;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
 }

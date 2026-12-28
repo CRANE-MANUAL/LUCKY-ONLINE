@@ -1,9 +1,11 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  CheckCircle2,
   Coins,
   Cpu,
   Gamepad2,
   Megaphone,
+  MessageSquareWarning,
   OctagonAlert,
   Package,
   Plus,
@@ -11,6 +13,7 @@ import {
   Settings,
   ShieldCheck,
   Trash2,
+  Trophy,
   Users,
   Video,
   VideoOff,
@@ -42,9 +45,9 @@ import {
   ServerMqttBridge,
   ServerMqttStatus,
 } from '../lib/mqttClient';
-import { Booth, BoothStatus, NoticeCategory, UserProfile } from '../types';
+import { Booth, BoothStatus, NoticeCategory, SupportRequest, SupportRequestStatus, UserProfile } from '../types';
 
-type AdminTab = 'booths' | 'prizes' | 'users' | 'notices' | 'relay' | 'settings';
+type AdminTab = 'booths' | 'prizes' | 'users' | 'support' | 'notices' | 'relay' | 'settings';
 
 export function AdminView() {
   const {
@@ -64,6 +67,7 @@ export function AdminView() {
   const [usersError, setUsersError] = useState('');
   const [broadcasterIds, setBroadcasterIds] = useState<Set<string>>(new Set());
   const [togglingBroadcasterUid, setTogglingBroadcasterUid] = useState<string | null>(null);
+  const [supportRequests, setSupportRequests] = useState<SupportRequest[]>([]);
   const [priceEditBooth, setPriceEditBooth] = useState<Booth | null>(null);
   const [priceEditValue, setPriceEditValue] = useState<number>(100);
 
@@ -152,6 +156,26 @@ export function AdminView() {
       },
       (err) => {
         console.warn('Admin broadcasters listener error:', err.message);
+      }
+    );
+    return unsub;
+  }, [isAdmin]);
+
+  useEffect(() => {
+    if (!isAdmin) return;
+    const unsub = onSnapshot(
+      query(collection(db, 'supportRequests'), limit(100)),
+      (snap) => {
+        const list = snap.docs.map((d) => ({ ...(d.data() as SupportRequest), id: d.id }));
+        list.sort((a, b) => {
+          if (a.status === 'open' && b.status !== 'open') return -1;
+          if (a.status !== 'open' && b.status === 'open') return 1;
+          return (b.createdAt?.toMillis?.() || 0) - (a.createdAt?.toMillis?.() || 0);
+        });
+        setSupportRequests(list);
+      },
+      (err) => {
+        console.warn('Admin supportRequests listener error:', err.message);
       }
     );
     return unsub;
@@ -426,10 +450,58 @@ export function AdminView() {
     }
   };
 
+  const openSupportCount = supportRequests.filter((r) => r.status === 'open').length;
+
+  const handleUpdateSupportStatus = async (req: SupportRequest, status: SupportRequestStatus) => {
+    try {
+      await updateDoc(doc(db, 'supportRequests', req.id), {
+        status,
+        updatedAt: serverTimestamp(),
+      });
+      showToast(status === 'resolved' ? '対応完了にしました。' : '依頼を却下しました。', 'info');
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `supportRequests/${req.id}`);
+    }
+  };
+
+  const handleConfirmWin = async (req: SupportRequest) => {
+    try {
+      await runTransaction(db, async (trx) => {
+        const userRef = doc(db, 'users', req.uid);
+        const reqRef = doc(db, 'supportRequests', req.id);
+        const userSnap = await trx.get(userRef);
+        const histRef = req.historyId ? doc(db, 'playHistory', req.historyId) : null;
+        const histSnap = histRef ? await trx.get(histRef) : null;
+
+        if (userSnap.exists()) {
+          const u = userSnap.data() as UserProfile;
+          trx.update(userRef, {
+            totalWins: (u.totalWins || 0) + 1,
+            updatedAt: serverTimestamp(),
+          });
+        }
+        if (histRef && histSnap?.exists()) {
+          trx.update(histRef, {
+            result: 'won',
+            endedAt: serverTimestamp(),
+          });
+        }
+        trx.update(reqRef, {
+          status: 'resolved',
+          updatedAt: serverTimestamp(),
+        });
+      });
+      showToast(`${req.displayName} の獲得を確定しました。`, 'success');
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, `supportRequests/${req.id}`);
+    }
+  };
+
   const tabs: { id: AdminTab; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
     { id: 'booths', label: 'ブース管理', icon: Gamepad2 },
     { id: 'prizes', label: '景品登録', icon: Package },
     { id: 'users', label: 'ユーザー一覧', icon: Users },
+    { id: 'support', label: openSupportCount > 0 ? `サポート(${openSupportCount})` : 'サポート依頼', icon: MessageSquareWarning },
     { id: 'notices', label: 'お知らせ', icon: Megaphone },
     { id: 'relay', label: 'リレーテスト', icon: Zap },
     { id: 'settings', label: '全体設定', icon: Settings },
@@ -906,6 +978,103 @@ export function AdminView() {
               </div>
             )}
           </div>
+        </div>
+      )}
+
+      {/* Support Requests Tab */}
+      {tab === 'support' && (
+        <div className="space-y-3">
+          <h2 className="text-sm font-bold text-white flex items-center gap-1.5">
+            <MessageSquareWarning className="w-4 h-4 text-violet-400" />
+            サポート依頼（未対応 {openSupportCount} 件）
+          </h2>
+
+          {supportRequests.length === 0 ? (
+            <div className="bg-[#23232b] border border-white/10 rounded-xl p-6 text-center text-xs text-zinc-400">
+              サポート依頼はまだありません。
+            </div>
+          ) : (
+            <div className="space-y-2.5">
+              {supportRequests.map((req) => {
+                const typeLabel =
+                  req.type === 'reset_position'
+                    ? '初期位置にしてほしい'
+                    : req.type === 'malfunction'
+                      ? '機械の不具合'
+                      : '獲得判定';
+                const statusLabel =
+                  req.status === 'open' ? '未対応' : req.status === 'resolved' ? '対応完了' : '却下';
+                const statusClass =
+                  req.status === 'open'
+                    ? 'text-amber-300'
+                    : req.status === 'resolved'
+                      ? 'text-emerald-400'
+                      : 'text-zinc-500';
+                return (
+                  <div key={req.id} className="bg-[#23232b] border border-white/10 rounded-xl p-4 space-y-2.5 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-bold text-white">{typeLabel}</span>
+                        <span className={`font-semibold ${statusClass}`}>{statusLabel}</span>
+                      </div>
+                      <span className="text-[11px] text-zinc-500 tabular-nums">
+                        {req.createdAt?.toDate ? req.createdAt.toDate().toLocaleString('ja-JP') : '--'}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap gap-x-4 gap-y-1 text-zinc-300">
+                      <span>ユーザー: {req.displayName}</span>
+                      <span>ブース: {req.boothName}</span>
+                      {req.prizeName && <span>景品: {req.prizeName}</span>}
+                    </div>
+                    {req.note && (
+                      <p className="text-zinc-300 bg-[#18181f] border border-white/5 rounded-lg p-2.5 whitespace-pre-wrap">
+                        {req.note}
+                      </p>
+                    )}
+                    <div className="flex flex-wrap items-center gap-2 pt-1">
+                      {req.status === 'open' && req.type === 'win_judgment' && (
+                        <button
+                          type="button"
+                          onClick={() => handleConfirmWin(req)}
+                          className="min-h-[36px] px-3 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold inline-flex items-center gap-1"
+                        >
+                          <Trophy className="w-3.5 h-3.5" />
+                          獲得確定
+                        </button>
+                      )}
+                      {req.status === 'open' && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => handleUpdateSupportStatus(req, 'resolved')}
+                            className="min-h-[36px] px-3 rounded-lg bg-violet-600 hover:bg-violet-500 text-white font-semibold inline-flex items-center gap-1"
+                          >
+                            <CheckCircle2 className="w-3.5 h-3.5" />
+                            対応完了
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleUpdateSupportStatus(req, 'dismissed')}
+                            className="min-h-[36px] px-3 rounded-lg bg-[#2f2f3b] hover:bg-[#3a3a48] text-zinc-200 font-semibold"
+                          >
+                            却下
+                          </button>
+                        </>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => deleteDoc(doc(db, 'supportRequests', req.id)).then(() => showToast('サポート依頼を削除しました。', 'info'))}
+                        className="ml-auto p-2 text-zinc-400 hover:text-red-300"
+                        aria-label="削除"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
       )}
 

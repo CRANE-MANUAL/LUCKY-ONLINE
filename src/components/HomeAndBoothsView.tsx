@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ChevronRight,
@@ -8,47 +8,7 @@ import {
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { isSafeHttpUrl } from '../lib/firebase';
-import {
-  INITIAL_SERVER_MQTT_STATUS,
-  ServerMqttBridge,
-  ServerMqttStatus,
-} from '../lib/mqttClient';
 import { Booth, Prize } from '../types';
-
-function isFresh(lastSeenAt?: number | null): boolean {
-  return typeof lastSeenAt === 'number' && Date.now() - lastSeenAt < 15000;
-}
-
-type ServerCameraMap = Record<
-  string,
-  { cameraOnline: boolean; viewerCount: number; lastSeenAt: number | null }
->;
-
-function isBoothFullyOnline(
-  booth: Booth,
-  camMap: ServerCameraMap | null,
-  mqttStatus: ServerMqttStatus
-): boolean {
-  const camOnline =
-    camMap !== null
-      ? Boolean(camMap[booth.id]?.cameraOnline)
-      : booth.cameraOnline && isFresh(booth.cameraLastSeenAt);
-
-  const normalizedPrefix = (booth.mqttTopicPrefix || '').replace(/\/+$/, '');
-  const statusTopic = (mqttStatus.statusTopic || '').trim();
-  const matchesServerTopic =
-    normalizedPrefix.length > 0 &&
-    (statusTopic === `${normalizedPrefix}/status` ||
-      statusTopic.startsWith(`${normalizedPrefix}/`));
-
-  const espOnline = matchesServerTopic
-    ? mqttStatus.brokerState === 'connected' &&
-      (mqttStatus.esp32Status === 'ONLINE' ||
-        mqttStatus.esp32Status === 'DROP_SENT_SIMULATION')
-    : booth.esp32Online && isFresh(booth.esp32LastSeenAt);
-
-  return camOnline && espOnline;
-}
 
 interface PlayablePrizeItem {
   key: string;
@@ -135,51 +95,13 @@ export function HomeAndBoothsView({ mode }: { mode: 'home' | 'booths' }) {
   const { booths, boothsLoading, prizes, notices, settings, isAdmin, navigate } = useApp();
   const [search, setSearch] = useState('');
   const [category, setCategory] = useState('ALL');
-  const [serverCamMap, setServerCamMap] = useState<ServerCameraMap | null>(null);
-  const [mqttStatus, setMqttStatus] = useState<ServerMqttStatus>(INITIAL_SERVER_MQTT_STATUS);
-
-  useEffect(() => {
-    const bridge = new ServerMqttBridge((status) => {
-      setMqttStatus(status);
-    });
-    bridge.startStream();
-
-    let cancelled = false;
-    const pollCameras = async () => {
-      try {
-        const res = await fetch('/api/webrtc/statuses');
-        if (!res.ok) return;
-        const json = (await res.json()) as { booths?: ServerCameraMap };
-        if (!cancelled && json.booths) {
-          setServerCamMap(json.booths);
-        }
-      } catch {
-        // keep last known map on transient network error
-      }
-    };
-    pollCameras();
-    const timer = window.setInterval(pollCameras, 4000);
-
-    return () => {
-      cancelled = true;
-      window.clearInterval(timer);
-      bridge.dispose();
-    };
-  }, []);
-
-  // Only consider booths where BOTH camera and ESP32 are currently online
+  // Show all active booths (not stopped / emergency stopped), even if ESP32 or camera is offline
   const liveBooths = useMemo(
-    () =>
-      booths.filter(
-        (b) =>
-          b.status === 'active' &&
-          !b.emergencyStopped &&
-          isBoothFullyOnline(b, serverCamMap, mqttStatus)
-      ),
-    [booths, serverCamMap, mqttStatus]
+    () => booths.filter((b) => b.status === 'active' && !b.emergencyStopped),
+    [booths]
   );
 
-  // Build prize-centric catalog from currently live booths (offline booths never appear)
+  // Build prize-centric catalog from active booths
   const prizeItems = useMemo<PlayablePrizeItem[]>(() => {
     const prizeById = new Map<string, Prize>();
     const prizeByTitle = new Map<string, Prize>();
