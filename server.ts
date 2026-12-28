@@ -98,6 +98,78 @@ function buildIceServers(extraStunText?: string): ServerIceServer[] {
   return servers;
 }
 
+// Cloudflare Realtime TURN: generate short-lived ICE credentials on the server.
+// Keep TURN_KEY_API_TOKEN in Render Environment (never in the frontend).
+async function getCloudflareIceServers(extraStunText?: string): Promise<ServerIceServer[]> {
+  const keyId = (process.env.TURN_KEY_ID || '').trim();
+  const keySecret = (process.env.TURN_KEY_API_TOKEN || '').trim();
+
+  // Preserve existing STUN / legacy TURN configuration if Cloudflare is not set up.
+  if (!keyId || !keySecret) {
+    return buildIceServers(extraStunText);
+  }
+
+  // With Cloudflare configured, do not fall back to an exhausted legacy TURN service.
+  const stunOnly = buildIceServers(extraStunText).filter((server) => {
+    const urls = Array.isArray(server.urls) ? server.urls : [server.urls];
+    return urls.length > 0 && urls.every((url) => url.startsWith('stun:') || url.startsWith('stuns:'));
+  });
+
+  const rawTtl = Number(process.env.TURN_CREDENTIAL_TTL_SECONDS || '86400');
+  const ttl = Number.isFinite(rawTtl) ? Math.min(172800, Math.max(60, Math.floor(rawTtl))) : 86400;
+
+  try {
+    const response = await fetch(
+      `https://rtc.live.cloudflare.com/v1/turn/keys/${encodeURIComponent(keyId)}/credentials/generate-ice-servers`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${keySecret}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ ttl }),
+        signal: AbortSignal.timeout(10000),
+      }
+    );
+
+    if (!response.ok) {
+      console.warn(`Cloudflare TURN credential request failed (HTTP ${response.status})`);
+      return stunOnly;
+    }
+
+    const data = (await response.json()) as { iceServers?: ServerIceServer[] };
+    if (!Array.isArray(data.iceServers)) {
+      console.warn('Cloudflare TURN returned an invalid ICE configuration');
+      return stunOnly;
+    }
+
+    const validServers = data.iceServers.filter((server) => {
+      if (!server || typeof server !== 'object') return false;
+      const urls = Array.isArray(server.urls) ? server.urls : [server.urls];
+      if (!urls.length || !urls.every((url) => typeof url === 'string' && /^(stun|stuns|turn|turns):/.test(url))) return false;
+      const hasTurn = urls.some((url) => /^turns?:/.test(url));
+      return !hasTurn || (typeof server.username === 'string' && Boolean(server.username) &&
+        typeof server.credential === 'string' && Boolean(server.credential));
+    });
+
+    const usableTurn = validServers.some((server) => {
+      const urls = Array.isArray(server.urls) ? server.urls : [server.urls];
+      return urls.some((url) => /^turns?:/.test(url));
+    });
+    if (!usableTurn) {
+      console.warn('Cloudflare TURN returned no usable TURN credentials');
+      return stunOnly;
+    }
+
+    // Keep any configured STUN servers, but send only short-lived TURN credentials.
+    return [...stunOnly, ...validServers];
+  } catch {
+    // Do not log sensitive keys or credentials. Existing STUN/JPEG fallback stays available.
+    console.warn('Cloudflare TURN credential request unavailable');
+    return stunOnly;
+  }
+}
+
 const WEBRTC_TICKET_TTL_MS = 30_000;
 const WEBRTC_PUBLISHER_TIMEOUT_MS = 25_000;
 
@@ -1026,7 +1098,8 @@ async function startServer() {
       res.status(401).json({ error: 'ログインが必要です。' });
       return;
     }
-    res.json({ iceServers: buildIceServers() });
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ iceServers: await getCloudflareIceServers() });
   });
 
   // Issue short-lived single-use SSE signaling ticket (admin verified for publisher!)
@@ -1054,6 +1127,8 @@ async function startServer() {
       }
     }
 
+    // Fetch ICE credentials before starting the 30-second signaling ticket timer.
+    const iceServers = await getCloudflareIceServers(extraStun);
     const ticket = crypto.randomBytes(24).toString('hex');
     const clientKey = `${role === 'publisher' ? 'pub' : 'view'}_${crypto.randomBytes(8).toString('hex')}`;
     webrtcTickets.set(ticket, {
@@ -1064,12 +1139,13 @@ async function startServer() {
       expiresAt: Date.now() + WEBRTC_TICKET_TTL_MS,
     });
 
+    res.setHeader('Cache-Control', 'no-store');
     res.json({
       ticket,
       clientKey,
       boothId,
       role,
-      iceServers: buildIceServers(extraStun),
+      iceServers,
     });
   });
 
