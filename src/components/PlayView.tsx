@@ -1176,7 +1176,7 @@ export function PlayView() {
         historyId: activeHistoryId || null,
         type: supportType,
         note: supportNote.trim().slice(0, 300),
-        status: 'open',
+        status: 'unread',
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });

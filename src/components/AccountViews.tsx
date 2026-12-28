@@ -22,7 +22,8 @@ import { useApp } from '../context/AppContext';
 import { db } from '../lib/firebase';
 import { updateGuestDisplayName } from '../lib/guestStore';
 import { cleanupExpiredHistory, isRecordExpired } from '../lib/historyCleanup';
-import { CoinHistory, PlayHistory } from '../types';
+import { getSupportStatusMeta, getSupportTypeLabel } from '../lib/supportStatus';
+import { CoinHistory, PlayHistory, SupportRequest } from '../types';
 import { Logo } from './Logo';
 
 function formatDate(ts?: { toDate?: () => Date } | null): string {
@@ -547,13 +548,72 @@ export function NoticesView() {
 }
 
 export function SupportView() {
-  const { navigate } = useApp();
+  const { firebaseUser, navigate } = useApp();
+  const [myRequests, setMyRequests] = useState<SupportRequest[]>([]);
+
+  useEffect(() => {
+    if (!firebaseUser) {
+      setMyRequests([]);
+      return;
+    }
+    const q = query(
+      collection(db, 'supportRequests'),
+      where('uid', '==', firebaseUser.uid),
+      limit(20)
+    );
+    const unsub = onSnapshot(
+      q,
+      (snap) => {
+        const rows = snap.docs.map((d) => ({ ...(d.data() as SupportRequest), id: d.id }));
+        rows.sort((a, b) => (b.createdAt?.toMillis?.() || 0) - (a.createdAt?.toMillis?.() || 0));
+        setMyRequests(rows);
+      },
+      (err) => {
+        console.warn('User supportRequests listener error:', err.message);
+      }
+    );
+    return unsub;
+  }, [firebaseUser?.uid]);
+
   return (
     <div className="max-w-3xl mx-auto space-y-5">
       <h1 className="text-lg font-bold text-white flex items-center gap-2">
         <HelpCircle className="w-5 h-5 text-violet-400" />
         サポート・遊び方
       </h1>
+
+      {firebaseUser && myRequests.length > 0 && (
+        <div className="bg-[#23232b] border border-white/10 rounded-2xl p-5 space-y-3 text-xs">
+          <h2 className="text-sm font-bold text-white">送信したサポート依頼の対応状況</h2>
+          <div className="space-y-2">
+            {myRequests.map((req) => {
+              const meta = getSupportStatusMeta(req.status);
+              return (
+                <div
+                  key={req.id}
+                  className="bg-[#18181f] border border-white/10 rounded-xl p-3 space-y-1.5"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-bold text-white">{getSupportTypeLabel(req.type)}</span>
+                    <span className={`px-2 py-0.5 rounded-md border text-[10px] font-semibold ${meta.badgeClass}`}>
+                      {meta.label}
+                    </span>
+                  </div>
+                  <p className="text-zinc-400">
+                    {req.boothName}
+                    {req.prizeName ? ` / ${req.prizeName}` : ''}
+                    {' · '}
+                    <span className="tabular-nums">{formatDate(req.createdAt)}</span>
+                  </p>
+                  {req.note && (
+                    <p className="text-zinc-300 whitespace-pre-wrap">{req.note}</p>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       <div className="bg-[#23232b] border border-white/10 rounded-2xl p-5 space-y-3 text-sm text-zinc-300 leading-relaxed">
         <h2 className="font-bold text-white">遊び方</h2>

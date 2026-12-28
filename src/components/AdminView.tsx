@@ -46,6 +46,12 @@ import {
   ServerMqttBridge,
   ServerMqttStatus,
 } from '../lib/mqttClient';
+import {
+  getSupportStatusMeta,
+  getSupportTypeLabel,
+  normalizeSupportStatus,
+  SUPPORT_STATUS_OPTIONS,
+} from '../lib/supportStatus';
 import { Booth, BoothStatus, NoticeCategory, Prize, SupportRequest, SupportRequestStatus, UserProfile } from '../types';
 
 type AdminTab = 'booths' | 'prizes' | 'users' | 'support' | 'notices' | 'relay' | 'settings';
@@ -182,8 +188,9 @@ export function AdminView() {
       (snap) => {
         const list = snap.docs.map((d) => ({ ...(d.data() as SupportRequest), id: d.id }));
         list.sort((a, b) => {
-          if (a.status === 'open' && b.status !== 'open') return -1;
-          if (a.status !== 'open' && b.status === 'open') return 1;
+          const rankDiff =
+            getSupportStatusMeta(a.status).rank - getSupportStatusMeta(b.status).rank;
+          if (rankDiff !== 0) return rankDiff;
           return (b.createdAt?.toMillis?.() || 0) - (a.createdAt?.toMillis?.() || 0);
         });
         setSupportRequests(list);
@@ -515,7 +522,9 @@ export function AdminView() {
     }
   };
 
-  const openSupportCount = supportRequests.filter((r) => r.status === 'open').length;
+  const openSupportCount = supportRequests.filter(
+    (r) => normalizeSupportStatus(r.status) !== 'resolved'
+  ).length;
 
   const handleUpdateSupportStatus = async (req: SupportRequest, status: SupportRequestStatus) => {
     try {
@@ -523,7 +532,7 @@ export function AdminView() {
         status,
         updatedAt: serverTimestamp(),
       });
-      showToast(status === 'resolved' ? '対応完了にしました。' : '依頼を却下しました。', 'info');
+      showToast(`「${getSupportStatusMeta(status).label}」に変更しました。`, 'info');
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, `supportRequests/${req.id}`);
     }
@@ -1129,26 +1138,16 @@ export function AdminView() {
           ) : (
             <div className="space-y-2.5">
               {supportRequests.map((req) => {
-                const typeLabel =
-                  req.type === 'reset_position'
-                    ? '初期位置にしてほしい'
-                    : req.type === 'malfunction'
-                      ? '機械の不具合'
-                      : '獲得判定';
-                const statusLabel =
-                  req.status === 'open' ? '未対応' : req.status === 'resolved' ? '対応完了' : '却下';
-                const statusClass =
-                  req.status === 'open'
-                    ? 'text-amber-300'
-                    : req.status === 'resolved'
-                      ? 'text-emerald-400'
-                      : 'text-zinc-500';
+                const statusMeta = getSupportStatusMeta(req.status);
+                const isResolved = statusMeta.value === 'resolved';
                 return (
                   <div key={req.id} className="bg-[#23232b] border border-white/10 rounded-xl p-4 space-y-2.5 text-xs">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-bold text-white">{typeLabel}</span>
-                        <span className={`font-semibold ${statusClass}`}>{statusLabel}</span>
+                        <span className="font-bold text-white">{getSupportTypeLabel(req.type)}</span>
+                        <span className={`px-2 py-0.5 rounded-md border text-[10px] font-semibold ${statusMeta.badgeClass}`}>
+                          {statusMeta.label}
+                        </span>
                       </div>
                       <span className="text-[11px] text-zinc-500 tabular-nums">
                         {req.createdAt?.toDate ? req.createdAt.toDate().toLocaleString('ja-JP') : '--'}
@@ -1165,7 +1164,7 @@ export function AdminView() {
                       </p>
                     )}
                     <div className="flex flex-wrap items-center gap-2 pt-1">
-                      {req.status === 'open' && req.type === 'win_judgment' && (
+                      {!isResolved && req.type === 'win_judgment' && (
                         <button
                           type="button"
                           onClick={() => handleConfirmWin(req)}
@@ -1175,25 +1174,24 @@ export function AdminView() {
                           獲得確定
                         </button>
                       )}
-                      {req.status === 'open' && (
-                        <>
+                      {SUPPORT_STATUS_OPTIONS.map((opt) => {
+                        const active = statusMeta.value === opt.value;
+                        return (
                           <button
+                            key={opt.value}
                             type="button"
-                            onClick={() => handleUpdateSupportStatus(req, 'resolved')}
-                            className="min-h-[36px] px-3 rounded-lg bg-violet-600 hover:bg-violet-500 text-white font-semibold inline-flex items-center gap-1"
+                            disabled={active}
+                            onClick={() => handleUpdateSupportStatus(req, opt.value)}
+                            className={`min-h-[36px] px-2.5 rounded-lg border text-[11px] font-semibold transition-colors ${
+                              active
+                                ? opt.activeButtonClass
+                                : 'bg-[#2f2f3b] hover:bg-[#3a3a48] border-white/10 text-zinc-200'
+                            }`}
                           >
-                            <CheckCircle2 className="w-3.5 h-3.5" />
-                            対応完了
+                            {opt.label}
                           </button>
-                          <button
-                            type="button"
-                            onClick={() => handleUpdateSupportStatus(req, 'dismissed')}
-                            className="min-h-[36px] px-3 rounded-lg bg-[#2f2f3b] hover:bg-[#3a3a48] text-zinc-200 font-semibold"
-                          >
-                            却下
-                          </button>
-                        </>
-                      )}
+                        );
+                      })}
                       <button
                         type="button"
                         onClick={() => deleteDoc(doc(db, 'supportRequests', req.id)).then(() => showToast('サポート依頼を削除しました。', 'info'))}

@@ -199,7 +199,7 @@
         "historyId": { "type": "string", "maxLength": 128 },
         "type": { "type": "string", "enum": ["reset_position", "malfunction", "win_judgment"] },
         "note": { "type": "string", "maxLength": 300 },
-        "status": { "type": "string", "enum": ["open", "resolved", "dismissed"] },
+        "status": { "type": "string", "enum": ["unread", "checking", "delayed", "resolved", "open", "dismissed"] },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },

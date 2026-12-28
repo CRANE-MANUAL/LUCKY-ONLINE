@@ -5,7 +5,7 @@ export type PlayResult = 'playing' | 'completed' | 'won' | 'cancelled' | 'emerge
 export type CoinTxType = 'consume' | 'grant' | 'refund' | 'adjust';
 export type NoticeCategory = 'info' | 'event' | 'maintenance' | 'prize';
 export type SupportRequestType = 'reset_position' | 'malfunction' | 'win_judgment';
-export type SupportRequestStatus = 'open' | 'resolved' | 'dismissed';
+export type SupportRequestStatus = 'unread' | 'checking' | 'delayed' | 'resolved' | 'open' | 'dismissed';
 export type WinJudgmentStatus = 'pending' | 'won' | 'lost';
 
 export type RouteId =

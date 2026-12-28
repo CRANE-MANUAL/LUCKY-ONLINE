@@ -207,10 +207,18 @@ interface WebRtcBoothRoom {
 const webrtcTickets = new Map<string, WebRtcTicket>();
 const webrtcRooms = new Map<string, WebRtcBoothRoom>();
 
+const MAX_VIEWERS_PER_BOOTH = 15;
+
 function sanitizeBoothId(raw: unknown): string {
   if (typeof raw !== 'string') return '';
   const cleaned = raw.trim();
   return /^[a-zA-Z0-9_-]{1,64}$/.test(cleaned) ? cleaned : '';
+}
+
+function sanitizeGuestId(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const cleaned = raw.trim();
+  return /^guest_[a-zA-Z0-9_-]{8,64}$/.test(cleaned) ? cleaned : '';
 }
 
 function getOrCreateRoom(boothId: string): WebRtcBoothRoom {
@@ -616,6 +624,29 @@ async function verifyCaller(req: Request): Promise<{ decoded: DecodedIdToken; id
   }
 }
 
+async function resolveCallerOrGuest(
+  req: Request
+): Promise<
+  | { uid: string; isGuest: false; decoded: DecodedIdToken; idToken: string }
+  | { uid: string; isGuest: true }
+  | null
+> {
+  const authResult = await verifyCaller(req);
+  if (authResult) {
+    return {
+      uid: authResult.decoded.uid,
+      isGuest: false,
+      decoded: authResult.decoded,
+      idToken: authResult.idToken,
+    };
+  }
+  const guestId = sanitizeGuestId(req.headers['x-guest-id']);
+  if (guestId) {
+    return { uid: guestId, isGuest: true };
+  }
+  return null;
+}
+
 async function fetchFirestoreDoc(docPath: string, idToken: string): Promise<Record<string, unknown> | null> {
   const dbId = firebaseConfig.firestoreDatabaseId || '(default)';
   const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(firebaseConfig.projectId)}/databases/${encodeURIComponent(dbId)}/documents/${docPath}`;
@@ -802,7 +833,7 @@ async function startServer() {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Vary', 'Origin');
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
+      res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-Guest-Id');
       res.setHeader('Access-Control-Max-Age', '86400');
     }
     if (req.method === 'OPTIONS') {
@@ -1091,24 +1122,21 @@ async function startServer() {
     res.json({ booths: summary, updatedAt: Date.now() });
   });
 
-  // Authenticated ICE server lookup (STUN default + optional server-side TURN)
+  // ICE server lookup (available to both signed-in users and guest viewers; no secret exposure)
   app.get('/api/webrtc/ice-servers', async (req: Request, res: Response) => {
-    const authResult = await verifyCaller(req);
-    if (!authResult) {
-      res.status(401).json({ error: 'ログインが必要です。' });
+    const caller = await resolveCallerOrGuest(req);
+    if (!caller) {
+      res.status(401).json({ error: '視聴IDが必要です。' });
       return;
     }
     res.setHeader('Cache-Control', 'no-store');
     res.json({ iceServers: await getCloudflareIceServers() });
   });
 
-  // Issue short-lived single-use SSE signaling ticket (admin verified for publisher!)
+  // Issue short-lived single-use SSE signaling ticket
+  // - publisher: strictly requires verified Firebase Auth + broadcaster/admin role
+  // - viewer: supports both signed-in users and login-free guests (capped at 15 concurrent viewers per booth)
   app.post('/api/webrtc/ticket', async (req: Request, res: Response) => {
-    const authResult = await verifyCaller(req);
-    if (!authResult) {
-      res.status(401).json({ error: '映像接続にはログインが必要です。' });
-      return;
-    }
     const body = (req.body || {}) as { boothId?: unknown; role?: unknown; extraStun?: unknown };
     const boothId = sanitizeBoothId(body.boothId);
     const role = body.role === 'publisher' || body.role === 'viewer' ? body.role : null;
@@ -1119,11 +1147,36 @@ async function startServer() {
       return;
     }
 
+    let callerUid = '';
     if (role === 'publisher') {
+      const authResult = await verifyCaller(req);
+      if (!authResult) {
+        res.status(401).json({ error: 'カメラ配信にはログインが必要です。' });
+        return;
+      }
       const pubAuth = await checkIsBroadcaster(authResult.decoded, authResult.idToken);
       if (!pubAuth.allowed) {
         res.status(403).json({ error: 'カメラ配信権限がありません。' });
         return;
+      }
+      callerUid = authResult.decoded.uid;
+    } else {
+      const caller = await resolveCallerOrGuest(req);
+      if (!caller) {
+        res.status(401).json({ error: '視聴IDを確認できませんでした。ページを再読み込みしてください。' });
+        return;
+      }
+      callerUid = caller.uid;
+
+      const room = webrtcRooms.get(boothId);
+      if (room) {
+        const isAlreadyInRoom = Array.from(room.viewers.values()).some((v) => v.uid === callerUid);
+        if (!isAlreadyInRoom && room.viewers.size >= MAX_VIEWERS_PER_BOOTH) {
+          res.status(429).json({
+            error: `このブースは満員です（同時閲覧上限${MAX_VIEWERS_PER_BOOTH}人）。しばらくお待ちください。`,
+          });
+          return;
+        }
       }
     }
 
@@ -1132,7 +1185,7 @@ async function startServer() {
     const ticket = crypto.randomBytes(24).toString('hex');
     const clientKey = `${role === 'publisher' ? 'pub' : 'view'}_${crypto.randomBytes(8).toString('hex')}`;
     webrtcTickets.set(ticket, {
-      uid: authResult.decoded.uid,
+      uid: callerUid,
       boothId,
       role,
       clientKey,
@@ -1145,6 +1198,7 @@ async function startServer() {
       clientKey,
       boothId,
       role,
+      maxViewers: MAX_VIEWERS_PER_BOOTH,
       iceServers,
     });
   });
@@ -1221,6 +1275,15 @@ async function startServer() {
         );
       });
     } else {
+      const alreadyViewing = Array.from(room.viewers.values()).some((v) => v.uid === ticket.uid);
+      if (!alreadyViewing && room.viewers.size >= MAX_VIEWERS_PER_BOOTH) {
+        sendSseEvent(res, {
+          type: 'error',
+          error: `このブースは満員です（同時閲覧上限${MAX_VIEWERS_PER_BOOTH}人）。`,
+        });
+        res.end();
+        return;
+      }
       room.viewers.set(ticket.clientKey, client);
       sendSseEvent(res, {
         type: 'ready',
@@ -1261,12 +1324,6 @@ async function startServer() {
 
   // Relay SDP Offer/Answer, ICE candidates, and publisher heartbeat
   app.post('/api/webrtc/signal', async (req: Request, res: Response) => {
-    const authResult = await verifyCaller(req);
-    if (!authResult) {
-      res.status(401).json({ error: '認証が必要です。' });
-      return;
-    }
-
     const body = (req.body || {}) as {
       boothId?: unknown;
       role?: unknown;
@@ -1295,6 +1352,11 @@ async function startServer() {
     }
 
     if (role === 'publisher') {
+      const authResult = await verifyCaller(req);
+      if (!authResult) {
+        res.status(401).json({ error: '認証が必要です。' });
+        return;
+      }
       const pubAuth = await checkIsBroadcaster(authResult.decoded, authResult.idToken);
       if (!pubAuth.allowed) {
         res.status(403).json({ error: 'カメラ配信権限がありません。' });
@@ -1345,9 +1407,14 @@ async function startServer() {
       return;
     }
 
-    // Viewer role
+    // Viewer role (signed-in users and login-free guests)
+    const viewerCaller = await resolveCallerOrGuest(req);
+    if (!viewerCaller) {
+      res.status(401).json({ error: '視聴IDが必要です。' });
+      return;
+    }
     const viewer = room.viewers.get(clientKey);
-    if (!viewer || viewer.uid !== authResult.decoded.uid) {
+    if (!viewer || viewer.uid !== viewerCaller.uid) {
       res.status(409).json({ error: '視聴セッションが一致しません。' });
       return;
     }

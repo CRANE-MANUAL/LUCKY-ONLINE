@@ -3,6 +3,7 @@ import {
   Camera,
   CheckCircle2,
   ChevronLeft,
+  MessageSquareWarning,
   RefreshCw,
   ShieldAlert,
   Square,
@@ -27,7 +28,13 @@ import {
 } from 'firebase/firestore';
 import { useApp } from '../context/AppContext';
 import { apiUrl } from '../lib/api';
-import { db } from '../lib/firebase';
+import { db, handleFirestoreError, OperationType } from '../lib/firebase';
+import {
+  getSupportStatusMeta,
+  getSupportTypeLabel,
+  normalizeSupportStatus,
+  SUPPORT_STATUS_OPTIONS,
+} from '../lib/supportStatus';
 import {
   acquireCameraStream,
   GuestJudgmentPrompt,
@@ -36,7 +43,7 @@ import {
   WebRtcStats,
 } from '../lib/webrtc';
 import { isWinJudgmentExpired } from '../lib/winJudgmentCleanup';
-import { WinJudgment } from '../types';
+import { SupportRequest, SupportRequestStatus, WinJudgment } from '../types';
 
 interface WakeLockSentinelLike {
   release: () => Promise<void>;
@@ -78,6 +85,11 @@ export function CameraPublisherView() {
   const [fsJudgments, setFsJudgments] = useState<WinJudgment[]>([]);
   const [guestJudgments, setGuestJudgments] = useState<GuestJudgmentPrompt[]>([]);
   const [judgingId, setJudgingId] = useState<string | null>(null);
+  const [supportRequests, setSupportRequests] = useState<SupportRequest[]>([]);
+  const [updatingSupportId, setUpdatingSupportId] = useState<string | null>(null);
+  const [showResolvedSupport, setShowResolvedSupport] = useState(false);
+  const supportInitializedRef = useRef(false);
+  const seenSupportIdsRef = useRef<Set<string>>(new Set());
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   useEffect(() => {
@@ -127,6 +139,47 @@ export function CameraPublisherView() {
     );
     return unsub;
   }, [firebaseUser?.uid, isBroadcaster, boothId]);
+
+  // Subscribe to support requests so broadcasters can triage status in real time
+  useEffect(() => {
+    if (!firebaseUser || !isBroadcaster) {
+      setSupportRequests([]);
+      supportInitializedRef.current = false;
+      seenSupportIdsRef.current.clear();
+      return;
+    }
+    const q = query(collection(db, 'supportRequests'), limit(50));
+    const unsub = onSnapshot(
+      q,
+      (snap) => {
+        const rows = snap.docs.map((d) => ({ ...(d.data() as SupportRequest), id: d.id }));
+        rows.sort((a, b) => {
+          const rankDiff =
+            getSupportStatusMeta(a.status).rank - getSupportStatusMeta(b.status).rank;
+          if (rankDiff !== 0) return rankDiff;
+          return (b.createdAt?.toMillis?.() || 0) - (a.createdAt?.toMillis?.() || 0);
+        });
+
+        if (supportInitializedRef.current) {
+          const hasNewUnread = rows.some(
+            (r) =>
+              !seenSupportIdsRef.current.has(r.id) &&
+              normalizeSupportStatus(r.status) === 'unread'
+          );
+          if (hasNewUnread) {
+            showToast('新しいサポート依頼が届きました。', 'info');
+          }
+        }
+        seenSupportIdsRef.current = new Set(rows.map((r) => r.id));
+        supportInitializedRef.current = true;
+        setSupportRequests(rows);
+      },
+      (err) => {
+        console.warn('Broadcaster supportRequests listener error:', err.message);
+      }
+    );
+    return unsub;
+  }, [firebaseUser?.uid, isBroadcaster, showToast]);
 
   useEffect(() => {
     publishingRef.current = publishing;
@@ -401,6 +454,24 @@ export function CameraPublisherView() {
     }
   };
 
+  const handleUpdateSupportStatus = async (req: SupportRequest, nextStatus: SupportRequestStatus) => {
+    if (normalizeSupportStatus(req.status) === nextStatus) return;
+    setUpdatingSupportId(req.id);
+    try {
+      await updateDoc(doc(db, 'supportRequests', req.id), {
+        status: nextStatus,
+        updatedAt: serverTimestamp(),
+      });
+      const label = getSupportStatusMeta(nextStatus).label;
+      showToast(`サポート依頼を「${label}」に変更しました。`, 'success');
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `supportRequests/${req.id}`);
+      showToast('ステータスの更新に失敗しました。', 'error');
+    } finally {
+      setUpdatingSupportId(null);
+    }
+  };
+
   // Strict broadcaster / admin gate
   if (!firebaseUser || !isBroadcaster) {
     return (
@@ -656,6 +727,119 @@ export function CameraPublisherView() {
                 </button>
               </div>
             </div>
+          );
+        })()}
+
+        {/* Support Requests Panel for Broadcasters */}
+        {(() => {
+          const unreadCount = supportRequests.filter(
+            (r) => normalizeSupportStatus(r.status) === 'unread'
+          ).length;
+          const activeCount = supportRequests.filter(
+            (r) => normalizeSupportStatus(r.status) !== 'resolved'
+          ).length;
+          const resolvedCount = supportRequests.length - activeCount;
+          const visibleRequests = showResolvedSupport
+            ? supportRequests
+            : supportRequests.filter((r) => normalizeSupportStatus(r.status) !== 'resolved');
+
+          return (
+            <section className="bg-[#23232b] border border-white/10 rounded-2xl p-4 space-y-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="text-sm font-bold text-white flex items-center gap-1.5">
+                  <MessageSquareWarning className="w-4 h-4 text-violet-400" />
+                  サポート依頼
+                  <span className="text-[11px] font-semibold text-zinc-400 tabular-nums">
+                    （未対応 {activeCount} 件{unreadCount > 0 ? ` / 未読 ${unreadCount} 件` : ''}）
+                  </span>
+                </h2>
+                {resolvedCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setShowResolvedSupport((prev) => !prev)}
+                    className="min-h-[32px] px-2.5 rounded-lg bg-[#2f2f3b] hover:bg-[#3a3a48] text-[11px] font-semibold text-zinc-200 whitespace-nowrap"
+                  >
+                    {showResolvedSupport ? '対応済を隠す' : `対応済を表示（${resolvedCount}）`}
+                  </button>
+                )}
+              </div>
+
+              {visibleRequests.length === 0 ? (
+                <p className="text-zinc-400 py-2 text-center">
+                  {supportRequests.length === 0
+                    ? '現在届いているサポート依頼はありません。'
+                    : '未対応のサポート依頼はありません。'}
+                </p>
+              ) : (
+                <div className="space-y-2.5">
+                  {visibleRequests.map((req) => {
+                    const currentMeta = getSupportStatusMeta(req.status);
+                    const isUpdating = updatingSupportId === req.id;
+                    return (
+                      <div
+                        key={req.id}
+                        className={`rounded-xl p-3.5 space-y-2.5 border ${
+                          currentMeta.value === 'unread'
+                            ? 'bg-amber-950/25 border-amber-400/50'
+                            : 'bg-[#18181f] border-white/10'
+                        }`}
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-2 min-w-0">
+                            <span className="text-xs font-bold text-white">
+                              {getSupportTypeLabel(req.type)}
+                            </span>
+                            <span
+                              className={`px-2 py-0.5 rounded-md border text-[10px] font-semibold whitespace-nowrap ${currentMeta.badgeClass}`}
+                            >
+                              {currentMeta.label}
+                            </span>
+                          </div>
+                          <span className="text-[11px] text-zinc-500 tabular-nums shrink-0">
+                            {req.createdAt?.toDate ? req.createdAt.toDate().toLocaleString('ja-JP') : '--'}
+                          </span>
+                        </div>
+
+                        <div className="flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-zinc-300">
+                          <span>プレイヤー: <strong className="text-zinc-100">{req.displayName}</strong></span>
+                          <span>ブース: <strong className="text-zinc-100">{req.boothName}</strong></span>
+                          {req.prizeName && (
+                            <span>景品: <strong className="text-zinc-100">{req.prizeName}</strong></span>
+                          )}
+                        </div>
+
+                        {req.note && (
+                          <p className="text-[11px] text-zinc-200 bg-[#23232b] border border-white/5 rounded-lg p-2.5 whitespace-pre-wrap">
+                            {req.note}
+                          </p>
+                        )}
+
+                        <div className="flex flex-wrap gap-1.5 pt-0.5">
+                          {SUPPORT_STATUS_OPTIONS.map((opt) => {
+                            const active = currentMeta.value === opt.value;
+                            return (
+                              <button
+                                key={opt.value}
+                                type="button"
+                                disabled={isUpdating || active}
+                                onClick={() => handleUpdateSupportStatus(req, opt.value)}
+                                className={`min-h-[36px] px-2.5 py-1 rounded-lg border text-[11px] font-semibold transition-colors disabled:cursor-default ${
+                                  active
+                                    ? opt.activeButtonClass
+                                    : 'bg-[#2a2a36] hover:bg-[#353544] border-white/10 text-zinc-200 disabled:opacity-50'
+                                }`}
+                              >
+                                {opt.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
           );
         })()}
 

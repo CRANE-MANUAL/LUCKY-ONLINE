@@ -221,7 +221,7 @@ service cloud.firestore {
         && isValidOptionalString(data, 'historyId', 128)
         && data.type in ['reset_position', 'malfunction', 'win_judgment']
         && isValidOptionalString(data, 'note', 300)
-        && data.status in ['open', 'resolved', 'dismissed']
+        && data.status in ['unread', 'checking', 'delayed', 'resolved', 'open', 'dismissed']
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -505,20 +505,27 @@ service cloud.firestore {
 
     // ---------- /supportRequests ----------
     match /supportRequests/{requestId} {
-      allow get: if isValidId(requestId) && isSignedIn() && (existing().uid == request.auth.uid || isAdmin());
-      allow list: if isSignedIn() && (resource.data.uid == request.auth.uid || isAdmin());
+      allow get: if isValidId(requestId) && isSignedIn() && (existing().uid == request.auth.uid || isBroadcaster());
+      allow list: if isSignedIn() && (resource.data.uid == request.auth.uid || isBroadcaster());
       allow create: if isValidId(requestId) && isVerified()
         && isValidSupportRequest(incoming(), requestId)
         && incoming().uid == request.auth.uid
-        && incoming().status == 'open'
+        && incoming().status in ['unread', 'open']
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
-      allow update: if isValidId(requestId) && isAdmin()
+      allow update: if isValidId(requestId)
         && isValidSupportRequest(incoming(), requestId)
         && incoming().id == existing().id
         && incoming().uid == existing().uid
         && incoming().createdAt == existing().createdAt
-        && incoming().updatedAt == request.time;
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            isBroadcaster()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+          )
+        );
       allow delete: if isValidId(requestId) && isAdmin();
     }
 
