@@ -38,6 +38,7 @@
         "totalPlays": { "type": "number" },
         "totalWins": { "type": "number" },
         "rewardPoints": { "type": "number" },
+        "totalWonPoints": { "type": "number" },
         "lastRefundedPlayId": { "type": "string", "maxLength": 128 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -260,6 +261,19 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["brokerWssUrl", "updatedAt"]
+    },
+    "LeaderboardEntry": {
+      "title": "LeaderboardEntry",
+      "description": "PII-free public ranking entry for total wins and cumulative earned win LP.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "totalWins": { "type": "number" },
+        "totalWonPoints": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "totalWins", "totalWonPoints", "updatedAt"]
     }
   },
   "firestore": {
@@ -318,6 +332,10 @@
     "/adminSecrets/{secretId}": {
       "schema": { "$ref": "#/entities/AdminMqttConfig" },
       "description": "Admin-only private operator metadata."
+    },
+    "/rankings/{uid}": {
+      "schema": { "$ref": "#/entities/LeaderboardEntry" },
+      "description": "PII-free public leaderboard for total wins and cumulative win reward LP."
     }
   }
 }

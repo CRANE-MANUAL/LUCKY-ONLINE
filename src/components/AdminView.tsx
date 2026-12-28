@@ -542,17 +542,32 @@ export function AdminView() {
     try {
       await runTransaction(db, async (trx) => {
         const userRef = doc(db, 'users', req.uid);
+        const rankRef = doc(db, 'rankings', req.uid);
         const reqRef = doc(db, 'supportRequests', req.id);
-        const userSnap = await trx.get(userRef);
+        const [userSnap, rankSnap] = await Promise.all([trx.get(userRef), trx.get(rankRef)]);
         const histRef = req.historyId ? doc(db, 'playHistory', req.historyId) : null;
         const histSnap = histRef ? await trx.get(histRef) : null;
 
         if (userSnap.exists()) {
           const u = userSnap.data() as UserProfile;
+          const nextWins = (u.totalWins || 0) + 1;
+          const nextWonPoints = u.totalWonPoints || 0;
           trx.update(userRef, {
-            totalWins: (u.totalWins || 0) + 1,
+            totalWins: nextWins,
             updatedAt: serverTimestamp(),
           });
+          const rankingPayload = {
+            uid: req.uid,
+            displayName: (u.displayName || req.displayName || 'user').slice(0, 64),
+            totalWins: nextWins,
+            totalWonPoints: nextWonPoints,
+            updatedAt: serverTimestamp(),
+          };
+          if (rankSnap.exists()) {
+            trx.update(rankRef, rankingPayload);
+          } else {
+            trx.set(rankRef, rankingPayload);
+          }
         }
         if (histRef && histSnap?.exists()) {
           trx.update(histRef, {

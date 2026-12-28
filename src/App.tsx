@@ -15,6 +15,7 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 import { HomeAndBoothsView } from './components/HomeAndBoothsView';
 import { Logo } from './components/Logo';
 import { PlayView } from './components/PlayView';
+import { RankingView } from './components/RankingView';
 import { WinView } from './components/WinView';
 import { AppProvider, useApp } from './context/AppContext';
 import { RouteId } from './types';
@@ -85,6 +86,7 @@ function AppShell() {
   const navLinks: { id: RouteId; label: string }[] = [
     { id: 'home', label: 'ホーム' },
     { id: 'booths', label: '景品一覧' },
+    { id: 'ranking', label: 'ランキング' },
     { id: 'notices', label: 'お知らせ' },
     { id: 'mypage', label: 'マイページ' },
     { id: 'support', label: 'サポート' },
@@ -149,6 +151,7 @@ function AppShell() {
         {route === 'play_history' && <PlayHistoryView />}
         {route === 'coin_history' && <CoinHistoryView />}
         {route === 'notices' && <NoticesView />}
+        {route === 'ranking' && <RankingView />}
         {route === 'support' && <SupportView />}
         {route === 'admin' && <AdminView />}
         {route === 'win' && <WinView />}

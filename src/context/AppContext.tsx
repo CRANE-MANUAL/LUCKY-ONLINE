@@ -107,6 +107,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     if (hash === 'admin') return 'admin';
     if (hash === 'booths') return 'booths';
     if (hash === 'notices') return 'notices';
+    if (hash === 'ranking') return 'ranking';
     if (hash === 'mypage') return 'mypage';
     if (hash === 'support') return 'support';
     return 'home';
@@ -127,6 +128,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [mqttCreds, setMqttCreds] = useState<MqttCredentials>(INITIAL_MQTT_CREDS);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const migratingPointsRef = useRef<string | null>(null);
+  const syncedRankingRef = useRef<string | null>(null);
 
   const showToast = useCallback((text: string, type: 'info' | 'success' | 'error' = 'info') => {
     const id = `${Date.now()}_${Math.random().toString(16).slice(2, 6)}`;
@@ -228,6 +230,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             totalPlays: 0,
             totalWins: 0,
             rewardPoints: 0,
+            totalWonPoints: 0,
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
           });
@@ -275,10 +278,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           const nextFree = (u.freeCoins || 0) + pts;
           const nextPaid = u.paidCoins || 0;
           const nextCoins = nextFree + nextPaid;
+          const nextWonPoints = (u.totalWonPoints || 0) + pts;
           trx.update(userRef, {
             freeCoins: nextFree,
             coins: nextCoins,
             rewardPoints: 0,
+            totalWonPoints: nextWonPoints,
             updatedAt: serverTimestamp(),
           });
           const txId = `mig_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`;
@@ -307,6 +312,38 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
     migrate().catch(() => {});
   }, [authReady, firebaseUser, profile?.rewardPoints, showToast]);
+
+  // One-time backfill creating /rankings/{uid} for existing signed-in winners who predate the leaderboard
+  useEffect(() => {
+    if (!authReady || !firebaseUser || !profile) return;
+    if ((profile.rewardPoints || 0) > 0) return; // wait for legacy migration first
+    const wins = profile.totalWins || 0;
+    const wonPts = profile.totalWonPoints || 0;
+    if (wins <= 0 && wonPts <= 0) return;
+    if (syncedRankingRef.current === firebaseUser.uid) return;
+    syncedRankingRef.current = firebaseUser.uid;
+    const uid = firebaseUser.uid;
+
+    const ensureRanking = async () => {
+      try {
+        const rankRef = doc(db, 'rankings', uid);
+        const snap = await getDoc(rankRef);
+        if (!snap.exists()) {
+          await setDoc(rankRef, {
+            uid,
+            displayName: (profile.displayName || 'user').slice(0, 64),
+            totalWins: wins,
+            totalWonPoints: wonPts,
+            updatedAt: serverTimestamp(),
+          });
+        }
+      } catch {
+        // ignore if already created concurrently or temporarily offline
+        syncedRankingRef.current = null;
+      }
+    };
+    ensureRanking().catch(() => {});
+  }, [authReady, firebaseUser, profile?.totalWins, profile?.totalWonPoints, profile?.rewardPoints, profile?.displayName]);
 
   // Periodically auto-delete playHistory & coinHistory records older than 30 minutes
   useEffect(() => {

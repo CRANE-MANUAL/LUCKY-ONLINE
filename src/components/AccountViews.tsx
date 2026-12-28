@@ -13,10 +13,11 @@ import {
   Pencil,
   Settings,
   ShieldCheck,
+  Trophy,
   User,
   X,
 } from 'lucide-react';
-import { collection, doc, limit, onSnapshot, query, serverTimestamp, updateDoc, where } from 'firebase/firestore';
+import { collection, doc, getDoc, limit, onSnapshot, query, serverTimestamp, updateDoc, where } from 'firebase/firestore';
 import { useApp } from '../context/AppContext';
 import { db } from '../lib/firebase';
 import { updateGuestDisplayName } from '../lib/guestStore';
@@ -116,6 +117,14 @@ export function MyPageView() {
           displayName: next,
           updatedAt: serverTimestamp(),
         });
+        const rankRef = doc(db, 'rankings', firebaseUser.uid);
+        const rankSnap = await getDoc(rankRef).catch(() => null);
+        if (rankSnap && rankSnap.exists()) {
+          await updateDoc(rankRef, {
+            displayName: next,
+            updatedAt: serverTimestamp(),
+          }).catch(() => {});
+        }
       }
       setEditingName(false);
       showToast('ユーザー名を変更しました。', 'success');
@@ -245,6 +254,7 @@ export function MyPageView() {
       {/* Menu rows inspired by reference screenshot */}
       <div className="bg-[#23232b] border border-white/10 rounded-2xl divide-y divide-white/10 overflow-hidden">
         {[
+          { label: 'ランキング（獲得数・獲得ポイント）', icon: Trophy, action: () => navigate('ranking') },
           { label: 'プレイ履歴', icon: Gamepad2, action: () => navigate('play_history') },
           { label: 'コイン履歴', icon: Coins, action: () => navigate('coin_history') },
           { label: 'お知らせ', icon: Bell, action: () => navigate('notices') },

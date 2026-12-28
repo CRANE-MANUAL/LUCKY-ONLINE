@@ -68,7 +68,7 @@ service cloud.firestore {
 
     function isValidUserProfile(data, uid) {
       return data.keys().hasAll(['uid', 'displayName', 'shortId', 'coins', 'freeCoins', 'paidCoins', 'tickets', 'totalPlays', 'totalWins', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['uid', 'displayName', 'email', 'shortId', 'coins', 'freeCoins', 'paidCoins', 'tickets', 'totalPlays', 'totalWins', 'rewardPoints', 'lastRefundedPlayId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'email', 'shortId', 'coins', 'freeCoins', 'paidCoins', 'tickets', 'totalPlays', 'totalWins', 'rewardPoints', 'totalWonPoints', 'lastRefundedPlayId', 'createdAt', 'updatedAt'])
         && data.uid is string && data.uid == uid && isValidId(data.uid)
         && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 64
         && isValidOptionalString(data, 'email', 200)
@@ -80,6 +80,7 @@ service cloud.firestore {
         && data.totalPlays is number && data.totalPlays >= 0
         && data.totalWins is number && data.totalWins >= 0
         && (!('rewardPoints' in data) || (data.rewardPoints is number && data.rewardPoints >= 0))
+        && (!('totalWonPoints' in data) || (data.totalWonPoints is number && data.totalWonPoints >= 0))
         && isValidOptionalString(data, 'lastRefundedPlayId', 128)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
@@ -277,6 +278,16 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidRanking(data, uid) {
+      return data.keys().hasAll(['uid', 'displayName', 'totalWins', 'totalWonPoints', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'totalWins', 'totalWonPoints', 'updatedAt'])
+        && data.uid is string && data.uid == uid && isValidId(data.uid)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 64
+        && data.totalWins is number && data.totalWins >= 0
+        && data.totalWonPoints is number && data.totalWonPoints >= 0
+        && data.updatedAt is timestamp;
+    }
+
     // ---------- /admins ----------
     match /admins/{uid} {
       allow get: if isValidId(uid) && (isOwner(uid) || isAdmin());
@@ -311,6 +322,7 @@ service cloud.firestore {
         && incoming().totalPlays == 0
         && incoming().totalWins == 0
         && (!('rewardPoints' in incoming()) || incoming().rewardPoints == 0)
+        && (!('totalWonPoints' in incoming()) || incoming().totalWonPoints == 0)
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
 
@@ -355,20 +367,31 @@ service cloud.firestore {
           || (
             // One-time migration moving legacy rewardPoints into playable freeCoins (LP)
             isOwner(uid)
-            && incoming().diff(existing()).affectedKeys().hasOnly(['coins', 'freeCoins', 'rewardPoints', 'updatedAt'])
+            && incoming().diff(existing()).affectedKeys().hasOnly(['coins', 'freeCoins', 'rewardPoints', 'totalWonPoints', 'updatedAt'])
             && existing().get('rewardPoints', 0) > 0
             && incoming().rewardPoints == 0
             && incoming().freeCoins - existing().freeCoins == existing().get('rewardPoints', 0)
             && incoming().coins == incoming().freeCoins + incoming().paidCoins
+            && (
+              !('totalWonPoints' in incoming())
+              || incoming().totalWonPoints == existing().get('totalWonPoints', 0) + existing().get('rewardPoints', 0)
+            )
           )
           || (
-            // Broadcasters confirming a win may increment totalWins and award playable LP into freeCoins/coins
+            // Broadcasters confirming a win may increment totalWins, totalWonPoints, and award playable LP into freeCoins/coins
             isBroadcaster()
-            && incoming().diff(existing()).affectedKeys().hasOnly(['totalWins', 'coins', 'freeCoins', 'rewardPoints', 'updatedAt'])
+            && incoming().diff(existing()).affectedKeys().hasOnly(['totalWins', 'totalWonPoints', 'coins', 'freeCoins', 'rewardPoints', 'updatedAt'])
             && incoming().totalWins == existing().totalWins + 1
             && incoming().freeCoins >= existing().freeCoins
             && incoming().freeCoins - existing().freeCoins <= 100000
             && incoming().coins == incoming().freeCoins + incoming().paidCoins
+            && (
+              !('totalWonPoints' in incoming())
+              || (
+                incoming().totalWonPoints >= existing().get('totalWonPoints', 0)
+                && incoming().totalWonPoints - existing().get('totalWonPoints', 0) == incoming().freeCoins - existing().freeCoins
+              )
+            )
             && (
               !('rewardPoints' in incoming())
               || (!('rewardPoints' in existing()) && incoming().rewardPoints >= 0 && incoming().rewardPoints <= 100000)
@@ -649,6 +672,50 @@ service cloud.firestore {
       allow create, update: if isValidId(secretId) && isAdmin() && isValidAdminMqttConfig(incoming())
         && incoming().updatedAt == request.time;
       allow delete: if isValidId(secretId) && isAdmin();
+    }
+
+    // ---------- /rankings (PII-free public leaderboard) ----------
+    match /rankings/{uid} {
+      allow get: if isValidId(uid);
+      allow list: if true;
+
+      allow create: if isValidId(uid)
+        && isValidRanking(incoming(), uid)
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            isBroadcaster()
+            && incoming().totalWins == getAfter(/databases/$(database)/documents/users/$(uid)).data.totalWins
+            && incoming().totalWonPoints == getAfter(/databases/$(database)/documents/users/$(uid)).data.get('totalWonPoints', 0)
+          )
+          || (
+            isOwner(uid)
+            && incoming().totalWins == get(/databases/$(database)/documents/users/$(uid)).data.totalWins
+            && incoming().totalWonPoints == get(/databases/$(database)/documents/users/$(uid)).data.get('totalWonPoints', 0)
+            && incoming().displayName == get(/databases/$(database)/documents/users/$(uid)).data.displayName
+          )
+        );
+
+      allow update: if isValidId(uid)
+        && isValidRanking(incoming(), uid)
+        && incoming().uid == existing().uid
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            isBroadcaster()
+            && incoming().totalWins == getAfter(/databases/$(database)/documents/users/$(uid)).data.totalWins
+            && incoming().totalWonPoints == getAfter(/databases/$(database)/documents/users/$(uid)).data.get('totalWonPoints', 0)
+          )
+          || (
+            isOwner(uid)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt'])
+            && incoming().displayName == getAfter(/databases/$(database)/documents/users/$(uid)).data.displayName
+          )
+        );
+
+      allow delete: if isValidId(uid) && isAdmin();
     }
   }
 }

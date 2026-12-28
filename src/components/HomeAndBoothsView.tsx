@@ -5,6 +5,7 @@ import {
   Package,
   Search,
   Settings,
+  Trophy,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { isSafeHttpUrl } from '../lib/firebase';
@@ -322,22 +323,35 @@ export function HomeAndBoothsView({ mode }: { mode: 'home' | 'booths' }) {
         </div>
       </div>
 
-      {/* Latest Notice Bar */}
-      {mode === 'home' && latestNotice && (
+      {/* Latest Notice Bar & Ranking Link */}
+      <div className={`grid gap-2.5 ${mode === 'home' && latestNotice ? 'grid-cols-1 sm:grid-cols-[minmax(0,1fr)_auto]' : 'grid-cols-1'}`}>
+        {mode === 'home' && latestNotice && (
+          <button
+            type="button"
+            onClick={() => navigate('notices')}
+            className="w-full text-left bg-[#23232b] hover:bg-[#2a2a35] border border-white/10 rounded-xl px-4 py-3 flex items-center justify-between gap-3 transition-colors"
+          >
+            <div className="flex items-center gap-3 min-w-0">
+              <span className="text-[11px] font-semibold text-violet-300 whitespace-nowrap shrink-0">
+                お知らせ
+              </span>
+              <span className="text-sm text-zinc-200 truncate">{latestNotice.title}</span>
+            </div>
+            <ChevronRight className="w-4 h-4 text-zinc-500 shrink-0" />
+          </button>
+        )}
         <button
           type="button"
-          onClick={() => navigate('notices')}
-          className="w-full text-left bg-[#23232b] hover:bg-[#2a2a35] border border-white/10 rounded-xl px-4 py-3 flex items-center justify-between gap-3 transition-colors"
+          onClick={() => navigate('ranking')}
+          className="min-h-[46px] px-4 rounded-xl bg-[#23232b] hover:bg-[#2a2a35] border border-amber-400/30 text-sm font-semibold text-amber-200 flex items-center justify-between sm:justify-center gap-2 whitespace-nowrap transition-colors"
         >
-          <div className="flex items-center gap-3 min-w-0">
-            <span className="text-[11px] font-semibold text-violet-300 whitespace-nowrap shrink-0">
-              お知らせ
-            </span>
-            <span className="text-sm text-zinc-200 truncate">{latestNotice.title}</span>
-          </div>
-          <ChevronRight className="w-4 h-4 text-zinc-500 shrink-0" />
+          <span className="flex items-center gap-2">
+            <Trophy className="w-4 h-4 text-amber-300 shrink-0" />
+            ランキング
+          </span>
+          <ChevronRight className="w-4 h-4 text-amber-300/70 sm:hidden shrink-0" />
         </button>
-      )}
+      </div>
 
       {/* 3-Column Prize List */}
       <section className="space-y-3.5">

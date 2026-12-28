@@ -36,6 +36,7 @@ export interface GuestState {
   freeCoins: number;
   paidCoins: number;
   rewardPoints: number;
+  totalWonPoints: number;
   totalPlays: number;
   totalWins: number;
   initialBonusGranted?: boolean;
@@ -69,6 +70,7 @@ function createInitialGuestState(): GuestState {
     freeCoins: GUEST_INITIAL_FREE_COINS,
     paidCoins: 0,
     rewardPoints: 0,
+    totalWonPoints: 0,
     totalPlays: 0,
     totalWins: 0,
     initialBonusGranted: true,
@@ -145,6 +147,11 @@ export function loadGuestState(): GuestState {
       ];
       needsSave = true;
     }
+    const prevWonPoints =
+      typeof parsed.totalWonPoints === 'number' && parsed.totalWonPoints >= 0
+        ? Math.round(parsed.totalWonPoints)
+        : 0;
+    const totalWonPoints = prevWonPoints + legacyRewardPoints;
     const state: GuestState = {
       uid: parsed.uid,
       displayName,
@@ -152,6 +159,7 @@ export function loadGuestState(): GuestState {
       freeCoins,
       paidCoins,
       rewardPoints: 0,
+      totalWonPoints,
       totalPlays:
         typeof parsed.totalPlays === 'number' && parsed.totalPlays >= 0 ? parsed.totalPlays : 0,
       totalWins:
@@ -182,6 +190,7 @@ export function saveGuestState(state: GuestState): GuestState {
     freeCoins: Math.max(0, Math.round(state.freeCoins)),
     paidCoins: Math.max(0, Math.round(state.paidCoins)),
     rewardPoints: Math.max(0, Math.round(state.rewardPoints)),
+    totalWonPoints: Math.max(0, Math.round(state.totalWonPoints || 0)),
     playHistory: pruneHistory(state.playHistory, (r) => r.startedAtMs || 0),
     coinHistory: pruneHistory(state.coinHistory, (r) => r.createdAtMs || 0),
   };
@@ -315,6 +324,7 @@ export function applyGuestWinReward(params: {
     freeCoins: nextFree,
     coins: balanceAfter,
     totalWins: current.totalWins + 1,
+    totalWonPoints: (current.totalWonPoints || 0) + reward,
     rewardPoints: 0,
     playHistory: nextHistory,
     coinHistory: nextCoinHistory,

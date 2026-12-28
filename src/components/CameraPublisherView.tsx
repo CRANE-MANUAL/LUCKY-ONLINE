@@ -469,10 +469,12 @@ export function CameraPublisherView() {
         await runTransaction(db, async (trx) => {
           const jRef = doc(db, 'winJudgments', item.id);
           const uRef = doc(db, 'users', item.uid);
+          const rRef = doc(db, 'rankings', item.uid);
           const hRef = item.historyId ? doc(db, 'playHistory', item.historyId) : null;
-          const [jSnap, uSnap, hSnap] = await Promise.all([
+          const [jSnap, uSnap, rSnap, hSnap] = await Promise.all([
             trx.get(jRef),
             trx.get(uRef),
+            trx.get(rRef),
             hRef ? trx.get(hRef) : Promise.resolve(null),
           ]);
           if (!jSnap.exists()) {
@@ -489,6 +491,8 @@ export function CameraPublisherView() {
           const nextFree = (u.freeCoins || 0) + awardPts;
           const nextPaid = u.paidCoins || 0;
           const nextCoins = nextFree + nextPaid;
+          const nextWins = (u.totalWins || 0) + 1;
+          const nextWonPoints = (u.totalWonPoints || 0) + awardPts;
 
           trx.update(jRef, {
             status: 'won',
@@ -496,11 +500,24 @@ export function CameraPublisherView() {
             judgedAt: serverTimestamp(),
           });
           trx.update(uRef, {
-            totalWins: (u.totalWins || 0) + 1,
+            totalWins: nextWins,
+            totalWonPoints: nextWonPoints,
             freeCoins: nextFree,
             coins: nextCoins,
             updatedAt: serverTimestamp(),
           });
+          const rankingPayload = {
+            uid: item.uid,
+            displayName: (u.displayName || item.displayName || 'user').slice(0, 64),
+            totalWins: nextWins,
+            totalWonPoints: nextWonPoints,
+            updatedAt: serverTimestamp(),
+          };
+          if (rSnap.exists()) {
+            trx.update(rRef, rankingPayload);
+          } else {
+            trx.set(rRef, rankingPayload);
+          }
           if (awardPts > 0) {
             const txId = `win_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`;
             trx.set(doc(db, 'coinHistory', txId), {

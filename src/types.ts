@@ -16,6 +16,7 @@ export type RouteId =
   | 'play_history'
   | 'coin_history'
   | 'notices'
+  | 'ranking'
   | 'support'
   | 'admin'
   | 'camera'
@@ -34,8 +35,17 @@ export interface UserProfile {
   totalPlays: number;
   totalWins: number;
   rewardPoints?: number;
+  totalWonPoints?: number;
   lastRefundedPlayId?: string;
   createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
+export interface LeaderboardEntry {
+  uid: string;
+  displayName: string;
+  totalWins: number;
+  totalWonPoints: number;
   updatedAt?: Timestamp;
 }
 
