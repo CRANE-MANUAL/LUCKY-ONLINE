@@ -84,7 +84,7 @@ function AppShell() {
 
   const navLinks: { id: RouteId; label: string }[] = [
     { id: 'home', label: 'ホーム' },
-    { id: 'booths', label: '筐体一覧' },
+    { id: 'booths', label: '景品一覧' },
     { id: 'notices', label: 'お知らせ' },
     { id: 'mypage', label: 'マイページ' },
     { id: 'support', label: 'サポート' },

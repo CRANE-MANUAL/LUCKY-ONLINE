@@ -3,7 +3,6 @@ import {
   ArrowRight,
   ArrowUp,
   ChevronLeft,
-  Cpu,
   HelpCircle,
   Lock,
   Maximize2,
@@ -11,7 +10,6 @@ import {
   OctagonAlert,
   RefreshCw,
   Settings,
-  Users,
   Video,
   VideoOff,
   X,
@@ -40,6 +38,7 @@ import {
   ServerMqttBridge,
   ServerMqttStatus,
 } from '../lib/mqttClient';
+import { createHistoryExpiresAt } from '../lib/historyCleanup';
 import { startCameraViewer, WebRtcSessionHandle, WebRtcStats } from '../lib/webrtc';
 import { Booth, QueueEntry, UserProfile } from '../types';
 
@@ -434,7 +433,7 @@ export function PlayView() {
       mqttStatus.esp32Status === 'DROP_SENT_SIMULATION'
     ) {
       setStage('locked');
-      showToast('DROP_SENT_SIMULATIONを受信しました。下降終了（8秒）後に自動で交代します。', 'info');
+      showToast('アーム下降中です。まもなく終了します。', 'info');
     }
   }, [stage, mqttStatus.esp32Status, showToast]);
 
@@ -452,7 +451,7 @@ export function PlayView() {
       if (remainingMs <= 0) {
         dropDeadlineRef.current = null;
         endPlaySession('completed', true);
-        showToast('下降から8秒が経過したためプレイを終了しました。続けて遊ぶ場合は再度予約してください。', 'info');
+        showToast('プレイが終了しました。続けて遊ぶ場合は再度予約してください。', 'info');
       }
     };
     tick();
@@ -469,7 +468,7 @@ export function PlayView() {
         if (prev <= 1) {
           window.clearInterval(id);
           endPlaySession('completed', true);
-          showToast('制限時間が終了したため、STOPを送信しました。', 'info');
+          showToast('制限時間が終了しました。', 'info');
           return 0;
         }
         return prev - 1;
@@ -505,12 +504,12 @@ export function PlayView() {
       booth?.emergencyStopped
     ) {
       endPlaySession('emergency_stopped', false);
-      showToast('通信切断またはOFFLINEを検知したため、プレイを中断しました（再接続時も自動再開しません）。', 'error');
+      showToast('通信が切断されたため、プレイを中断しました。', 'error');
       return;
     }
     if (!isVideoLive) {
       endPlaySession('emergency_stopped', true);
-      showToast('映像停止または通信切断を検知したため、安全のためSTOPを送信しプレイを中断しました。', 'error');
+      showToast('映像が途切れたため、安全のためプレイを中断しました。', 'error');
     }
   }, [mqttStatus.brokerState, mqttStatus.esp32Status, booth?.emergencyStopped, isVideoLive, stage, endPlaySession, showToast]);
 
@@ -538,11 +537,11 @@ export function PlayView() {
       return;
     }
     if (!isVideoLive) {
-      showToast('カメラ映像が接続されていないためプレイを開始できません。', 'error');
+      showToast('ただいま映像を準備中のためプレイを開始できません。', 'error');
       return;
     }
     if (mqttStatus.brokerState !== 'connected' || !isEspOnline) {
-      showToast('ESP32がOFFLINEまたはMQTT未接続のためプレイを開始できません。', 'error');
+      showToast('このブースは現在準備中のためプレイを開始できません。', 'error');
       return;
     }
     if (profile.coins < booth.priceCoins) {
@@ -646,6 +645,7 @@ export function PlayView() {
           rightMoveMs: 0,
           depthMoveMs: 0,
           startedAt: serverTimestamp(),
+          expiresAt: createHistoryExpiresAt(),
         });
 
         trx.set(doc(db, 'coinHistory', txId), {
@@ -659,6 +659,7 @@ export function PlayView() {
           boothId: b.id,
           createdByUid: firebaseUser.uid,
           createdAt: serverTimestamp(),
+          expiresAt: createHistoryExpiresAt(),
         });
       });
 
@@ -691,10 +692,10 @@ export function PlayView() {
       // Keep browser alive signal going so server continues 100ms HEARTBEAT until BACK_OFF
       bridgeRef.current?.startKeepalive(() => {
         endPlaySession('emergency_stopped', false);
-        showToast('通信が途絶えたためHEARTBEATを停止し、プレイを中断しました。', 'error');
+        showToast('通信が途絶えたため、プレイを中断しました。', 'error');
       }, tabIdRef.current);
 
-      showToast('START送信完了！まず「→（CH1 右）」を長押ししてください（最大10秒）。', 'success');
+      showToast('プレイ開始！まず「→」ボタンを長押ししてください。', 'success');
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'プレイ開始に失敗しました。';
       showToast(msg, 'error');
@@ -794,7 +795,7 @@ export function PlayView() {
     });
     if (!res?.ok) {
       activeChannelRef.current = null;
-      showToast(res?.error || 'RIGHT_ON送信に失敗しました。', 'error');
+      showToast(res?.error || '操作を送信できませんでした。', 'error');
       return;
     }
     safetyTimerRef.current = window.setTimeout(() => {
@@ -830,7 +831,7 @@ export function PlayView() {
     });
     if (!res?.ok) {
       activeChannelRef.current = null;
-      showToast(res?.error || 'BACK_ON送信に失敗しました。', 'error');
+      showToast(res?.error || '操作を送信できませんでした。', 'error');
       return;
     }
     safetyTimerRef.current = window.setTimeout(() => {
@@ -880,7 +881,7 @@ export function PlayView() {
           onClick={() => navigate('booths')}
           className="min-h-[44px] px-5 py-2.5 rounded-xl bg-violet-600 text-white text-sm font-semibold"
         >
-          筐体一覧に戻る
+          景品一覧に戻る
         </button>
       </div>
     );
@@ -907,14 +908,18 @@ export function PlayView() {
           <p className="text-sm font-bold truncate">{booth.name}</p>
           <p className="text-[10px] font-mono text-zinc-400">{booth.code}</p>
         </div>
-        <button
-          type="button"
-          onClick={() => setShowMqttModal(true)}
-          className="inline-flex flex-col items-center justify-center min-w-[44px] min-h-[40px] text-zinc-300 hover:text-white shrink-0"
-        >
-          <Settings className="w-4 h-4" />
-          <span className="text-[9px]">接続状態</span>
-        </button>
+        {isAdmin ? (
+          <button
+            type="button"
+            onClick={() => setShowMqttModal(true)}
+            className="inline-flex flex-col items-center justify-center min-w-[44px] min-h-[40px] text-zinc-300 hover:text-white shrink-0"
+          >
+            <Settings className="w-4 h-4" />
+            <span className="text-[9px]">管理</span>
+          </button>
+        ) : (
+          <span className="min-w-[44px] shrink-0" />
+        )}
       </header>
 
       <div className="flex-1 w-full max-w-5xl mx-auto flex flex-col lg:grid lg:grid-cols-[minmax(0,1fr)_360px] lg:gap-4 lg:p-4">
@@ -947,77 +952,7 @@ export function PlayView() {
             </button>
           </div>
 
-          {/* Honest Live Telemetry Strip (Real WebRTC RTT/FPS + honest ESP32 latency) */}
-          <div className="bg-[#16161b] border-b lg:border-x border-white/10 px-3 py-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px]">
-            <span className="inline-flex items-center gap-1 font-mono text-zinc-200 tabular-nums">
-              映像遅延: <strong className={webrtcStats.rttMs !== null && webrtcStats.rttMs <= 300 ? 'text-emerald-400' : webrtcStats.rttMs !== null ? 'text-amber-300' : 'text-zinc-400'}>
-                {webrtcStats.rttMs !== null ? `${webrtcStats.rttMs}ms` : '測定不可'}
-              </strong>
-            </span>
-            {webrtcStats.fps !== null && (
-              <>
-                <span aria-hidden="true" className="text-zinc-600">·</span>
-                <span className="inline-flex items-center gap-1 font-mono text-zinc-200 tabular-nums">
-                  {webrtcStats.fps} FPS
-                </span>
-              </>
-            )}
-            <span aria-hidden="true" className="text-zinc-600">·</span>
-            <span className="inline-flex items-center gap-1 font-mono text-zinc-200">
-              操作遅延: <strong className="text-zinc-400">{mqttStatus.latencyText}</strong>
-            </span>
-            <span aria-hidden="true" className="text-zinc-600">·</span>
-            <span className={`inline-flex items-center gap-1 font-semibold ${
-              mqttStatus.brokerState === 'connected'
-                ? 'text-emerald-400'
-                : mqttStatus.brokerState === 'connecting'
-                  ? 'text-amber-300'
-                  : 'text-red-400'
-            }`}>
-              MQTT: {mqttStatus.brokerState === 'connected'
-                ? '接続中'
-                : mqttStatus.brokerState === 'connecting'
-                  ? '再接続中'
-                  : mqttStatus.brokerState === 'unconfigured'
-                    ? 'Secrets未設定'
-                    : mqttStatus.brokerState === 'error'
-                      ? '認証/接続エラー'
-                      : '切断'}
-            </span>
-            <span aria-hidden="true" className="text-zinc-600">·</span>
-            <span className={`inline-flex items-center gap-1 font-semibold ${isEspOnline ? 'text-emerald-400' : 'text-red-400'}`}>
-              <Cpu className="w-3.5 h-3.5" />
-              ESP32: {mqttStatus.esp32Status}
-            </span>
-            <span aria-hidden="true" className="text-zinc-600">·</span>
-            <span className={`inline-flex items-center gap-1 font-semibold ${
-              isVideoLive
-                ? 'text-emerald-400'
-                : webrtcStats.status === 'connecting' || webrtcStats.status === 'reconnecting'
-                  ? 'text-amber-300'
-                  : 'text-zinc-400'
-            }`}>
-              {isVideoLive ? <Video className="w-3.5 h-3.5" /> : <VideoOff className="w-3.5 h-3.5" />}
-              映像: {isVideoLive
-                ? '配信中'
-                : webrtcStats.status === 'connecting'
-                  ? '接続中'
-                  : webrtcStats.status === 'reconnecting'
-                    ? '再接続中'
-                    : webrtcStats.status === 'offline'
-                      ? '配信停止中'
-                      : webrtcStats.status === 'error'
-                        ? '接続エラー'
-                        : '未接続'}
-            </span>
-            <span aria-hidden="true" className="text-zinc-600">·</span>
-            <span className="inline-flex items-center gap-1 text-zinc-300 tabular-nums">
-              <Users className="w-3.5 h-3.5" />
-              待機 {queue.length}人
-            </span>
-          </div>
-
-          {/* WebRTC Video Stage */}
+          {/* Video Stage */}
           <div
             ref={videoStageRef}
             className="relative bg-black aspect-[4/3] w-full overflow-hidden lg:rounded-b-2xl lg:border lg:border-t-0 lg:border-white/10"
@@ -1027,7 +962,7 @@ export function PlayView() {
               autoPlay
               playsInline
               muted
-              className={`w-full h-full object-contain bg-black ${isVideoLive ? 'block' : 'hidden'}`}
+              className={`w-full h-full object-cover bg-black ${isVideoLive ? 'block' : 'hidden'}`}
             />
             {isVideoLive && (
               <button
@@ -1047,21 +982,19 @@ export function PlayView() {
                     {!firebaseUser
                       ? '映像を表示するにはログインが必要です'
                       : webrtcStats.status === 'connecting'
-                        ? 'カメラ映像に接続中...'
+                        ? '映像に接続中...'
                         : webrtcStats.status === 'reconnecting'
-                          ? 'カメラ映像に再接続中...'
+                          ? '映像に再接続中...'
                           : webrtcStats.status === 'offline'
-                            ? 'カメラ配信停止中'
+                            ? 'ただいま準備中です'
                             : webrtcStats.status === 'error'
-                              ? '映像接続エラー'
-                              : 'カメラ映像未接続'}
+                              ? '映像を読み込めませんでした'
+                              : '映像未接続'}
                   </p>
                   <p className="text-xs text-zinc-400 max-w-sm leading-relaxed">
                     {!firebaseUser
-                      ? 'WebRTC映像は認証済みユーザーのみ接続できます。ログインしてください。'
-                      : webrtcStats.error
-                        ? webrtcStats.error
-                        : '安全のため、カメラ映像が接続されていない間は操作を無効化しています。管理者カメラの配信開始をお待ちください。'}
+                      ? 'ログインするとリアルタイム映像をご覧いただけます。'
+                      : 'しばらくお待ちいただくか、再接続をお試しください。'}
                   </p>
                 </div>
                 {firebaseUser ? (
@@ -1088,8 +1021,8 @@ export function PlayView() {
             {booth.emergencyStopped && (
               <div className="absolute inset-0 bg-red-950/75 flex flex-col items-center justify-center gap-2 p-4 text-center">
                 <OctagonAlert className="w-10 h-10 text-red-400" />
-                <p className="text-base font-bold text-red-100">緊急停止中</p>
-                <p className="text-xs text-red-200/90">管理者がSTOPを送信して停止しています。</p>
+                <p className="text-base font-bold text-red-100">一時停止中</p>
+                <p className="text-xs text-red-200/90">現在このブースは調整のため停止しています。</p>
               </div>
             )}
           </div>
@@ -1140,34 +1073,30 @@ export function PlayView() {
           <div className="text-center text-xs text-zinc-200 font-medium min-h-[18px]">
             {stage === 'idle' && (
               <span>
-                {!mqttStatus.credentialsConfigured
-                  ? 'サーバー側Secrets（MQTT_USERNAME / MQTT_PASSWORD）が未設定です。'
-                  : booth.emergencyStopped
-                    ? '緊急停止中のためプレイ不可'
-                    : booth.status !== 'active'
-                      ? '現在停止中 / メンテナンス中'
-                      : isBlockedByOtherTabOrDevice
-                        ? '別端末または別タブで予約・プレイ中のため同時操作できません'
-                        : isOccupiedByOther
-                          ? `${booth.currentPlayerName || '他のプレイヤー'} がプレイ中`
-                          : isQueueAheadOfMe
-                            ? '次の順番の方を案内中（予約優先）'
-                            : myQueueIndex === 0 && canOperate
-                              ? '順番が来ました！PLAYを押して開始してください。'
-                              : !isVideoLive
-                                ? 'カメラ映像が停止または未接続のため操作できません。'
-                                : isEspOnline
-                                  ? 'ESP32 ONLINE・映像接続済み。プレイを開始できます。'
-                                  : 'ESP32がOFFLINEのため操作できません。'}
+                {booth.emergencyStopped
+                  ? '現在一時停止中です'
+                  : booth.status !== 'active'
+                    ? '現在メンテナンス中です'
+                    : isBlockedByOtherTabOrDevice
+                      ? '別端末または別タブで利用中です'
+                      : isOccupiedByOther
+                        ? `${booth.currentPlayerName || '他のプレイヤー'} がプレイ中`
+                        : isQueueAheadOfMe
+                          ? '次の順番の方を案内中（予約優先）'
+                          : myQueueIndex === 0 && canOperate
+                            ? '順番が来ました！PLAYを押してください。'
+                            : canOperate
+                              ? 'PLAYを押してスタート！'
+                              : 'ただいま準備中です'}
               </span>
             )}
-            {stage === 'right' && <span className="text-violet-300">1/2：→ボタン長押しで RIGHT_ON、離すと RIGHT_OFF</span>}
-            {stage === 'depth' && <span className="text-violet-300">2/2：↑ボタン長押しで BACK_ON、離すと自動下降（8秒後に終了）</span>}
-            {stage === 'dropping' && <span className="text-amber-300">下降中：あと {timeLeftSec} 秒で自動終了・次の人へ交代します</span>}
+            {stage === 'right' && <span className="text-violet-300">1/2：→ボタンを長押しして離すと次へ進みます</span>}
+            {stage === 'depth' && <span className="text-violet-300">2/2：↑ボタンを長押しして離すと自動で下降します</span>}
+            {stage === 'dropping' && <span className="text-amber-300">下降中：あと {timeLeftSec} 秒で終了します</span>}
             {stage === 'locked' && (
               <span className="inline-flex items-center gap-1 text-zinc-300">
                 <Lock className="w-3.5 h-3.5" />
-                下降信号受信済み・あと {timeLeftSec} 秒で終了します
+                まもなく終了します（あと {timeLeftSec} 秒）
               </span>
             )}
           </div>
@@ -1249,7 +1178,7 @@ export function PlayView() {
                   }`}
                 >
                   <ArrowRight className="w-10 h-10 stroke-[2.5]" />
-                  <span className="text-[10px] font-bold mt-0.5">CH1 右</span>
+                  <span className="text-[10px] font-bold mt-0.5">右</span>
                 </button>
 
                 {/* ↑ Button: BACK_ON / BACK_OFF */}
@@ -1270,7 +1199,7 @@ export function PlayView() {
                   }`}
                 >
                   <ArrowUp className="w-10 h-10 stroke-[2.5]" />
-                  <span className="text-[10px] font-bold mt-0.5">CH2 奥</span>
+                  <span className="text-[10px] font-bold mt-0.5">奥</span>
                 </button>
               </div>
 
@@ -1281,7 +1210,7 @@ export function PlayView() {
                   className="min-h-[40px] px-4 py-2 rounded-xl bg-red-600/20 hover:bg-red-600/30 border border-red-500/40 text-red-200 text-xs font-semibold inline-flex items-center gap-1.5"
                 >
                   <OctagonAlert className="w-4 h-4" />
-                  緊急停止（STOP）
+                  緊急停止
                 </button>
                 {(stage === 'dropping' || stage === 'locked') && (
                   <button
@@ -1295,19 +1224,11 @@ export function PlayView() {
               </div>
             </div>
           )}
-
-          {/* Compact honest status line */}
-          <div className="border-t border-white/10 pt-3 flex items-center justify-between gap-2 text-[11px] text-zinc-400">
-            <span className="font-mono truncate">
-              最終送信: {mqttStatus.lastCommandSent || 'なし'}
-            </span>
-            <span className="font-mono tabular-nums shrink-0">上限 10.0s</span>
-          </div>
         </div>
       </div>
 
-      {/* Server-side MQTT Status Modal (NO credentials in browser!) */}
-      {showMqttModal && (
+      {/* Admin-only connection status modal */}
+      {isAdmin && showMqttModal && (
         <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
           <div className="w-full max-w-md bg-[#23232b] border border-white/10 rounded-2xl p-5 space-y-4">
             <div className="flex items-center justify-between">
@@ -1369,7 +1290,7 @@ export function PlayView() {
         <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
           <div className="w-full max-w-md bg-[#23232b] border border-white/10 rounded-2xl p-5 space-y-4">
             <div className="flex items-center justify-between">
-              <h2 className="text-base font-bold text-white">操作手順（シミュレーション仕様）</h2>
+              <h2 className="text-base font-bold text-white">遊び方</h2>
               <button
                 type="button"
                 onClick={() => setShowRuleModal(false)}
@@ -1379,12 +1300,12 @@ export function PlayView() {
               </button>
             </div>
             <ol className="space-y-2 text-xs text-zinc-300 leading-relaxed list-decimal list-inside">
-              <li>「PLAY」を押すと <code>START</code> を送信し、サーバーから100ms間隔で <code>HEARTBEAT</code> を送信します。</li>
-              <li><code>→</code> ボタンを長押しで <code>RIGHT_ON</code>、離すと <code>RIGHT_OFF</code>（最大10秒）。</li>
-              <li><code>↑</code> ボタンを長押しで <code>BACK_ON</code>、離すと <code>BACK_OFF</code>（最大10秒）。</li>
-              <li><code>BACK_OFF</code> 後は自動で下降処理され、下降開始から8秒経過すると自動で <code>STOP</code> を送信して終了し、次の予約者へ交代します（続けて遊ぶ場合は再度予約できます）。</li>
-              <li>同一ユーザーによる別端末・別タブ・別筐体での同時予約および同時プレイは禁止されています。</li>
-              <li>通信切断・ブラウザ停止時は即座に <code>HEARTBEAT</code> を停止し、再接続しても自動再開しません。</li>
+              <li>「PLAY」を押してスタートします。</li>
+              <li>「→」ボタンを長押しして右へ移動し、離すと位置が決まります（最大10秒）。</li>
+              <li>「↑」ボタンを長押しして奥へ移動し、離すと自動でアームが下降します（最大10秒）。</li>
+              <li>下降開始から8秒経過すると自動で終了し、次の予約者へ交代します（続けて遊ぶ場合は再度予約できます）。</li>
+              <li>同じアカウントで複数端末・複数タブ・複数ブースを同時に予約・プレイすることはできません。</li>
+              <li>映像や通信が途切れた場合は、安全のため自動で停止します。</li>
             </ol>
             {booth.playRule && (
               <div className="border-t border-white/10 pt-3 text-xs text-zinc-300 whitespace-pre-wrap">

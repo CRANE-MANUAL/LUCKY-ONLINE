@@ -36,6 +36,7 @@ import {
   OperationType,
   sanitizeId,
 } from '../lib/firebase';
+import { createHistoryExpiresAt } from '../lib/historyCleanup';
 import {
   INITIAL_SERVER_MQTT_STATUS,
   ServerMqttBridge,
@@ -59,6 +60,10 @@ export function AdminView() {
 
   const [tab, setTab] = useState<AdminTab>('booths');
   const [users, setUsers] = useState<UserProfile[]>([]);
+  const [userSearch, setUserSearch] = useState('');
+  const [usersError, setUsersError] = useState('');
+  const [broadcasterIds, setBroadcasterIds] = useState<Set<string>>(new Set());
+  const [togglingBroadcasterUid, setTogglingBroadcasterUid] = useState<string | null>(null);
   const [priceEditBooth, setPriceEditBooth] = useState<Booth | null>(null);
   const [priceEditValue, setPriceEditValue] = useState<number>(100);
 
@@ -127,10 +132,26 @@ export function AdminView() {
     const unsub = onSnapshot(
       query(collection(db, 'users'), limit(100)),
       (snap) => {
-        setUsers(snap.docs.map((d) => d.data() as UserProfile));
+        setUsers(snap.docs.map((d) => ({ ...(d.data() as UserProfile), uid: d.id })));
+        setUsersError('');
       },
       (err) => {
         console.warn('Admin users listener error:', err.message);
+        setUsersError(`ユーザー一覧を読み込めませんでした: ${err.message}`);
+      }
+    );
+    return unsub;
+  }, [isAdmin]);
+
+  useEffect(() => {
+    if (!isAdmin) return;
+    const unsub = onSnapshot(
+      query(collection(db, 'broadcasters'), limit(200)),
+      (snap) => {
+        setBroadcasterIds(new Set(snap.docs.map((d) => d.id)));
+      },
+      (err) => {
+        console.warn('Admin broadcasters listener error:', err.message);
       }
     );
     return unsub;
@@ -326,11 +347,36 @@ export function AdminView() {
           orderCode: generateOrderCode('ADM'),
           createdByUid: firebaseUser.uid,
           createdAt: serverTimestamp(),
+          expiresAt: createHistoryExpiresAt(),
         });
       });
       showToast(`${delta >= 0 ? '+' : ''}${delta} CP を反映しました。`, 'success');
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, `users/${grantUid}`);
+    }
+  };
+
+  // Grant / revoke camera broadcaster permission
+  const handleToggleBroadcaster = async (u: UserProfile) => {
+    const currentlyGranted = broadcasterIds.has(u.uid);
+    setTogglingBroadcasterUid(u.uid);
+    try {
+      const ref = doc(db, 'broadcasters', u.uid);
+      if (currentlyGranted) {
+        await deleteDoc(ref);
+        showToast(`${u.displayName} の配信アカウント権限を解除しました。`, 'info');
+      } else {
+        await setDoc(ref, {
+          uid: u.uid,
+          email: (u.email || '').slice(0, 200),
+          addedAt: serverTimestamp(),
+        });
+        showToast(`${u.displayName} に配信アカウント権限を付与しました。`, 'success');
+      }
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, `broadcasters/${u.uid}`);
+    } finally {
+      setTogglingBroadcasterUid(null);
     }
   };
 
@@ -383,7 +429,7 @@ export function AdminView() {
   const tabs: { id: AdminTab; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
     { id: 'booths', label: 'ブース管理', icon: Gamepad2 },
     { id: 'prizes', label: '景品登録', icon: Package },
-    { id: 'users', label: 'コイン付与', icon: Coins },
+    { id: 'users', label: 'ユーザー一覧', icon: Users },
     { id: 'notices', label: 'お知らせ', icon: Megaphone },
     { id: 'relay', label: 'リレーテスト', icon: Zap },
     { id: 'settings', label: '全体設定', icon: Settings },
@@ -723,7 +769,7 @@ export function AdminView() {
       {/* Users & Coin Grant Tab */}
       {tab === 'users' && (
         <div className="grid grid-cols-1 lg:grid-cols-[360px_minmax(0,1fr)] gap-5">
-          <form onSubmit={handleGrantCoins} className="bg-[#23232b] border border-white/10 rounded-2xl p-4 space-y-3 text-xs h-fit">
+          <form onSubmit={handleGrantCoins} className="order-2 lg:order-1 bg-[#23232b] border border-white/10 rounded-2xl p-4 space-y-3 text-xs h-fit">
             <h2 className="text-sm font-bold text-white flex items-center gap-1.5">
               <Coins className="w-4 h-4 text-violet-400" />
               ユーザーへのコイン付与・調整
@@ -780,22 +826,85 @@ export function AdminView() {
             </button>
           </form>
 
-          <div className="space-y-2.5">
-            {users.map((u) => (
-              <div key={u.uid} className="bg-[#23232b] border border-white/10 rounded-xl p-3.5 flex items-center justify-between gap-3 text-xs">
-                <div>
-                  <p className="font-bold text-white flex items-center gap-2">
-                    <Users className="w-3.5 h-3.5 text-violet-400" />
-                    {u.displayName} <span className="font-mono text-zinc-500">{u.shortId}</span>
-                  </p>
-                  <p className="text-zinc-400">{u.email}</p>
-                </div>
-                <div className="text-right tabular-nums">
-                  <p className="font-mono font-bold text-violet-300">{u.coins} CP</p>
-                  <p className="text-[10px] text-zinc-500">有償:{u.paidCoins} / 無償:{u.freeCoins}</p>
-                </div>
+          <div className="order-1 lg:order-2 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-sm font-bold text-white flex items-center gap-1.5">
+                <Users className="w-4 h-4 text-violet-400" />
+                ユーザー一覧（{users.length}人）
+              </h2>
+              <input
+                type="search"
+                value={userSearch}
+                onChange={(e) => setUserSearch(e.target.value)}
+                placeholder="名前・メールで検索"
+                className="min-h-[36px] px-3 rounded-lg bg-[#23232b] border border-white/10 text-xs text-white placeholder:text-zinc-500 focus:outline-none focus:border-violet-500"
+              />
+            </div>
+
+            {usersError && (
+              <p className="text-xs text-red-300 bg-red-500/10 border border-red-500/30 rounded-xl p-3">
+                {usersError}
+              </p>
+            )}
+
+            {users.length === 0 && !usersError ? (
+              <div className="bg-[#23232b] border border-white/10 rounded-xl p-6 text-center text-xs text-zinc-400">
+                登録されているユーザーはまだいません。
               </div>
-            ))}
+            ) : (
+              <div className="space-y-2.5">
+                {users
+                  .filter((u) => {
+                    const kw = userSearch.trim().toLowerCase();
+                    if (!kw) return true;
+                    return (
+                      (u.displayName || '').toLowerCase().includes(kw) ||
+                      (u.email || '').toLowerCase().includes(kw) ||
+                      (u.shortId || '').toLowerCase().includes(kw)
+                    );
+                  })
+                  .map((u) => {
+                    const hasBroadcaster = broadcasterIds.has(u.uid);
+                    return (
+                      <div key={u.uid} className="bg-[#23232b] border border-white/10 rounded-xl p-3.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+                        <div className="min-w-0 flex-1">
+                          <p className="font-bold text-white flex flex-wrap items-center gap-2">
+                            <Users className="w-3.5 h-3.5 text-violet-400 shrink-0" />
+                            <span className="truncate">{u.displayName}</span>
+                            <span className="font-mono text-zinc-500">{u.shortId}</span>
+                            {hasBroadcaster && (
+                              <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-300">
+                                <Video className="w-3 h-3" />
+                                配信権限あり
+                              </span>
+                            )}
+                          </p>
+                          <p className="text-zinc-400 truncate">{u.email}</p>
+                        </div>
+                        <div className="flex items-center gap-3 shrink-0">
+                          <button
+                            type="button"
+                            disabled={togglingBroadcasterUid === u.uid}
+                            onClick={() => handleToggleBroadcaster(u)}
+                            className={`min-h-[36px] px-3 rounded-lg text-[11px] font-semibold inline-flex items-center gap-1.5 transition-colors disabled:opacity-50 whitespace-nowrap ${
+                              hasBroadcaster
+                                ? 'bg-emerald-500/15 hover:bg-red-500/20 text-emerald-300 hover:text-red-300 border border-emerald-500/30 hover:border-red-500/30'
+                                : 'bg-[#2f2f3b] hover:bg-violet-600 text-zinc-200 hover:text-white border border-white/10'
+                            }`}
+                          >
+                            <Video className="w-3.5 h-3.5" />
+                            {hasBroadcaster ? '配信権限を解除' : '配信権限を付与'}
+                          </button>
+                          <div className="text-right tabular-nums">
+                            <p className="font-mono font-bold text-violet-300">{u.coins} CP</p>
+                            <p className="text-[10px] text-zinc-500">有償:{u.paidCoins} / 無償:{u.freeCoins}</p>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+              </div>
+            )}
           </div>
         </div>
       )}

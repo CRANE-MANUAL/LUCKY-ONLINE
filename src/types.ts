@@ -99,6 +99,7 @@ export interface PlayHistory {
   depthMoveMs: number;
   startedAt?: Timestamp;
   endedAt?: Timestamp | null;
+  expiresAt?: Timestamp;
 }
 
 export interface CoinHistory {
@@ -112,6 +113,7 @@ export interface CoinHistory {
   boothId?: string;
   createdByUid: string;
   createdAt?: Timestamp;
+  expiresAt?: Timestamp;
 }
 
 export interface Notice {

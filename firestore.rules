@@ -43,6 +43,12 @@ service cloud.firestore {
       );
     }
 
+    function isBroadcaster() {
+      return isAdmin() || (
+        isVerified() && exists(/databases/$(database)/documents/broadcasters/$(request.auth.uid))
+      );
+    }
+
     function isValidOptionalString(data, field, maxLen) {
       return !(field in data) || data[field] == null || (data[field] is string && data[field].size() <= maxLen);
     }
@@ -147,7 +153,7 @@ service cloud.firestore {
 
     function isValidPlayHistory(data, historyId) {
       return data.keys().hasAll(['id', 'uid', 'boothId', 'boothName', 'costCoins', 'result', 'sessionId', 'rightMoveMs', 'depthMoveMs', 'startedAt'])
-        && data.keys().hasOnly(['id', 'uid', 'boothId', 'boothCode', 'boothName', 'prizeName', 'costCoins', 'result', 'sessionId', 'latencyMs', 'rightMoveMs', 'depthMoveMs', 'startedAt', 'endedAt'])
+        && data.keys().hasOnly(['id', 'uid', 'boothId', 'boothCode', 'boothName', 'prizeName', 'costCoins', 'result', 'sessionId', 'latencyMs', 'rightMoveMs', 'depthMoveMs', 'startedAt', 'endedAt', 'expiresAt'])
         && data.id is string && data.id == historyId && isValidId(data.id)
         && data.uid is string && isValidId(data.uid)
         && data.boothId is string && data.boothId.size() >= 1 && data.boothId.size() <= 64
@@ -161,12 +167,13 @@ service cloud.firestore {
         && data.rightMoveMs is number && data.rightMoveMs >= 0
         && data.depthMoveMs is number && data.depthMoveMs >= 0
         && data.startedAt is timestamp
-        && (!( 'endedAt' in data) || data.endedAt == null || data.endedAt is timestamp);
+        && (!('endedAt' in data) || data.endedAt == null || data.endedAt is timestamp)
+        && (!('expiresAt' in data) || data.expiresAt == null || data.expiresAt is timestamp);
     }
 
     function isValidCoinHistory(data, txId) {
       return data.keys().hasAll(['id', 'uid', 'type', 'amount', 'balanceAfter', 'reason', 'orderCode', 'createdByUid', 'createdAt'])
-        && data.keys().hasOnly(['id', 'uid', 'type', 'amount', 'balanceAfter', 'reason', 'orderCode', 'boothId', 'createdByUid', 'createdAt'])
+        && data.keys().hasOnly(['id', 'uid', 'type', 'amount', 'balanceAfter', 'reason', 'orderCode', 'boothId', 'createdByUid', 'createdAt', 'expiresAt'])
         && data.id is string && data.id == txId && isValidId(data.id)
         && data.uid is string && isValidId(data.uid)
         && data.type in ['consume', 'grant', 'refund', 'adjust']
@@ -176,7 +183,12 @@ service cloud.firestore {
         && data.orderCode is string && data.orderCode.size() >= 1 && data.orderCode.size() <= 64
         && isValidOptionalString(data, 'boothId', 64)
         && data.createdByUid is string && isValidId(data.createdByUid)
-        && data.createdAt is timestamp;
+        && data.createdAt is timestamp
+        && (!('expiresAt' in data) || data.expiresAt == null || data.expiresAt is timestamp);
+    }
+
+    function isHistoryExpired(data, tsField) {
+      return (tsField in data) && data[tsField] is timestamp && data[tsField].toMillis() + 1800000 <= request.time.toMillis();
     }
 
     function isValidNotice(data, noticeId) {
@@ -215,6 +227,15 @@ service cloud.firestore {
 
     // ---------- /admins ----------
     match /admins/{uid} {
+      allow get: if isValidId(uid) && (isOwner(uid) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isValidId(uid) && isAdmin() && isValidAdminMember(incoming(), uid) && incoming().addedAt == request.time;
+      allow update: if false;
+      allow delete: if isValidId(uid) && isAdmin();
+    }
+
+    // ---------- /broadcasters ----------
+    match /broadcasters/{uid} {
       allow get: if isValidId(uid) && (isOwner(uid) || isAdmin());
       allow list: if isAdmin();
       allow create: if isValidId(uid) && isAdmin() && isValidAdminMember(incoming(), uid) && incoming().addedAt == request.time;
@@ -305,6 +326,11 @@ service cloud.firestore {
             && incoming().diff(existing()).affectedKeys().hasOnly(['queueCount', 'updatedAt'])
             && (incoming().queueCount == existing().queueCount + 1 || incoming().queueCount == existing().queueCount - 1)
           )
+          || (
+            // Broadcaster updating camera online heartbeat only
+            isBroadcaster()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['cameraOnline', 'cameraLastSeenAt', 'updatedAt'])
+          )
         );
 
       allow delete: if isValidId(boothId) && isAdmin();
@@ -371,7 +397,7 @@ service cloud.firestore {
             && incoming().diff(existing()).affectedKeys().hasOnly(['result', 'latencyMs', 'rightMoveMs', 'depthMoveMs', 'endedAt'])
           )
         );
-      allow delete: if isValidId(historyId) && isAdmin();
+      allow delete: if isValidId(historyId) && (isAdmin() || (isSignedIn() && existing().uid == request.auth.uid && isHistoryExpired(existing(), 'startedAt')));
     }
 
     // ---------- /coinHistory ----------
@@ -391,7 +417,7 @@ service cloud.firestore {
           )
         );
       allow update: if false;
-      allow delete: if false;
+      allow delete: if isValidId(txId) && (isAdmin() || (isSignedIn() && existing().uid == request.auth.uid && isHistoryExpired(existing(), 'createdAt')));
     }
 
     // ---------- /notices ----------

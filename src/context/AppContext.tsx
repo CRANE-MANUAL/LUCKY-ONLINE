@@ -22,6 +22,7 @@ import {
   OperationType,
   testFirestoreConnection,
 } from '../lib/firebase';
+import { cleanupExpiredHistory } from '../lib/historyCleanup';
 import {
   Booth,
   GlobalSettings,
@@ -43,6 +44,7 @@ interface AppContextValue {
   firebaseUser: User | null;
   profile: UserProfile | null;
   isAdmin: boolean;
+  isBroadcaster: boolean;
   dbConnected: boolean;
   booths: Booth[];
   boothsLoading: boolean;
@@ -76,6 +78,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [isAdmin, setIsAdmin] = useState(false);
+  const [isBroadcasterDoc, setIsBroadcasterDoc] = useState(false);
   const [dbConnected, setDbConnected] = useState(false);
 
   const [booths, setBooths] = useState<Booth[]>([]);
@@ -138,6 +141,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       if (!user) {
         setProfile(null);
         setIsAdmin(false);
+        setIsBroadcasterDoc(false);
         setAuthReady(true);
         return;
       }
@@ -158,6 +162,20 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     });
     return unsub;
   }, []);
+
+  // Live listener for broadcaster role on the signed-in user
+  useEffect(() => {
+    if (!authReady || !firebaseUser) {
+      setIsBroadcasterDoc(false);
+      return;
+    }
+    const unsub = onSnapshot(
+      doc(db, 'broadcasters', firebaseUser.uid),
+      (snap) => setIsBroadcasterDoc(snap.exists()),
+      () => setIsBroadcasterDoc(false)
+    );
+    return unsub;
+  }, [authReady, firebaseUser?.uid]);
 
   // Sync / ensure signed-in user profile in Firestore
   useEffect(() => {
@@ -204,6 +222,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     );
     return unsub;
   }, [authReady, firebaseUser]);
+
+  // Periodically auto-delete playHistory & coinHistory records older than 30 minutes
+  useEffect(() => {
+    if (!authReady || !firebaseUser) return;
+    const run = () => {
+      cleanupExpiredHistory(firebaseUser.uid, isAdmin).catch(() => {});
+    };
+    run();
+    const timer = window.setInterval(run, 60_000);
+    return () => window.clearInterval(timer);
+  }, [authReady, firebaseUser?.uid, isAdmin]);
 
   // Live listener for database-backed booths (NO hardcoded fallback!)
   useEffect(() => {
@@ -316,6 +345,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         firebaseUser,
         profile,
         isAdmin,
+        isBroadcaster: isAdmin || isBroadcasterDoc,
         dbConnected,
         booths,
         boothsLoading,

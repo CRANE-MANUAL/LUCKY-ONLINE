@@ -568,6 +568,18 @@ async function checkIsAdmin(decoded: DecodedIdToken, idToken: string): Promise<b
   return doc !== null;
 }
 
+async function checkIsBroadcaster(decoded: DecodedIdToken, idToken: string): Promise<{ allowed: boolean; isAdmin: boolean }> {
+  const isAdminUser = await checkIsAdmin(decoded, idToken);
+  if (isAdminUser) {
+    return { allowed: true, isAdmin: true };
+  }
+  if (decoded.email_verified !== true) {
+    return { allowed: false, isAdmin: false };
+  }
+  const doc = await fetchFirestoreDoc(`broadcasters/${encodeURIComponent(decoded.uid)}`, idToken);
+  return { allowed: doc !== null, isAdmin: false };
+}
+
 async function verifyBoothPlayPermission(
   boothId: string,
   decoded: DecodedIdToken,
@@ -987,9 +999,9 @@ async function startServer() {
     }
 
     if (role === 'publisher') {
-      const isAdminUser = await checkIsAdmin(authResult.decoded, authResult.idToken);
-      if (!isAdminUser) {
-        res.status(403).json({ error: 'カメラ配信権限は管理者のみ許可されています。' });
+      const pubAuth = await checkIsBroadcaster(authResult.decoded, authResult.idToken);
+      if (!pubAuth.allowed) {
+        res.status(403).json({ error: 'カメラ配信権限がありません。' });
         return;
       }
     }
@@ -1153,8 +1165,8 @@ async function startServer() {
     }
 
     if (role === 'publisher') {
-      const isAdminUser = await checkIsAdmin(authResult.decoded, authResult.idToken);
-      if (!isAdminUser) {
+      const pubAuth = await checkIsBroadcaster(authResult.decoded, authResult.idToken);
+      if (!pubAuth.allowed) {
         res.status(403).json({ error: 'カメラ配信権限がありません。' });
         return;
       }
@@ -1248,9 +1260,9 @@ async function startServer() {
       res.status(401).json({ error: 'ログインが必要です。' });
       return;
     }
-    const isAdminUser = await checkIsAdmin(authResult.decoded, authResult.idToken);
-    if (!isAdminUser) {
-      res.status(403).json({ error: 'カメラ配信停止は管理者のみ許可されています。' });
+    const pubAuth = await checkIsBroadcaster(authResult.decoded, authResult.idToken);
+    if (!pubAuth.allowed) {
+      res.status(403).json({ error: 'カメラ配信停止の権限がありません。' });
       return;
     }
     const body = (req.body || {}) as { boothId?: unknown; clientKey?: unknown };
@@ -1262,6 +1274,10 @@ async function startServer() {
     }
     const room = webrtcRooms.get(boothId);
     if (room) {
+      if (!pubAuth.isAdmin && room.publisher && room.publisher.uid !== authResult.decoded.uid) {
+        res.status(403).json({ error: '他のユーザーの配信は停止できません。' });
+        return;
+      }
       teardownPublisher(
         room,
         'カメラ配信が停止されたため、安全のためSTOPを送信しプレイを中断しました。',

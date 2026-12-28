@@ -26,7 +26,7 @@ interface WakeLockSentinelLike {
 }
 
 export function CameraPublisherView() {
-  const { firebaseUser, isAdmin, booths, settings, navigate, showToast } = useApp();
+  const { firebaseUser, isAdmin, isBroadcaster, booths, settings, navigate, showToast } = useApp();
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const pubRef = useRef<WebRtcPublisherHandle | null>(null);
@@ -109,7 +109,7 @@ export function CameraPublisherView() {
     publishingRef.current = false;
     setStats({ status: 'disconnected', rttMs: null, fps: null, viewerCount: 0, cameraOnline: false });
 
-    if (targetBoothId && isAdmin) {
+    if (targetBoothId && isBroadcaster) {
       try {
         await updateDoc(doc(db, 'booths', targetBoothId), {
           cameraOnline: false,
@@ -120,7 +120,7 @@ export function CameraPublisherView() {
         // ignore cleanup error
       }
     }
-  }, [isAdmin, releaseWakeLock]);
+  }, [isBroadcaster, releaseWakeLock]);
 
   // Re-acquire Wake Lock when returning to foreground on Android
   useEffect(() => {
@@ -146,8 +146,8 @@ export function CameraPublisherView() {
       navigate('login');
       return;
     }
-    if (!isAdmin) {
-      showToast('カメラ配信は管理者アカウントのみ利用できます。', 'error');
+    if (!isBroadcaster) {
+      showToast('カメラ配信権限が付与されたアカウントのみ利用できます。', 'error');
       return;
     }
     if (!boothId) {
@@ -179,7 +179,7 @@ export function CameraPublisherView() {
 
       // Honest Firestore status sync for booth list cards
       const beat = async () => {
-        if (!isAdmin || !activeBoothIdRef.current) return;
+        if (!isBroadcaster || !activeBoothIdRef.current) return;
         try {
           await updateDoc(doc(db, 'booths', activeBoothIdRef.current), {
             cameraOnline: true,
@@ -234,8 +234,8 @@ export function CameraPublisherView() {
     }
   };
 
-  // Strict admin-only gate
-  if (!firebaseUser || !isAdmin) {
+  // Strict broadcaster / admin gate
+  if (!firebaseUser || !isBroadcaster) {
     return (
       <div className="min-h-screen bg-[#141418] text-white flex flex-col">
         <header className="h-14 bg-[#1e1d26] border-b border-white/10 px-4 flex items-center justify-between">
@@ -249,16 +249,16 @@ export function CameraPublisherView() {
           </button>
           <h1 className="text-sm font-bold flex items-center gap-1.5">
             <Camera className="w-4 h-4 text-violet-400" />
-            カメラ配信（管理者専用）
+            カメラ配信
           </h1>
           <span className="w-10" />
         </header>
         <main className="flex-1 flex flex-col items-center justify-center p-6 text-center space-y-4">
           <ShieldAlert className="w-12 h-12 text-amber-400" />
           <div className="space-y-1.5">
-            <p className="text-base font-bold text-white">管理者権限が必要です</p>
+            <p className="text-base font-bold text-white">配信アカウント権限が必要です</p>
             <p className="text-xs text-zinc-400 max-w-sm leading-relaxed">
-              カメラ映像の配信はサーバー側で認証された管理者アカウントのみ許可されています。
+              カメラ映像の配信は管理者または配信権限を付与されたアカウントのみ許可されています。
             </p>
           </div>
           <div className="flex gap-2.5">
@@ -322,7 +322,7 @@ export function CameraPublisherView() {
           type="button"
           onClick={() => {
             stopPublishing();
-            navigate('admin');
+            navigate(isAdmin ? 'admin' : 'mypage');
           }}
           className="inline-flex items-center gap-1 text-xs font-semibold text-zinc-300 hover:text-white min-h-[40px]"
         >
@@ -331,7 +331,7 @@ export function CameraPublisherView() {
         </button>
         <h1 className="text-sm font-bold flex items-center gap-1.5">
           <Camera className="w-4 h-4 text-violet-400" />
-          カメラ配信（管理者専用）
+          カメラ配信
         </h1>
         <span className={`text-[11px] font-semibold ${publishing ? 'text-emerald-400' : 'text-zinc-500'}`}>
           {publishing ? 'LIVE' : '停止中'}
@@ -355,7 +355,7 @@ export function CameraPublisherView() {
             autoPlay
             playsInline
             muted
-            className={`w-full h-full object-contain ${publishing ? 'block' : 'hidden'}`}
+            className={`w-full h-full object-cover ${publishing ? 'block' : 'hidden'}`}
           />
           {!publishing && (
             <div className="text-center text-zinc-500 space-y-2 p-4">

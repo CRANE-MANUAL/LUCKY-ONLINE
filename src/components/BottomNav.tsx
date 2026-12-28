@@ -5,7 +5,7 @@ import { RouteId } from '../types';
 
 const NAV_ITEMS: { id: RouteId; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
   { id: 'notices', label: 'お知らせ', icon: Bell },
-  { id: 'booths', label: '筐体一覧', icon: LayoutGrid },
+  { id: 'booths', label: '景品一覧', icon: LayoutGrid },
   { id: 'home', label: 'ホーム', icon: Gamepad2 },
   { id: 'mypage', label: 'マイページ', icon: User },
   { id: 'support', label: 'ヘルプ', icon: HelpCircle },

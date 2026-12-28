@@ -24,7 +24,7 @@ export function WinView() {
           )}
         </div>
         <p className="text-xs text-zinc-400 leading-relaxed">
-          実機の落下確認は管理者が映像および履歴をもとに行います。獲得確定・在庫反映は管理者画面から処理されます。
+          獲得確認のため、スタッフが映像とプレイ履歴を確認のうえ確定いたします。
         </p>
         <div className="flex flex-col sm:flex-row gap-2.5 pt-2">
           <button
