@@ -1,7 +1,8 @@
 import React, { useEffect } from 'react';
-import { Award, ChevronRight, Coins, Home, Sparkles, Trophy } from 'lucide-react';
+import { Award, ChevronRight, Coins, Home, Share2, Sparkles, Trophy } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { playGetSfx } from '../lib/sound';
+import { ADMAX_WIN_DEX_URL, AdMaxBanner } from './AdMaxBanner';
 
 export function WinView() {
   const { lastWinInfo, navigate } = useApp();
@@ -9,6 +10,17 @@ export function WinView() {
   useEffect(() => {
     playGetSfx();
   }, [lastWinInfo?.awardedAt]);
+
+  const prizeLabel = lastWinInfo?.prizeName || '景品';
+  const rewardText =
+    typeof lastWinInfo?.rewardPoints === 'number' && lastWinInfo.rewardPoints > 0
+      ? `（+${lastWinInfo.rewardPoints.toLocaleString()} LP獲得）`
+      : '';
+  const shareUrl = typeof window !== 'undefined' ? window.location.origin : '';
+  const shareText = `LUCKY ONLINEで「${prizeLabel}」を獲得しました！${rewardText}\n#LUCKYONLINE #オンラインクレーンゲーム`;
+  const xShareHref = `https://twitter.com/intent/tweet?text=${encodeURIComponent(shareText)}${
+    shareUrl ? `&url=${encodeURIComponent(shareUrl)}` : ''
+  }`;
 
   return (
     <div className="max-w-lg mx-auto py-8 px-4 space-y-6 text-center">
@@ -54,6 +66,15 @@ export function WinView() {
         </div>
 
         <div className="relative space-y-2.5 pt-2">
+          <a
+            href={xShareHref}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="w-full min-h-[48px] px-4 py-3 rounded-xl bg-black hover:bg-zinc-900 border border-white/25 text-white text-sm font-bold inline-flex items-center justify-center gap-2 transition-colors"
+          >
+            <Share2 className="w-4 h-4" />
+            Xでシェア
+          </a>
           <button
             type="button"
             onClick={() => navigate('home')}
@@ -83,6 +104,12 @@ export function WinView() {
           </div>
         </div>
       </div>
+
+      <AdMaxBanner
+        scriptUrl={ADMAX_WIN_DEX_URL}
+        compact
+        slotKey={`win_${lastWinInfo?.awardedAt || 'default'}`}
+      />
     </div>
   );
 }

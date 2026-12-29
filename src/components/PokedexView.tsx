@@ -3,6 +3,7 @@ import { BookOpen, ChevronLeft, Gift, Lock, Sparkles, X } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { RARITY_META } from '../lib/itemEffects';
 import { CharacterDefinition } from '../types';
+import { ADMAX_WIN_DEX_URL, AdMaxBanner } from './AdMaxBanner';
 
 export function PokedexView() {
   const { firebaseUser, guestState, characters, pokedex, navigate } = useApp();
@@ -89,83 +90,101 @@ export function PokedexView() {
           </p>
         </div>
       ) : (
-        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3.5">
-          {characters.map((ch, idx) => {
-            const obtainCount = ownedMap.get(ch.id) || 0;
-            const unlocked = obtainCount > 0;
-            const prevChar = idx > 0 ? characters[idx - 1] : null;
-            const canChallenge = idx === 0 || (prevChar !== null && ownedMap.has(prevChar.id));
-            const rMeta = RARITY_META[ch.rarity || 'common'];
+        <div className="space-y-4">
+          {Array.from({ length: Math.ceil(characters.length / 6) }, (_, chunkIdx) => {
+            const start = chunkIdx * 6;
+            const slice = characters.slice(start, start + 6);
             return (
-              <button
-                key={ch.id}
-                type="button"
-                onClick={() => {
-                  if (unlocked) setSelectedChar({ char: ch, obtainCount });
-                }}
-                disabled={!unlocked}
-                className={`text-left bg-[#23232b] border rounded-2xl p-3 space-y-2.5 transition-all ${
-                  unlocked
-                    ? `${rMeta.borderClass} hover:bg-[#2a2a34] cursor-pointer`
-                    : canChallenge
-                      ? 'border-violet-400/40 opacity-90 cursor-default'
-                      : 'border-white/5 opacity-70 cursor-default'
-                }`}
-              >
-                <div
-                  className={`aspect-square rounded-xl border border-white/10 overflow-hidden relative flex items-center justify-center ${
-                    !unlocked && !canChallenge ? 'bg-black' : 'bg-[#16151d]'
-                  }`}
-                >
-                  {!unlocked && !canChallenge ? (
-                    <div className="w-full h-full bg-black flex items-center justify-center">
-                      <Lock className="w-7 h-7 text-zinc-600" />
-                    </div>
-                  ) : ch.imageUrl ? (
-                    <img
-                      src={ch.imageUrl}
-                      alt={unlocked ? ch.name : '未獲得'}
-                      className={`w-full h-full object-cover ${
-                        unlocked ? '' : 'brightness-0'
-                      }`}
-                    />
-                  ) : unlocked ? (
-                    <Sparkles className="w-8 h-8 text-amber-300" />
-                  ) : (
-                    <Lock className="w-7 h-7 text-zinc-600" />
-                  )}
-                  <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded bg-black/70 text-[10px] font-mono text-zinc-300 tabular-nums">
-                    No.{String(idx + 1).padStart(3, '0')}
-                  </span>
-                  {unlocked && (
-                    <span className="absolute bottom-1.5 right-1.5 px-1.5 py-0.5 rounded bg-black/75 text-[10px] font-mono font-bold text-amber-300 tabular-nums">
-                      ×{obtainCount}
-                    </span>
-                  )}
-                  {!unlocked && canChallenge && (
-                    <span className="absolute bottom-1.5 right-1.5 px-1.5 py-0.5 rounded bg-violet-600/90 text-[9px] font-bold text-white">
-                      挑戦可
-                    </span>
-                  )}
+              <React.Fragment key={`dex_chunk_${chunkIdx}`}>
+                <div className="grid grid-cols-3 gap-2 sm:gap-3.5">
+                  {slice.map((ch, localIdx) => {
+                    const idx = start + localIdx;
+                    const obtainCount = ownedMap.get(ch.id) || 0;
+                    const unlocked = obtainCount > 0;
+                    const prevChar = idx > 0 ? characters[idx - 1] : null;
+                    const canChallenge = idx === 0 || (prevChar !== null && ownedMap.has(prevChar.id));
+                    const rMeta = RARITY_META[ch.rarity || 'common'];
+                    return (
+                      <button
+                        key={ch.id}
+                        type="button"
+                        onClick={() => {
+                          if (unlocked) setSelectedChar({ char: ch, obtainCount });
+                        }}
+                        disabled={!unlocked}
+                        className={`text-left bg-[#23232b] border rounded-2xl p-2 sm:p-3 space-y-2 transition-all ${
+                          unlocked
+                            ? `${rMeta.borderClass} hover:bg-[#2a2a34] cursor-pointer`
+                            : canChallenge
+                              ? 'border-violet-400/40 opacity-90 cursor-default'
+                              : 'border-white/5 opacity-70 cursor-default'
+                        }`}
+                      >
+                        <div
+                          className={`aspect-square rounded-xl border border-white/10 overflow-hidden relative flex items-center justify-center ${
+                            !unlocked && !canChallenge ? 'bg-black' : 'bg-[#16151d]'
+                          }`}
+                        >
+                          {!unlocked && !canChallenge ? (
+                            <div className="w-full h-full bg-black flex items-center justify-center">
+                              <Lock className="w-6 h-6 sm:w-7 sm:h-7 text-zinc-600" />
+                            </div>
+                          ) : ch.imageUrl ? (
+                            <img
+                              src={ch.imageUrl}
+                              alt={unlocked ? ch.name : '未獲得'}
+                              className={`w-full h-full object-cover ${
+                                unlocked ? '' : 'brightness-0'
+                              }`}
+                            />
+                          ) : unlocked ? (
+                            <Sparkles className="w-7 h-7 sm:w-8 sm:h-8 text-amber-300" />
+                          ) : (
+                            <Lock className="w-6 h-6 sm:w-7 sm:h-7 text-zinc-600" />
+                          )}
+                          <span className="absolute top-1 left-1 px-1 py-0.5 rounded bg-black/75 text-[9px] sm:text-[10px] font-mono text-zinc-300 tabular-nums leading-none">
+                            No.{String(idx + 1).padStart(3, '0')}
+                          </span>
+                          {unlocked && (
+                            <span className="absolute bottom-1 right-1 px-1 py-0.5 rounded bg-black/75 text-[9px] sm:text-[10px] font-mono font-bold text-amber-300 tabular-nums leading-none">
+                              ×{obtainCount}
+                            </span>
+                          )}
+                          {!unlocked && canChallenge && (
+                            <span className="absolute bottom-1 right-1 px-1.5 py-0.5 rounded bg-violet-600/90 text-[8px] sm:text-[9px] font-bold text-white leading-none">
+                              挑戦可
+                            </span>
+                          )}
+                        </div>
+                        <div className="space-y-1">
+                          <div className="flex items-center gap-1 min-w-0">
+                            <span className={`px-1 py-0.5 rounded border text-[8px] sm:text-[9px] font-bold shrink-0 leading-none ${unlocked ? rMeta.badgeClass : 'bg-zinc-800 text-zinc-500 border-zinc-700'}`}>
+                              {rMeta.shortLabel}
+                            </span>
+                            <span className="text-[11px] sm:text-xs font-bold text-white truncate">
+                              {unlocked ? ch.name : '???'}
+                            </span>
+                          </div>
+                          <p className={`text-[9px] sm:text-[10px] truncate ${!unlocked && canChallenge ? 'text-violet-300 font-semibold' : 'text-zinc-400'}`}>
+                            {unlocked
+                              ? ch.series || 'シリーズ未設定'
+                              : canChallenge
+                                ? 'アンロック済み'
+                                : `No.${String(idx).padStart(3, '0')}獲得で解放`}
+                          </p>
+                        </div>
+                      </button>
+                    );
+                  })}
                 </div>
-                <div className="space-y-1">
-                  <div className="flex items-center gap-1.5">
-                    <span className={`px-1.5 py-0.5 rounded border text-[9px] font-bold ${unlocked ? rMeta.badgeClass : 'bg-zinc-800 text-zinc-500 border-zinc-700'}`}>
-                      {rMeta.shortLabel}
-                    </span>
-                    <span className="text-xs font-bold text-white truncate">
-                      {unlocked ? ch.name : '???'}
-                    </span>
-                  </div>
-                  <p className={`text-[10px] truncate ${!unlocked && canChallenge ? 'text-violet-300 font-semibold' : 'text-zinc-400'}`}>
-                    {unlocked
-                      ? ch.series || 'シリーズ未設定'
-                      : canChallenge
-                        ? 'アンロック済み（獲得可能）'
-                        : `No.${String(idx).padStart(3, '0')}獲得で解放`}
-                  </p>
-                </div>
-              </button>
+                {slice.length === 6 && (
+                  <AdMaxBanner
+                    scriptUrl={ADMAX_WIN_DEX_URL}
+                    compact
+                    slotKey={`pokedex_chunk_${chunkIdx}`}
+                  />
+                )}
+              </React.Fragment>
             );
           })}
         </div>

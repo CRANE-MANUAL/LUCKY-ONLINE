@@ -1,8 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react';
 
-const ADMAX_SCRIPT_URL = 'https://adm.shinobi.jp/s/151e7e1d3b52e26a91fa6e89893cc234';
+export const ADMAX_GLOBAL_URL = 'https://adm.shinobi.jp/s/151e7e1d3b52e26a91fa6e89893cc234';
+export const ADMAX_WIN_DEX_URL = 'https://adm.shinobi.jp/s/ec7568e7d8284d2a8375e883c60a9841';
 
-const ADMAX_SRCDOC = `<!doctype html>
+function buildAdMaxSrcDoc(scriptUrl: string): string {
+  return `<!doctype html>
 <html lang="ja">
   <head>
     <meta charset="UTF-8" />
@@ -26,12 +28,17 @@ const ADMAX_SRCDOC = `<!doctype html>
   </head>
   <body>
     <!-- admax -->
-    <script src="${ADMAX_SCRIPT_URL}"></script>
+    <script src="${scriptUrl}"></script>
     <!-- admax -->
   </body>
 </html>`;
+}
 
 interface AdMaxBannerProps {
+  /** Ninja AdMax script URL (defaults to the site-wide footer banner) */
+  scriptUrl?: string;
+  /** Compact inline styling for mid-content or card placements */
+  compact?: boolean;
   /** Extra bottom clearance so fixed mobile BottomNav never covers the ad */
   withBottomNavPadding?: boolean;
   /** Optional key to refresh the ad slot on route change */
@@ -39,13 +46,18 @@ interface AdMaxBannerProps {
 }
 
 /**
- * Isolated Ninja AdMax banner rendered at the bottom of every page.
- * Uses an iframe with srcDoc so synchronous document.write() inside the AdMax
- * script works safely in a React SPA without disturbing the main document.
+ * Isolated Ninja AdMax banner rendered inside an iframe with srcDoc so
+ * synchronous document.write() inside the AdMax script works safely in React.
  */
-export function AdMaxBanner({ withBottomNavPadding = false, slotKey }: AdMaxBannerProps) {
+export function AdMaxBanner({
+  scriptUrl = ADMAX_GLOBAL_URL,
+  compact = false,
+  withBottomNavPadding = false,
+  slotKey,
+}: AdMaxBannerProps) {
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
-  const [height, setHeight] = useState<number>(100);
+  const [height, setHeight] = useState<number>(compact ? 90 : 100);
+  const srcDoc = buildAdMaxSrcDoc(scriptUrl);
 
   useEffect(() => {
     let active = true;
@@ -84,22 +96,26 @@ export function AdMaxBanner({ withBottomNavPadding = false, slotKey }: AdMaxBann
       window.clearInterval(timer);
       window.clearTimeout(stopTimer);
     };
-  }, [slotKey]);
+  }, [slotKey, scriptUrl]);
 
   return (
     <aside
       aria-label="スポンサー広告"
-      className={`w-full border-t border-white/5 bg-[#141418] px-2 pt-3 ${
-        withBottomNavPadding ? 'pb-24 md:pb-5' : 'pb-5'
-      }`}
+      className={
+        compact
+          ? 'w-full rounded-2xl border border-white/10 bg-[#1a1921] px-2 py-2.5'
+          : `w-full border-t border-white/5 bg-[#141418] px-2 pt-3 ${
+              withBottomNavPadding ? 'pb-24 md:pb-5' : 'pb-5'
+            }`
+      }
     >
-      <div className="max-w-7xl mx-auto flex flex-col items-center justify-center gap-1.5">
+      <div className="max-w-7xl mx-auto flex flex-col items-center justify-center gap-1">
         <span className="text-[10px] tracking-wider text-zinc-500">広告</span>
         <iframe
-          key={slotKey}
+          key={`${scriptUrl}:${slotKey || ''}`}
           ref={iframeRef}
           title="忍者AdMax 広告"
-          srcDoc={ADMAX_SRCDOC}
+          srcDoc={srcDoc}
           scrolling="no"
           loading="lazy"
           referrerPolicy="no-referrer-when-downgrade"
