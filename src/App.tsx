@@ -1,5 +1,6 @@
 import React, { useEffect } from 'react';
 import { Volume2, VolumeX, X } from 'lucide-react';
+import { AdMaxBanner } from './components/AdMaxBanner';
 import { AdminView } from './components/AdminView';
 import {
   CoinHistoryView,
@@ -78,18 +79,20 @@ function AppShell() {
   // Fullscreen dedicated views (play & camera publisher)
   if (route === 'play') {
     return (
-      <>
+      <div className="min-h-screen bg-[#141418] flex flex-col">
         <PlayView />
+        <AdMaxBanner slotKey="play" />
         <ToastStack />
-      </>
+      </div>
     );
   }
   if (route === 'camera') {
     return (
-      <>
+      <div className="min-h-screen bg-[#141418] flex flex-col">
         <CameraPublisherView />
+        <AdMaxBanner slotKey="camera" />
         <ToastStack />
-      </>
+      </div>
     );
   }
 
@@ -167,7 +170,7 @@ function AppShell() {
         </div>
       </header>
 
-      <main className="flex-1 w-full max-w-7xl mx-auto px-4 pt-5 pb-24 md:pb-12">
+      <main className="flex-1 w-full max-w-7xl mx-auto px-4 pt-5 pb-8 md:pb-12">
         {(route === 'home' || route === 'booths') && <HomeAndBoothsView mode={route} />}
         {route === 'mypage' && <MyPageView />}
         {route === 'items' && <ItemsView />}
@@ -210,6 +213,8 @@ function AppShell() {
         </div>
         <p>© LUCKY ONLINE — 実機連動オンラインクレーンゲーム</p>
       </footer>
+
+      <AdMaxBanner slotKey={route} withBottomNavPadding />
 
       <BottomNav />
       <ToastStack />
