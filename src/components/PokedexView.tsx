@@ -112,13 +112,21 @@ export function PokedexView() {
                       : 'border-white/5 opacity-70 cursor-default'
                 }`}
               >
-                <div className="aspect-square rounded-xl bg-[#16151d] border border-white/10 overflow-hidden relative flex items-center justify-center">
-                  {ch.imageUrl ? (
+                <div
+                  className={`aspect-square rounded-xl border border-white/10 overflow-hidden relative flex items-center justify-center ${
+                    !unlocked && !canChallenge ? 'bg-black' : 'bg-[#16151d]'
+                  }`}
+                >
+                  {!unlocked && !canChallenge ? (
+                    <div className="w-full h-full bg-black flex items-center justify-center">
+                      <Lock className="w-7 h-7 text-zinc-600" />
+                    </div>
+                  ) : ch.imageUrl ? (
                     <img
                       src={ch.imageUrl}
                       alt={unlocked ? ch.name : '未獲得'}
                       className={`w-full h-full object-cover ${
-                        unlocked ? '' : 'brightness-0 opacity-35'
+                        unlocked ? '' : 'brightness-0'
                       }`}
                     />
                   ) : unlocked ? (

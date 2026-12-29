@@ -1263,8 +1263,8 @@ export function PlayView() {
     }
     if (isCharacterPrizeLocked) {
       showToast(
-        prizeUnlockInfo?.prevCharacter
-          ? `先に「${prizeUnlockInfo.prevCharacter.name}」を獲得するとアンロックされます！`
+        prizeUnlockInfo?.prevOrderNumber
+          ? `先に No.${prizeUnlockInfo.prevOrderNumber} を獲得するとアンロックされます！`
           : '前のキャラクターを獲得するとアンロックされます！',
         'error'
       );
@@ -1675,8 +1675,8 @@ export function PlayView() {
     if (!booth) return;
     if (isCharacterPrizeLocked && myQueueIndex < 0) {
       showToast(
-        prizeUnlockInfo?.prevCharacter
-          ? `先に「${prizeUnlockInfo.prevCharacter.name}」を獲得すると予約・プレイできます！`
+        prizeUnlockInfo?.prevOrderNumber
+          ? `先に No.${prizeUnlockInfo.prevOrderNumber} を獲得すると予約・プレイできます！`
           : '前のキャラクターを獲得すると予約・プレイできます！',
         'error'
       );
@@ -1950,7 +1950,9 @@ export function PlayView() {
           戻る
         </button>
         <div className="text-center min-w-0 flex-1">
-          <p className="text-sm font-bold truncate">{effectivePrizeName || booth.name}</p>
+          <p className="text-sm font-bold truncate">
+            {isCharacterPrizeLocked ? `???（No.${prizeUnlockInfo?.orderNumber} 未解放）` : effectivePrizeName || booth.name}
+          </p>
           <p className="text-[10px] font-mono text-zinc-400 truncate">
             {booth.code} · 獲得 +{effectiveWinRewardPoints} LP
           </p>
@@ -2223,8 +2225,8 @@ export function PlayView() {
                     No.{prizeUnlockInfo?.orderNumber} は未解放のためプレイ不可
                   </p>
                   <p className="text-[11px] text-zinc-300 leading-snug">
-                    {prizeUnlockInfo?.prevCharacter
-                      ? `先に No.${prizeUnlockInfo.prevOrderNumber}「${prizeUnlockInfo.prevCharacter.name}」を獲得すると解放されます。`
+                    {prizeUnlockInfo?.prevOrderNumber
+                      ? `先に No.${prizeUnlockInfo.prevOrderNumber} を獲得すると解放されます。`
                       : '前のキャラクターを獲得すると解放されます。'}
                   </p>
                 </div>

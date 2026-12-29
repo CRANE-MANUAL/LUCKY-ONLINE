@@ -65,34 +65,32 @@ function PrizePlayCard({
           : 'hover:bg-[#2a2a35] border-white/10 active:scale-[0.99]'
       }`}
     >
-      <div className="relative aspect-square w-full bg-[#2a2a35] flex items-center justify-center overflow-hidden">
-        {isSafeHttpUrl(item.imageUrl) ? (
+      <div className={`relative aspect-square w-full flex items-center justify-center overflow-hidden ${locked ? 'bg-black' : 'bg-[#2a2a35]'}`}>
+        {locked ? (
+          <div className="w-full h-full bg-black flex flex-col items-center justify-center gap-1.5 px-1 text-center">
+            <Lock className="w-6 h-6 text-zinc-500" />
+            <span className="text-[10px] font-bold text-zinc-400 leading-tight">
+              未解放
+            </span>
+          </div>
+        ) : isSafeHttpUrl(item.imageUrl) ? (
           <img
             src={item.imageUrl}
             alt={item.title}
             referrerPolicy="no-referrer"
-            className={`w-full h-full object-cover ${locked ? 'grayscale brightness-50' : ''}`}
+            className="w-full h-full object-cover"
           />
         ) : (
-          <Package className={`w-8 h-8 ${locked ? 'text-zinc-600' : 'text-violet-400/50'}`} />
-        )}
-
-        {locked && (
-          <div className="absolute inset-0 bg-black/55 flex flex-col items-center justify-center gap-1 px-1 text-center">
-            <Lock className="w-6 h-6 text-zinc-200" />
-            <span className="text-[10px] font-bold text-zinc-100 leading-tight">
-              未解放
-            </span>
-          </div>
+          <Package className="w-8 h-8 text-violet-400/50" />
         )}
 
         {typeof item.charOrderNumber === 'number' && item.charOrderNumber > 0 && (
-          <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded bg-black/75 text-[9px] sm:text-[10px] font-mono font-bold text-amber-300 leading-none tabular-nums">
+          <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded bg-black/80 text-[9px] sm:text-[10px] font-mono font-bold text-amber-300 leading-none tabular-nums">
             No.{item.charOrderNumber}
           </span>
         )}
 
-        {item.sizeText && (
+        {!locked && item.sizeText && (
           <span className="absolute top-1.5 right-1.5 px-1.5 py-0.5 rounded bg-black/70 text-[9px] sm:text-[10px] font-medium text-zinc-100 leading-none">
             {item.sizeText}
           </span>
@@ -100,8 +98,8 @@ function PrizePlayCard({
       </div>
 
       <div className="p-2 sm:p-2.5 flex flex-col gap-1.5 flex-1 w-full">
-        <p className="text-[11px] sm:text-xs font-semibold text-white line-clamp-2 leading-snug">
-          {item.title}
+        <p className={`text-[11px] sm:text-xs font-semibold line-clamp-2 leading-snug ${locked ? 'text-zinc-500' : 'text-white'}`}>
+          {locked ? '???' : item.title}
         </p>
 
         <div className="mt-auto space-y-1.5">
@@ -121,9 +119,9 @@ function PrizePlayCard({
               {locked ? 'ロック中' : item.hasEmptyBooth ? '空台' : `待機 ${item.totalQueueCount}`}
             </span>
           </div>
-          {locked && item.charPrevName ? (
+          {locked && item.charOrderNumber && item.charOrderNumber > 1 ? (
             <p className="text-[9px] sm:text-[10px] text-amber-200/80 font-medium truncate leading-none">
-              「{item.charPrevName}」で解放
+              No.{item.charOrderNumber - 1} 獲得で解放
             </p>
           ) : (
             typeof item.winRewardPoints === 'number' && (
@@ -238,15 +236,11 @@ export function HomeAndBoothsView({ mode }: { mode: 'home' | 'booths' }) {
         charLocked: unlockInfo?.locked ?? false,
         charOrderNumber: unlockInfo?.orderNumber || undefined,
         charPrevName: unlockInfo?.prevCharacter?.name || undefined,
-        searchableText: [
-          prize.title,
-          prize.category,
-          prize.description || '',
-          booth.name,
-          booth.code,
-        ]
-          .join(' ')
-          .toLowerCase(),
+        searchableText: unlockInfo?.locked
+          ? [prize.category, booth.name, booth.code].join(' ').toLowerCase()
+          : [prize.title, prize.category, prize.description || '', booth.name, booth.code]
+              .join(' ')
+              .toLowerCase(),
       });
     }
 
@@ -338,7 +332,9 @@ export function HomeAndBoothsView({ mode }: { mode: 'home' | 'booths' }) {
         charLocked: unlockInfo?.locked ?? false,
         charOrderNumber: unlockInfo?.orderNumber || undefined,
         charPrevName: unlockInfo?.prevCharacter?.name || undefined,
-        searchableText: [g.title, g.category, ...g.extraTerms].join(' ').toLowerCase(),
+        searchableText: unlockInfo?.locked
+          ? [g.category].join(' ').toLowerCase()
+          : [g.title, g.category, ...g.extraTerms].join(' ').toLowerCase(),
       });
     }
 
@@ -487,8 +483,8 @@ export function HomeAndBoothsView({ mode }: { mode: 'home' | 'booths' }) {
                 onOpen={(boothId, prizeId) => navigate('play', boothId, prizeId ?? null)}
                 onLockedClick={(lockedItem) => {
                   showToast(
-                    lockedItem.charPrevName
-                      ? `先に「${lockedItem.charPrevName}」を獲得するとアンロックされます！`
+                    lockedItem.charOrderNumber && lockedItem.charOrderNumber > 1
+                      ? `先に No.${lockedItem.charOrderNumber - 1} を獲得するとアンロックされます！`
                       : '前のキャラクターを獲得するとアンロックされます！',
                     'info'
                   );
