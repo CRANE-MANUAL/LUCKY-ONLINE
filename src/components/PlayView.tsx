@@ -71,7 +71,7 @@ import { BoothChat } from './BoothChat';
 import { getAssistKey } from '../lib/assistKey';
 import { createWinJudgmentExpiresAt } from '../lib/winJudgmentCleanup';
 import { startCameraViewer, WebRtcSessionHandle, WebRtcStats } from '../lib/webrtc';
-import { AssistMode, AssistProgress, Booth, InventoryItem, QueueEntry, SupportRequestType, UserProfile } from '../types';
+import { AssistExclusiveLock, AssistMode, AssistProgress, Booth, BoothSupportNotice, InventoryItem, QueueEntry, SupportRequestType, UserProfile } from '../types';
 
 type ControlStage = 'idle' | 'right' | 'depth' | 'dropping' | 'locked';
 
@@ -246,6 +246,9 @@ export function PlayView() {
   const [consecutiveCompleted, setConsecutiveCompleted] = useState(0);
   const [consecutiveHoldLeftSec, setConsecutiveHoldLeftSec] = useState<number | null>(null);
   const [assistCount, setAssistCount] = useState(0);
+  const [liveExclusiveLock, setLiveExclusiveLock] = useState<AssistExclusiveLock | null>(null);
+  const [liveSupportNotices, setLiveSupportNotices] = useState<BoothSupportNotice[]>([]);
+  const syncedAssistLockRef = useRef<string>('');
 
   const [showMqttModal, setShowMqttModal] = useState(false);
   const [showRuleModal, setShowRuleModal] = useState(false);
@@ -255,6 +258,8 @@ export function PlayView() {
   const [submittingSupport, setSubmittingSupport] = useState(false);
 
   const activeUid = firebaseUser?.uid || guestState.uid;
+  const isAssistLockedByOther = Boolean(liveExclusiveLock && liveExclusiveLock.uid !== activeUid);
+  const isAssistLockedForMe = Boolean(liveExclusiveLock && liveExclusiveLock.uid === activeUid);
   const isGuestMode = !firebaseUser || !profile;
   const isMyTurn = Boolean(
     booth &&
@@ -1270,6 +1275,13 @@ export function PlayView() {
       );
       return;
     }
+    if (isAssistLockedByOther) {
+      showToast(
+        `現在「${liveExclusiveLock?.displayName || '他のプレイヤー'}」さんがアシスト達成中のため、景品を獲得するまで専用台となっています。`,
+        'info'
+      );
+      return;
+    }
     if (isBlockedByOtherTabOrDevice) {
       showToast('別端末または別タブで既に予約・プレイ中のため開始できません。', 'error');
       return;
@@ -1385,8 +1397,8 @@ export function PlayView() {
         showToast(
           assistTargetCount > 0 && (recorded.assistCount ?? 0) >= assistTargetCount
             ? assistMode === 'staff_move'
-              ? 'アシスト発動！配信画面へ通知しました。店員が取れやすい位置に移動します。'
-              : 'アシスト達成！このプレイは確定獲得です！'
+              ? 'アシスト発動！景品を獲得するまでこの台はあなた専用です。取れやすくアシストします！'
+              : 'アシスト達成！景品を獲得するまでこの台はあなた専用です（確定獲得）。'
             : 'ゲストプレイ開始！まず「→」ボタンを長押ししてください。',
           'success'
         );
@@ -1657,8 +1669,8 @@ export function PlayView() {
       showToast(
         assistTargetCount > 0 && nextAssistAfterStart >= assistTargetCount
           ? assistMode === 'staff_move'
-            ? 'アシスト発動！配信画面へ通知しました。店員が取れやすい位置に移動します。'
-            : 'アシスト達成！このプレイは確定獲得です！'
+            ? 'アシスト発動！景品を獲得するまでこの台はあなた専用です。取れやすくアシストします！'
+            : 'アシスト達成！景品を獲得するまでこの台はあなた専用です（確定獲得）。'
           : 'プレイ開始！まず「→」ボタンを長押ししてください。',
         'success'
       );
@@ -1679,6 +1691,13 @@ export function PlayView() {
           ? `先に No.${prizeUnlockInfo.prevOrderNumber} を獲得すると予約・プレイできます！`
           : '前のキャラクターを獲得すると予約・プレイできます！',
         'error'
+      );
+      return;
+    }
+    if (isAssistLockedByOther && myQueueIndex < 0) {
+      showToast(
+        `現在「${liveExclusiveLock?.displayName || '他のプレイヤー'}」さんがアシスト達成中のため、景品を獲得するまで専用台となっています。`,
+        'info'
       );
       return;
     }
@@ -1900,6 +1919,35 @@ export function PlayView() {
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
+      // Notify other viewers inside this booth in real time
+      void (async () => {
+        try {
+          const token = await firebaseUser.getIdToken();
+          const res = await fetch(apiUrl(`/api/booths/${encodeURIComponent(booth.id)}/support-notice`), {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({
+              type: supportType,
+              displayName: (profile.displayName || 'プレイヤー').slice(0, 32),
+            }),
+          });
+          if (res.ok) {
+            const json = (await res.json()) as { notice?: BoothSupportNotice };
+            if (json.notice) {
+              const added = json.notice;
+              setLiveSupportNotices((prev) => [
+                ...prev.filter((n) => !(n.uid === added.uid && n.type === added.type)),
+                added,
+              ]);
+            }
+          }
+        } catch {
+          // ignore non-critical broadcast error
+        }
+      })();
       setShowSupportModal(false);
       setSupportNote('');
       showToast('サポートへ送信しました。スタッフの確認をお待ちください。', 'success');
@@ -1910,6 +1958,89 @@ export function PlayView() {
       setSubmittingSupport(false);
     }
   };
+
+  // Poll live booth status (assist exclusive lock + active staff-call notices for all viewers)
+  useEffect(() => {
+    if (!booth?.id) {
+      setLiveExclusiveLock(null);
+      setLiveSupportNotices([]);
+      return;
+    }
+    let cancelled = false;
+    const poll = async () => {
+      if (cancelled) return;
+      try {
+        const res = await fetch(
+          apiUrl(`/api/booths/${encodeURIComponent(booth.id)}/live-status`),
+          { cache: 'no-store' }
+        );
+        if (!res.ok || cancelled) return;
+        const json = (await res.json()) as {
+          exclusiveLock?: AssistExclusiveLock | null;
+          supportNotices?: BoothSupportNotice[];
+        };
+        if (cancelled) return;
+        setLiveExclusiveLock(json.exclusiveLock || null);
+        setLiveSupportNotices(Array.isArray(json.supportNotices) ? json.supportNotices : []);
+      } catch {
+        // ignore transient network error
+      }
+    };
+    void poll();
+    const timer = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+      void poll();
+    }, 4000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [booth?.id]);
+
+  // Keep server exclusive lock synced when entering with an already-full assist gauge
+  useEffect(() => {
+    if (!booth?.id || assistTargetCount <= 0 || assistCount < assistTargetCount) return;
+    if (liveExclusiveLock && liveExclusiveLock.uid !== activeUid) return;
+    if (liveExclusiveLock && liveExclusiveLock.uid === activeUid) return;
+    const key = `${booth.id}:${effectivePrizeId}:${activeUid}`;
+    if (syncedAssistLockRef.current === key) return;
+    syncedAssistLockRef.current = key;
+    void (async () => {
+      try {
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        let displayName = 'プレイヤー';
+        if (firebaseUser && profile) {
+          const token = await firebaseUser.getIdToken();
+          headers.Authorization = `Bearer ${token}`;
+          displayName = profile.displayName || 'プレイヤー';
+        } else {
+          const g = loadGuestState();
+          headers['X-Guest-Id'] = g.uid;
+          displayName = g.displayName;
+        }
+        const res = await fetch(apiUrl(`/api/booths/${encodeURIComponent(booth.id)}/assist-alert`), {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            boothCode: booth.code || '',
+            boothName: booth.name || '',
+            prizeId: effectivePrizeId || undefined,
+            prizeName: effectivePrizeName,
+            displayName,
+            assistMode,
+            assistCount,
+            assistTargetCount,
+          }),
+        });
+        if (res.ok) {
+          const json = (await res.json()) as { exclusiveLock?: AssistExclusiveLock | null };
+          if (json.exclusiveLock) setLiveExclusiveLock(json.exclusiveLock);
+        }
+      } catch {
+        syncedAssistLockRef.current = '';
+      }
+    })();
+  }, [booth?.id, booth?.code, booth?.name, assistTargetCount, assistCount, liveExclusiveLock, activeUid, effectivePrizeId, effectivePrizeName, assistMode, firebaseUser, profile]);
 
   if (!booth) {
     return (
@@ -2071,12 +2202,12 @@ export function PlayView() {
                       </div>
                       {isAssistReady && (
                         <p className="mt-1 text-[9px] font-extrabold text-amber-300 text-center">
-                          {assistMode === 'staff_move' ? '店員移動アシスト！' : '確定獲得！'}
+                          {assistMode === 'staff_move' ? '取れやすくアシスト！' : '確定獲得！'}
                         </p>
                       )}
                       {!isAssistReady && (
                         <p className="mt-1 text-[9px] text-zinc-400 text-center">
-                          {assistMode === 'staff_move' ? '達成で店員が移動' : '達成で必ず獲得'}
+                          {assistMode === 'staff_move' ? '達成で取れやすくアシスト' : '達成で必ず獲得'}
                         </p>
                       )}
                     </div>
@@ -2215,6 +2346,45 @@ export function PlayView() {
             )}
           </div>
 
+          {/* Live Staff-Call Notices & Assist Exclusive Lock Banner (visible to everyone in booth) */}
+          {(liveSupportNotices.length > 0 || isAssistLockedForMe || isAssistLockedByOther) && (
+            <div className="space-y-1.5">
+              {liveSupportNotices.map((n) => {
+                const actionText =
+                  n.type === 'reset_position'
+                    ? '初期位置依頼'
+                    : n.type === 'malfunction'
+                      ? '不具合確認を依頼'
+                      : '獲得判定を依頼';
+                return (
+                  <div
+                    key={n.id}
+                    className="rounded-xl bg-sky-500/15 border border-sky-400/40 px-3 py-2 text-xs text-sky-100 font-semibold flex items-center gap-2"
+                  >
+                    <MessageSquareWarning className="w-4 h-4 text-sky-300 shrink-0" />
+                    <span className="leading-snug">
+                      {n.displayName}さんが{actionText}しています
+                    </span>
+                  </div>
+                );
+              })}
+              {isAssistLockedForMe && (
+                <div className="rounded-xl bg-amber-500/15 border border-amber-400/45 px-3 py-2 text-xs text-amber-200 font-bold flex items-center gap-2">
+                  <Lock className="w-4 h-4 text-amber-300 shrink-0" />
+                  <span>アシスト達成中：景品を獲得するまでこの台はあなた専用です</span>
+                </div>
+              )}
+              {isAssistLockedByOther && liveExclusiveLock && (
+                <div className="rounded-xl bg-amber-500/15 border border-amber-400/45 px-3 py-2 text-xs text-amber-200 font-bold flex items-center gap-2">
+                  <Lock className="w-4 h-4 text-amber-300 shrink-0" />
+                  <span>
+                    {liveExclusiveLock.displayName}さんがアシスト達成中のため、景品を獲得するまで専用台になっています
+                  </span>
+                </div>
+              )}
+            </div>
+          )}
+
           {/* Control Buttons (→ and ↑ only) */}
           {stage === 'idle' ? (
             <div className="flex flex-col items-center justify-center gap-3 py-2">
@@ -2240,6 +2410,18 @@ export function PlayView() {
                   <Lock className="w-6 h-6" />
                   <span>未解放</span>
                   <span className="text-[10px] font-normal text-zinc-400">プレイ不可</span>
+                </button>
+              ) : isAssistLockedByOther ? (
+                <button
+                  type="button"
+                  disabled
+                  className="w-32 h-32 rounded-full border-4 bg-amber-950/70 border-amber-500/60 text-amber-200 flex flex-col items-center justify-center gap-1 font-bold text-xs text-center leading-tight cursor-not-allowed opacity-90 px-2"
+                >
+                  <Lock className="w-5 h-5" />
+                  <span>アシスト専用中</span>
+                  <span className="text-[10px] font-normal text-amber-100/80 truncate max-w-full">
+                    {liveExclusiveLock?.displayName || '他ユーザー'}
+                  </span>
                 </button>
               ) : isBlockedByOtherTabOrDevice && myQueueIndex < 0 ? (
                 <button

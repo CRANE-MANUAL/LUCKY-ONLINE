@@ -49,7 +49,7 @@ import {
 } from '../lib/webrtc';
 import { isWinJudgmentExpired } from '../lib/winJudgmentCleanup';
 import { getAssistKey } from '../lib/assistKey';
-import { AssistAlert, Booth, InventoryItem, PokedexEntry, QueueEntry, SupportRequest, SupportRequestStatus, UserProfile, WinJudgment } from '../types';
+import { AssistAlert, AssistExclusiveLock, Booth, InventoryItem, PokedexEntry, QueueEntry, SupportRequest, SupportRequestStatus, UserProfile, WinJudgment } from '../types';
 import { BoothChat } from './BoothChat';
 
 interface WakeLockSentinelLike {
@@ -92,6 +92,8 @@ export function CameraPublisherView() {
   const [fsJudgments, setFsJudgments] = useState<WinJudgment[]>([]);
   const [guestJudgments, setGuestJudgments] = useState<GuestJudgmentPrompt[]>([]);
   const [assistAlerts, setAssistAlerts] = useState<AssistAlert[]>([]);
+  const [exclusiveLock, setExclusiveLock] = useState<AssistExclusiveLock | null>(null);
+  const [releasingLock, setReleasingLock] = useState(false);
   const [resolvingAssistId, setResolvingAssistId] = useState<string | null>(null);
   const [judgingId, setJudgingId] = useState<string | null>(null);
   const [supportRequests, setSupportRequests] = useState<SupportRequest[]>([]);
@@ -125,24 +127,32 @@ export function CameraPublisherView() {
   useEffect(() => {
     if (!firebaseUser || !isBroadcaster || !boothId) {
       setAssistAlerts([]);
+      setExclusiveLock(null);
       return;
     }
     let cancelled = false;
     const fetchAlerts = async () => {
       try {
         const token = await firebaseUser.getIdToken();
-        const res = await fetch(
-          apiUrl(`/api/booths/${encodeURIComponent(boothId)}/assist-alerts`),
-          {
+        const [alertsRes, liveRes] = await Promise.all([
+          fetch(apiUrl(`/api/booths/${encodeURIComponent(boothId)}/assist-alerts`), {
             headers: { Authorization: `Bearer ${token}` },
             cache: 'no-store',
+          }),
+          fetch(apiUrl(`/api/booths/${encodeURIComponent(boothId)}/live-status`), {
+            cache: 'no-store',
+          }),
+        ]);
+        if (!cancelled && alertsRes.ok) {
+          const json = (await alertsRes.json()) as { alerts?: AssistAlert[] };
+          if (Array.isArray(json.alerts) && !cancelled) {
+            const now = Date.now();
+            setAssistAlerts(json.alerts.filter((a) => a.status === 'pending' && a.expiresAtMs > now));
           }
-        );
-        if (!res.ok || cancelled) return;
-        const json = (await res.json()) as { alerts?: AssistAlert[] };
-        if (Array.isArray(json.alerts) && !cancelled) {
-          const now = Date.now();
-          setAssistAlerts(json.alerts.filter((a) => a.status === 'pending' && a.expiresAtMs > now));
+        }
+        if (!cancelled && liveRes.ok) {
+          const liveJson = (await liveRes.json()) as { exclusiveLock?: AssistExclusiveLock | null };
+          setExclusiveLock(liveJson.exclusiveLock || null);
         }
       } catch {
         // ignore transient polling error
@@ -706,6 +716,23 @@ export function CameraPublisherView() {
       }
       // Immediately clean up resolved judgment record
       await deleteDoc(doc(db, 'winJudgments', item.id)).catch(() => {});
+      // Release assist exclusive lock once the prize is actually won
+      if (won) {
+        try {
+          const token = await firebaseUser.getIdToken();
+          await fetch(apiUrl(`/api/booths/${encodeURIComponent(item.boothId)}/assist-lock/release`), {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({ uid: item.uid }),
+          });
+          setExclusiveLock((prev) => (prev && prev.uid === item.uid ? null : prev));
+        } catch {
+          // ignore non-critical lock release error
+        }
+      }
       showToast(
         won
           ? `${item.displayName} さんを獲得判定にしました（+${pts} LP 付与）。`
@@ -786,6 +813,9 @@ export function CameraPublisherView() {
         throw new Error(json.error || '判定処理に失敗しました。');
       }
       setGuestJudgments((prev) => prev.filter((j) => j.id !== item.id));
+      if (outcome === 'won') {
+        setExclusiveLock((prev) => (prev && prev.uid === item.uid ? null : prev));
+      }
       if (outcome === 'refund') {
         const rCoins = json.refundCoins ?? item.costCoins ?? 0;
         showToast(
@@ -861,24 +891,11 @@ export function CameraPublisherView() {
           headers: { Authorization: `Bearer ${token}` },
         }
       );
-      // Reset Firestore assist progress gauge for signed-in users when staff finishes moving the prize
-      if (alert.assistMode === 'staff_move' && !alert.isGuest && alert.uid && (alert.boothId || alert.prizeId)) {
-        const assistDocKey = getAssistKey(alert.boothId, alert.prizeId);
-        if (assistDocKey) {
-          try {
-            await updateDoc(doc(db, 'users', alert.uid, 'assistProgress', assistDocKey), {
-              count: 0,
-              updatedAt: serverTimestamp(),
-            });
-          } catch {
-            // ignore if progress doc does not exist
-          }
-        }
-      }
+      // Note: Do NOT reset assist gauge or exclusive lock on staff_move ack — keep active until prize is won!
       setAssistAlerts((prev) => prev.filter((a) => a.id !== alert.id));
       showToast(
         alert.assistMode === 'staff_move'
-          ? `${alert.displayName} さんのアシスト対応を完了し、ゲージをリセットしました。`
+          ? `${alert.displayName} さんのアシスト通知を確認済みにしました（獲得まで専用状態を維持します）。`
           : 'アシスト通知を確認済みにしました。',
         'success'
       );
@@ -886,6 +903,28 @@ export function CameraPublisherView() {
       showToast('アシスト通知の更新に失敗しました。', 'error');
     } finally {
       setResolvingAssistId(null);
+    }
+  };
+
+  const handleReleaseExclusiveLock = async () => {
+    if (!firebaseUser || !exclusiveLock) return;
+    setReleasingLock(true);
+    try {
+      const token = await firebaseUser.getIdToken();
+      await fetch(apiUrl(`/api/booths/${encodeURIComponent(exclusiveLock.boothId)}/assist-lock/release`), {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ uid: exclusiveLock.uid }),
+      });
+      setExclusiveLock(null);
+      showToast('アシスト専用ロックを解除しました。', 'info');
+    } catch {
+      showToast('専用ロックの解除に失敗しました。', 'error');
+    } finally {
+      setReleasingLock(false);
     }
   };
 
@@ -897,6 +936,21 @@ export function CameraPublisherView() {
         status: nextStatus,
         updatedAt: serverTimestamp(),
       });
+      if (nextStatus === 'resolved' && firebaseUser && req.boothId) {
+        try {
+          const token = await firebaseUser.getIdToken();
+          await fetch(apiUrl(`/api/booths/${encodeURIComponent(req.boothId)}/support-notice/resolve`), {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({ uid: req.uid, type: req.type }),
+          });
+        } catch {
+          // ignore non-critical notice clear error
+        }
+      }
       const label = getSupportStatusMeta(nextStatus).label;
       showToast(`サポート依頼を「${label}」に変更しました。`, 'success');
     } catch (err) {
@@ -1132,8 +1186,8 @@ export function CameraPublisherView() {
                           <Trophy className="w-4 h-4 text-amber-300 shrink-0" />
                         )}
                         {isStaffMove
-                          ? 'アシスト発動：景品を取れやすい位置に移動してください！'
-                          : 'アシスト達成：確定獲得プレイ'}
+                          ? 'アシスト発動：景品を取れやすくアシストしてください！（獲得まで専用）'
+                          : 'アシスト達成：確定獲得プレイ（獲得まで専用）'}
                       </p>
                       <p className="text-xs text-amber-100">
                         {alert.displayName}
@@ -1156,12 +1210,29 @@ export function CameraPublisherView() {
                       }`}
                     >
                       <CheckCircle2 className="w-4 h-4" />
-                      {isStaffMove ? '移動完了（ゲージリセット）' : '確認済み'}
+                      {isStaffMove ? '対応確認済み（専用継続）' : '確認済み'}
                     </button>
                   </div>
                 </div>
               );
             })}
+          </div>
+        )}
+
+        {/* Active Exclusive Assist Lock Banner (Manual staff rescue) */}
+        {exclusiveLock && (
+          <div className="bg-amber-950/60 border border-amber-400/50 rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <p className="text-amber-100 font-semibold">
+              専用ロック中: <strong className="text-amber-300">{exclusiveLock.displayName}</strong> さん（景品獲得まで他ユーザーはプレイ不可）
+            </p>
+            <button
+              type="button"
+              disabled={releasingLock}
+              onClick={() => void handleReleaseExclusiveLock()}
+              className="min-h-[36px] px-3 rounded-lg bg-zinc-800 hover:bg-zinc-700 border border-white/15 text-zinc-100 font-semibold disabled:opacity-50"
+            >
+              {releasingLock ? '解除中...' : '専用ロック解除'}
+            </button>
           </div>
         )}
 
@@ -1219,7 +1290,7 @@ export function CameraPublisherView() {
                   {current.item.assistMode === 'staff_move' && (
                     <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md bg-orange-500/20 border border-orange-400/60 text-[11px] font-extrabold text-orange-200">
                       <Hand className="w-3.5 h-3.5 text-orange-300" />
-                      店員移動アシスト対象（自力獲得）
+                      取れやすくアシスト対象（取れるまで専用・自力獲得）
                     </span>
                   )}
                   <p className="text-sm font-bold text-white flex items-center gap-1.5">

@@ -277,6 +277,28 @@ export interface AssistAlert {
   expiresAtMs: number;
 }
 
+export interface AssistExclusiveLock {
+  boothId: string;
+  prizeId?: string;
+  uid: string;
+  displayName: string;
+  isGuest: boolean;
+  assistMode: AssistMode;
+  createdAtMs: number;
+  updatedAtMs: number;
+  expiresAtMs: number;
+}
+
+export interface BoothSupportNotice {
+  id: string;
+  boothId: string;
+  uid: string;
+  displayName: string;
+  type: SupportRequestType;
+  createdAtMs: number;
+  expiresAtMs: number;
+}
+
 export interface BoothChatMessage {
   id: string;
   boothId: string;

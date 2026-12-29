@@ -41,6 +41,7 @@ import {
   updateDoc,
 } from 'firebase/firestore';
 import { useApp } from '../context/AppContext';
+import { apiUrl } from '../lib/api';
 import {
   db,
   generateOrderCode,
@@ -648,6 +649,21 @@ export function AdminView() {
         status,
         updatedAt: serverTimestamp(),
       });
+      if (status === 'resolved' && firebaseUser && req.boothId) {
+        try {
+          const token = await firebaseUser.getIdToken();
+          await fetch(apiUrl(`/api/booths/${encodeURIComponent(req.boothId)}/support-notice/resolve`), {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({ uid: req.uid, type: req.type }),
+          });
+        } catch {
+          // ignore non-critical notice clear error
+        }
+      }
       showToast(`「${getSupportStatusMeta(status).label}」に変更しました。`, 'info');
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, `supportRequests/${req.id}`);
@@ -708,6 +724,31 @@ export function AdminView() {
           updatedAt: serverTimestamp(),
         });
       });
+      if (firebaseUser && req.boothId) {
+        try {
+          const token = await firebaseUser.getIdToken();
+          await Promise.all([
+            fetch(apiUrl(`/api/booths/${encodeURIComponent(req.boothId)}/assist-lock/release`), {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${token}`,
+              },
+              body: JSON.stringify({ uid: req.uid }),
+            }),
+            fetch(apiUrl(`/api/booths/${encodeURIComponent(req.boothId)}/support-notice/resolve`), {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${token}`,
+              },
+              body: JSON.stringify({ uid: req.uid, type: req.type }),
+            }),
+          ]);
+        } catch {
+          // ignore non-critical sync error
+        }
+      }
       showToast(`${req.displayName} の獲得を確定しました。`, 'success');
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, `supportRequests/${req.id}`);
@@ -904,7 +945,7 @@ export function AdminView() {
                 className="w-full min-h-[40px] px-3 rounded-xl bg-[#18181f] border border-white/10 text-white"
               >
                 <option value="guaranteed_win">貯まると必ず獲得（確定獲得）</option>
-                <option value="staff_move">貯まると店員が取れやすい位置に移動（自力獲得）</option>
+                <option value="staff_move">貯まると取れやすくアシスト（取れるまで専用・自力獲得）</option>
               </select>
             </label>
             <label className="block space-y-1">
@@ -960,7 +1001,7 @@ export function AdminView() {
                         アシスト:{' '}
                         <strong>
                           {(b.assistTargetCount ?? 0) > 0
-                            ? `${b.assistTargetCount}回（${b.assistMode === 'staff_move' ? '店員移動' : '必ず獲得'}）`
+                            ? `${b.assistTargetCount}回（${b.assistMode === 'staff_move' ? '取れやすくアシスト' : '必ず獲得'}）`
                             : 'OFF'}
                         </strong>
                       </span>
@@ -1861,7 +1902,7 @@ export function AdminView() {
                   assistMode: editAssistMode,
                 },
                 `${priceEditBooth.name} の設定を更新しました（${nextPrice} LP / 連続${nextConsec}回 / アシスト${
-                  nextAssist > 0 ? `${nextAssist}回・${editAssistMode === 'staff_move' ? '店員移動' : '必ず獲得'}` : 'OFF'
+                  nextAssist > 0 ? `${nextAssist}回・${editAssistMode === 'staff_move' ? '取れやすくアシスト' : '必ず獲得'}` : 'OFF'
                 }）。`
               );
               setPriceEditBooth(null);
@@ -1916,13 +1957,13 @@ export function AdminView() {
                 className="w-full min-h-[42px] px-3 rounded-xl bg-[#18181f] border border-white/10 text-white"
               >
                 <option value="guaranteed_win">貯まると必ず獲得（確定獲得）</option>
-                <option value="staff_move">貯まると店員が取れやすい位置に移動（自力獲得）</option>
+                <option value="staff_move">貯まると取れやすくアシスト（取れるまで専用・自力獲得）</option>
               </select>
             </label>
             <p className="text-[11px] text-zinc-400">
               {editAssistMode === 'staff_move'
-                ? '指定回数に達すると配信画面へアシスト通知が表示され、店員が景品を取れやすい位置に移動します（自力で獲得）。'
-                : '指定回数に達したプレイは、景品が取れなくても自動で確定獲得になります。'}
+                ? '指定回数に達すると配信画面へ通知され、景品を獲得するまでその人専用で取れやすくアシストします（自力で獲得）。'
+                : '指定回数に達したプレイは、景品が取れなくても自動で確定獲得になります（獲得まで専用）。'}
             </p>
             <div className="flex justify-end gap-2">
               <button

@@ -287,17 +287,76 @@ interface BoothChatMessageRecord {
   createdAtMs: number;
 }
 
+interface AssistExclusiveLockRecord {
+  boothId: string;
+  prizeId?: string;
+  uid: string;
+  displayName: string;
+  isGuest: boolean;
+  assistMode: 'guaranteed_win' | 'staff_move';
+  createdAtMs: number;
+  updatedAtMs: number;
+  expiresAtMs: number;
+}
+
+interface BoothSupportNoticeRecord {
+  id: string;
+  boothId: string;
+  uid: string;
+  displayName: string;
+  type: 'reset_position' | 'malfunction' | 'win_judgment';
+  createdAtMs: number;
+  expiresAtMs: number;
+}
+
 const BOOTH_CHAT_MAX_MESSAGES = 80;
 const BOOTH_CHAT_TTL_MS = 3 * 60 * 1000;
 const BOOTH_CHAT_COOLDOWN_MS = 800;
 const ASSIST_ALERT_TTL_MS = 15 * 60 * 1000;
+const ASSIST_LOCK_TTL_MS = 2 * 60 * 60 * 1000;
+const SUPPORT_NOTICE_TTL_MS = 5 * 60 * 1000;
+const SUPPORT_NOTICE_MAX_PER_BOOTH = 10;
 
 const guestJudgments = new Map<string, GuestJudgmentRecord>();
 const guestPendingAwards = new Map<string, GuestPendingAward[]>();
 const assistAlerts = new Map<string, AssistAlertRecord>();
+const assistExclusiveLocks = new Map<string, AssistExclusiveLockRecord>();
+const boothSupportNotices = new Map<string, BoothSupportNoticeRecord[]>();
 const boothChatMessages = new Map<string, BoothChatMessageRecord[]>();
 const boothChatClients = new Map<string, Set<Response>>();
 const boothChatLastSentAt = new Map<string, number>();
+
+function getActiveAssistLock(boothId: string, now = Date.now()): AssistExclusiveLockRecord | null {
+  const lock = assistExclusiveLocks.get(boothId);
+  if (!lock) return null;
+  if (lock.expiresAtMs <= now) {
+    assistExclusiveLocks.delete(boothId);
+    return null;
+  }
+  return lock;
+}
+
+function releaseAssistLock(boothId: string, uid?: string): boolean {
+  const lock = assistExclusiveLocks.get(boothId);
+  if (!lock) return false;
+  if (uid && lock.uid !== uid) return false;
+  assistExclusiveLocks.delete(boothId);
+  return true;
+}
+
+function getActiveSupportNotices(boothId: string, now = Date.now()): BoothSupportNoticeRecord[] {
+  const list = boothSupportNotices.get(boothId);
+  if (!list || list.length === 0) return [];
+  const kept = list.filter((n) => n.expiresAtMs > now);
+  if (kept.length === 0) {
+    boothSupportNotices.delete(boothId);
+    return [];
+  }
+  if (kept.length !== list.length) {
+    boothSupportNotices.set(boothId, kept);
+  }
+  return kept;
+}
 
 function pruneAssistAlerts(now = Date.now()) {
   for (const [id, rec] of assistAlerts.entries()) {
@@ -1411,6 +1470,18 @@ async function startServer() {
       }
     }
 
+    // Enforce assist-gauge exclusive lock (until won) on START
+    if (cmd === 'START' && !isAdmin) {
+      const safeBoothIdForLock = sanitizeBoothId(boothId);
+      const lock = safeBoothIdForLock ? getActiveAssistLock(safeBoothIdForLock) : null;
+      if (lock && lock.uid !== caller.uid) {
+        res.status(409).json({
+          error: `現在「${lock.displayName}」さんがアシスト達成中のため、景品を獲得するまで専用台となっています。`,
+        });
+        return;
+      }
+    }
+
     if (brokerState !== 'connected' || !mqttClient?.connected) {
       res.status(503).json({ error: 'MQTTブローカーに接続されていません。' });
       return;
@@ -2367,6 +2438,7 @@ async function startServer() {
         expiresAtMs: now + GUEST_JUDGMENT_TTL_MS,
       });
       guestPendingAwards.set(record.uid, list);
+      releaseAssistLock(record.boothId, record.uid);
       res.json({ ok: true, outcome: 'won', rewardPoints: pts });
       return;
     }
@@ -2617,12 +2689,30 @@ async function startServer() {
     };
     assistAlerts.set(alert.id, alert);
 
+    // Reserve booth exclusively for this player until the prize is won
+    const existingLock = getActiveAssistLock(boothId, now);
+    let exclusiveLock = existingLock;
+    if (!existingLock || existingLock.uid === uid) {
+      exclusiveLock = {
+        boothId,
+        ...(prizeId ? { prizeId } : {}),
+        uid,
+        displayName,
+        isGuest,
+        assistMode,
+        createdAtMs: existingLock?.createdAtMs ?? now,
+        updatedAtMs: now,
+        expiresAtMs: now + ASSIST_LOCK_TTL_MS,
+      };
+      assistExclusiveLocks.set(boothId, exclusiveLock);
+    }
+
     const room = webrtcRooms.get(boothId);
     if (room?.publisher) {
       sendSseEvent(room.publisher.res, { type: 'assist_alert', boothId, alert });
     }
 
-    res.json({ ok: true, alert });
+    res.json({ ok: true, alert, exclusiveLock });
   });
 
   app.get('/api/booths/:boothId/assist-alerts', async (req: Request, res: Response) => {
@@ -2666,21 +2756,144 @@ async function startServer() {
     record.status = 'done';
     assistAlerts.delete(alertId);
 
-    if (record.isGuest) {
-      const now = Date.now();
-      const current = guestPendingAwards.get(record.uid) || [];
-      current.push({
-        id: `ar_${now}_${crypto.randomBytes(3).toString('hex')}`,
-        type: 'assist_reset',
-        sessionId: '',
-        boothId: record.boothId,
-        ...(record.prizeId ? { prizeId: record.prizeId } : {}),
-        expiresAtMs: now + GUEST_JUDGMENT_TTL_MS,
-      });
-      guestPendingAwards.set(record.uid, current);
-    }
-
     res.json({ ok: true, alert: record });
+  });
+
+  // Public non-PII live booth status (assist exclusive lock + active staff-call notices)
+  app.get('/api/booths/:boothId/live-status', (req: Request, res: Response) => {
+    const boothId = sanitizeBoothId(req.params.boothId);
+    if (!boothId) {
+      res.status(400).json({ error: 'boothId が無効です。' });
+      return;
+    }
+    const now = Date.now();
+    const lock = getActiveAssistLock(boothId, now);
+    const notices = getActiveSupportNotices(boothId, now).map((n) => ({
+      id: n.id,
+      boothId: n.boothId,
+      uid: n.uid,
+      displayName: n.displayName,
+      type: n.type,
+      createdAtMs: n.createdAtMs,
+      expiresAtMs: n.expiresAtMs,
+    }));
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      exclusiveLock: lock
+        ? {
+            boothId: lock.boothId,
+            prizeId: lock.prizeId,
+            uid: lock.uid,
+            displayName: lock.displayName,
+            isGuest: lock.isGuest,
+            assistMode: lock.assistMode,
+            createdAtMs: lock.createdAtMs,
+            updatedAtMs: lock.updatedAtMs,
+            expiresAtMs: lock.expiresAtMs,
+          }
+        : null,
+      supportNotices: notices,
+      updatedAt: now,
+    });
+  });
+
+  // Release assist exclusive lock (called on win or manual staff rescue)
+  app.post('/api/booths/:boothId/assist-lock/release', async (req: Request, res: Response) => {
+    const boothId = sanitizeBoothId(req.params.boothId);
+    if (!boothId) {
+      res.status(400).json({ error: 'boothId が無効です。' });
+      return;
+    }
+    const authResult = await verifyCaller(req);
+    if (!authResult) {
+      res.status(401).json({ error: 'ログインが必要です。' });
+      return;
+    }
+    const pubAuth = await checkIsBroadcaster(authResult.decoded, authResult.idToken);
+    const body = (req.body || {}) as { uid?: unknown };
+    const targetUid = typeof body.uid === 'string' && body.uid.trim() ? body.uid.trim() : undefined;
+
+    if (!pubAuth.allowed) {
+      res.status(403).json({ error: '配信アカウントまたは管理者権限が必要です。' });
+      return;
+    }
+    const released = releaseAssistLock(boothId, targetUid);
+    res.json({ ok: true, released });
+  });
+
+  // Broadcast live staff-call notice to everyone viewing the booth
+  app.post('/api/booths/:boothId/support-notice', async (req: Request, res: Response) => {
+    const boothId = sanitizeBoothId(req.params.boothId);
+    if (!boothId) {
+      res.status(400).json({ error: 'boothId が無効です。' });
+      return;
+    }
+    const authResult = await verifyCaller(req);
+    if (!authResult) {
+      res.status(401).json({ error: 'ログインが必要です。' });
+      return;
+    }
+    const body = (req.body || {}) as { type?: unknown; displayName?: unknown };
+    const rawType = typeof body.type === 'string' ? body.type.trim() : '';
+    if (rawType !== 'reset_position' && rawType !== 'malfunction' && rawType !== 'win_judgment') {
+      res.status(400).json({ error: '依頼種別が不正です。' });
+      return;
+    }
+    const rawName =
+      typeof body.displayName === 'string'
+        ? body.displayName.replace(/\s+/g, ' ').trim().slice(0, 32)
+        : '';
+    const displayName = rawName || 'プレイヤー';
+    const now = Date.now();
+    const current = getActiveSupportNotices(boothId, now).filter(
+      (n) => !(n.uid === authResult.decoded.uid && n.type === rawType)
+    );
+    const notice: BoothSupportNoticeRecord = {
+      id: `supn_${now}_${crypto.randomBytes(3).toString('hex')}`,
+      boothId,
+      uid: authResult.decoded.uid,
+      displayName,
+      type: rawType,
+      createdAtMs: now,
+      expiresAtMs: now + SUPPORT_NOTICE_TTL_MS,
+    };
+    const next = [...current, notice].slice(-SUPPORT_NOTICE_MAX_PER_BOOTH);
+    boothSupportNotices.set(boothId, next);
+    res.json({ ok: true, notice });
+  });
+
+  // Clear staff-call notice when broadcaster/admin resolves the support request
+  app.post('/api/booths/:boothId/support-notice/resolve', async (req: Request, res: Response) => {
+    const boothId = sanitizeBoothId(req.params.boothId);
+    if (!boothId) {
+      res.status(400).json({ error: 'boothId が無効です。' });
+      return;
+    }
+    const authResult = await verifyCaller(req);
+    if (!authResult) {
+      res.status(401).json({ error: 'ログインが必要です。' });
+      return;
+    }
+    const pubAuth = await checkIsBroadcaster(authResult.decoded, authResult.idToken);
+    if (!pubAuth.allowed) {
+      res.status(403).json({ error: '配信アカウント権限が必要です。' });
+      return;
+    }
+    const body = (req.body || {}) as { uid?: unknown; type?: unknown };
+    const targetUid = typeof body.uid === 'string' ? body.uid.trim() : '';
+    const targetType = typeof body.type === 'string' ? body.type.trim() : '';
+    const current = getActiveSupportNotices(boothId);
+    const next = current.filter((n) => {
+      if (targetUid && n.uid !== targetUid) return true;
+      if (targetType && n.type !== targetType) return true;
+      return false;
+    });
+    if (next.length === 0) {
+      boothSupportNotices.delete(boothId);
+    } else {
+      boothSupportNotices.set(boothId, next);
+    }
+    res.json({ ok: true });
   });
 
   // Connect to EMQX Cloud once server boots (only if Secrets configured)
