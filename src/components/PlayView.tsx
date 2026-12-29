@@ -34,6 +34,10 @@ import {
 import { useApp } from '../context/AppContext';
 import { apiUrl } from '../lib/api';
 import {
+  buildOwnedCharacterIdSet,
+  getPrizeCharacterUnlockInfo,
+} from '../lib/characterUnlock';
+import {
   db,
   generateOrderCode,
   handleFirestoreError,
@@ -94,6 +98,8 @@ export function PlayView() {
     isAdmin,
     booths,
     prizes,
+    characters,
+    pokedex,
     inventory,
     selectedBoothId,
     selectedPrizeId,
@@ -116,6 +122,11 @@ export function PlayView() {
     null;
   const effectivePrizeId = selectedPrize?.id || booth?.prizeId || '';
   const effectivePrizeName = selectedPrize?.title || booth?.prizeName || booth?.name || '';
+  const ownedCharIds = buildOwnedCharacterIdSet(
+    firebaseUser ? pokedex : guestState.pokedex || []
+  );
+  const prizeUnlockInfo = getPrizeCharacterUnlockInfo(selectedPrize, characters, ownedCharIds);
+  const isCharacterPrizeLocked = Boolean(prizeUnlockInfo?.locked);
   const basePriceCoins =
     typeof selectedPrize?.priceCoins === 'number' && selectedPrize.priceCoins >= 0
       ? selectedPrize.priceCoins
@@ -1250,6 +1261,15 @@ export function PlayView() {
       showToast('このブースは現在停止中またはメンテナンス中です。', 'error');
       return;
     }
+    if (isCharacterPrizeLocked) {
+      showToast(
+        prizeUnlockInfo?.prevCharacter
+          ? `先に「${prizeUnlockInfo.prevCharacter.name}」を獲得するとアンロックされます！`
+          : '前のキャラクターを獲得するとアンロックされます！',
+        'error'
+      );
+      return;
+    }
     if (isBlockedByOtherTabOrDevice) {
       showToast('別端末または別タブで既に予約・プレイ中のため開始できません。', 'error');
       return;
@@ -1653,6 +1673,15 @@ export function PlayView() {
   // Join / leave waiting queue atomically (prevents duplicate multi-tab/multi-device/multi-booth reservation)
   const handleToggleQueue = async () => {
     if (!booth) return;
+    if (isCharacterPrizeLocked && myQueueIndex < 0) {
+      showToast(
+        prizeUnlockInfo?.prevCharacter
+          ? `先に「${prizeUnlockInfo.prevCharacter.name}」を獲得すると予約・プレイできます！`
+          : '前のキャラクターを獲得すると予約・プレイできます！',
+        'error'
+      );
+      return;
+    }
     if (!firebaseUser || !profile) {
       showToast('順番待ち予約はログインが必要です。空き台になるとログイン不要でプレイできます。', 'info');
       navigate('login');
@@ -2187,7 +2216,30 @@ export function PlayView() {
           {/* Control Buttons (→ and ↑ only) */}
           {stage === 'idle' ? (
             <div className="flex flex-col items-center justify-center gap-3 py-2">
-              {isBlockedByOtherTabOrDevice && myQueueIndex < 0 ? (
+              {isCharacterPrizeLocked && (
+                <div className="w-full max-w-sm bg-amber-500/10 border border-amber-400/35 rounded-xl px-3.5 py-2.5 text-center space-y-1">
+                  <p className="text-xs font-bold text-amber-200 inline-flex items-center gap-1.5">
+                    <Lock className="w-3.5 h-3.5 shrink-0" />
+                    No.{prizeUnlockInfo?.orderNumber} は未解放のためプレイ不可
+                  </p>
+                  <p className="text-[11px] text-zinc-300 leading-snug">
+                    {prizeUnlockInfo?.prevCharacter
+                      ? `先に No.${prizeUnlockInfo.prevOrderNumber}「${prizeUnlockInfo.prevCharacter.name}」を獲得すると解放されます。`
+                      : '前のキャラクターを獲得すると解放されます。'}
+                  </p>
+                </div>
+              )}
+              {isCharacterPrizeLocked ? (
+                <button
+                  type="button"
+                  disabled
+                  className="w-30 h-30 rounded-full border-4 bg-zinc-700/70 border-zinc-500 text-zinc-300 flex flex-col items-center justify-center gap-1 font-bold text-xs text-center leading-tight cursor-not-allowed opacity-75"
+                >
+                  <Lock className="w-6 h-6" />
+                  <span>未解放</span>
+                  <span className="text-[10px] font-normal text-zinc-400">プレイ不可</span>
+                </button>
+              ) : isBlockedByOtherTabOrDevice && myQueueIndex < 0 ? (
                 <button
                   type="button"
                   disabled

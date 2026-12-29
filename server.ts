@@ -493,6 +493,15 @@ const DROP_AUTO_END_MS = 8_000;
 type BrokerState = 'unconfigured' | 'disconnected' | 'connecting' | 'connected' | 'error';
 type Esp32Status = 'ONLINE' | 'OFFLINE' | 'DROP_SENT_SIMULATION' | 'UNKNOWN';
 type PlayCommand = 'START' | 'RIGHT_ON' | 'RIGHT_OFF' | 'BACK_ON' | 'BACK_OFF' | 'STOP';
+type AdminManualCommand =
+  | 'START'
+  | 'RIGHT_ON'
+  | 'RIGHT_OFF'
+  | 'BACK_ON'
+  | 'BACK_OFF'
+  | 'DROP'
+  | 'STOP'
+  | 'HEARTBEAT';
 type SessionStage =
   | 'idle'
   | 'started'
@@ -523,6 +532,18 @@ const VALID_COMMANDS = new Set<PlayCommand>([
   'STOP',
 ]);
 
+const VALID_ADMIN_COMMANDS = new Set<AdminManualCommand>([
+  'START',
+  'RIGHT_ON',
+  'RIGHT_OFF',
+  'BACK_ON',
+  'BACK_OFF',
+  'DROP',
+  'STOP',
+  'HEARTBEAT',
+]);
+const ADMIN_HEARTBEAT_MAX_MS = 90_000;
+
 // ============================================================
 // SERVER MQTT STATE
 // ============================================================
@@ -540,6 +561,14 @@ let heartbeatTimer: NodeJS.Timeout | null = null;
 let browserWatchdogTimer: NodeJS.Timeout | null = null;
 let moveCutoffTimer: NodeJS.Timeout | null = null;
 let dropEndTimer: NodeJS.Timeout | null = null;
+
+// Admin manual direct control (camera-free maintenance / testing)
+let adminManualCutoffTimer: NodeJS.Timeout | null = null;
+let adminManualHeartbeatTimer: NodeJS.Timeout | null = null;
+let adminManualHeartbeatAutoStopTimer: NodeJS.Timeout | null = null;
+let adminManualActive = false;
+let adminManualMoving: 'RIGHT' | 'BACK' | null = null;
+let adminManualHeartbeatActive = false;
 
 const sseClients = new Set<Response>();
 
@@ -561,6 +590,9 @@ function buildPublicStatus() {
     activeBoothId: activeSession?.boothId || null,
     activeStage: activeSession?.stage || 'idle',
     activeDropEndsAt: activeSession?.dropEndsAt ?? null,
+    adminManualActive,
+    adminManualMoving,
+    adminManualHeartbeatActive,
     updatedAt: Date.now(),
   };
 }
@@ -630,10 +662,53 @@ function stopHeartbeatLoop() {
   }
 }
 
+function stopAdminHeartbeatLoop() {
+  if (adminManualHeartbeatTimer) {
+    clearInterval(adminManualHeartbeatTimer);
+    adminManualHeartbeatTimer = null;
+  }
+  if (adminManualHeartbeatAutoStopTimer) {
+    clearTimeout(adminManualHeartbeatAutoStopTimer);
+    adminManualHeartbeatAutoStopTimer = null;
+  }
+  adminManualHeartbeatActive = false;
+}
+
+function clearAdminManualTimers(clearActive = true) {
+  if (adminManualCutoffTimer) {
+    clearTimeout(adminManualCutoffTimer);
+    adminManualCutoffTimer = null;
+  }
+  stopAdminHeartbeatLoop();
+  adminManualMoving = null;
+  if (clearActive) {
+    adminManualActive = false;
+  }
+}
+
+function startAdminHeartbeatLoop() {
+  stopAdminHeartbeatLoop();
+  adminManualHeartbeatActive = true;
+  adminManualHeartbeatTimer = setInterval(() => {
+    if (!mqttClient?.connected || brokerState !== 'connected') {
+      stopAdminHeartbeatLoop();
+      broadcastStatus();
+      return;
+    }
+    publishPlaintext('HEARTBEAT');
+  }, HEARTBEAT_INTERVAL_MS);
+  adminManualHeartbeatAutoStopTimer = setTimeout(() => {
+    stopAdminHeartbeatLoop();
+    adminManualActive = false;
+    broadcastStatus();
+  }, ADMIN_HEARTBEAT_MAX_MS);
+}
+
 function abortActiveSession(reason: string, sendStop = true) {
   const hadSession = activeSession !== null;
   clearSessionTimers();
   activeSession = null;
+  clearAdminManualTimers(true);
   if (sendStop && mqttClient?.connected) {
     publishPlaintext('STOP');
   }
@@ -838,6 +913,64 @@ async function fetchFirestoreDoc(docPath: string, idToken?: string): Promise<Rec
   }
 }
 
+async function fetchFirestoreCollection(
+  collectionPath: string,
+  idToken?: string,
+  pageSize = 200
+): Promise<Array<{ id: string; fields: Record<string, unknown>; createTime?: string }>> {
+  const dbId = firebaseConfig.firestoreDatabaseId || '(default)';
+  const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(firebaseConfig.projectId)}/databases/${encodeURIComponent(dbId)}/documents/${collectionPath}?pageSize=${pageSize}`;
+  try {
+    const headers: Record<string, string> = {};
+    if (idToken) {
+      headers.Authorization = `Bearer ${idToken}`;
+    }
+    const res = await fetch(url, { headers });
+    if (!res.ok) return [];
+    const json = (await res.json()) as {
+      documents?: Array<{ name?: string; fields?: Record<string, unknown>; createTime?: string }>;
+    };
+    const docs = Array.isArray(json.documents) ? json.documents : [];
+    return docs
+      .map((d) => {
+        const parts = (d.name || '').split('/');
+        return {
+          id: parts[parts.length - 1] || '',
+          fields: d.fields || {},
+          createTime: d.createTime,
+        };
+      })
+      .filter((d) => Boolean(d.id));
+  } catch {
+    return [];
+  }
+}
+
+function getTimestampFieldMillis(
+  fields: Record<string, unknown> | null,
+  name: string,
+  fallbackId?: string,
+  fallbackCreateTime?: string
+): number {
+  const f = fields?.[name] as { timestampValue?: string } | undefined;
+  if (typeof f?.timestampValue === 'string') {
+    const ms = Date.parse(f.timestampValue);
+    if (Number.isFinite(ms) && ms > 0) return ms;
+  }
+  if (typeof fallbackCreateTime === 'string') {
+    const ms = Date.parse(fallbackCreateTime);
+    if (Number.isFinite(ms) && ms > 0) return ms;
+  }
+  if (fallbackId) {
+    const m = /^char_(\d+)/.exec(fallbackId);
+    if (m) {
+      const ms = Number(m[1]);
+      if (Number.isFinite(ms) && ms > 0) return ms;
+    }
+  }
+  return 0;
+}
+
 function getStringField(fields: Record<string, unknown> | null, name: string): string | null {
   if (!fields || !fields[name]) return null;
   const f = fields[name] as { stringValue?: string; nullValue?: unknown };
@@ -946,6 +1079,41 @@ async function verifyBoothPlayPermission(
           !prizeBoothId || prizeBoothId === safeBoothId || boothPrizeId === lookupPrizeId;
         if (belongsToBooth && prizePriceCoins !== null && prizePriceCoins >= 0) {
           expectedPriceCoins = Math.round(prizePriceCoins);
+        }
+
+        // Enforce sequential character unlock order (oldest added character first)
+        const prizeType = getStringField(prizeFields, 'prizeType') || '';
+        const rewardCharacterId = getStringField(prizeFields, 'rewardCharacterId') || '';
+        if (belongsToBooth && prizeType === 'character' && rewardCharacterId) {
+          const [charDocs, dexDocs] = await Promise.all([
+            fetchFirestoreCollection('characters', idToken, 200),
+            fetchFirestoreCollection(`users/${encodeURIComponent(decoded.uid)}/pokedex`, idToken, 200),
+          ]);
+          const ordered = charDocs.sort((a, b) => {
+            const diff =
+              getTimestampFieldMillis(a.fields, 'createdAt', a.id, a.createTime) -
+              getTimestampFieldMillis(b.fields, 'createdAt', b.id, b.createTime);
+            if (diff !== 0) return diff;
+            return a.id.localeCompare(b.id);
+          });
+          const idx = ordered.findIndex((c) => c.id === rewardCharacterId);
+          if (idx > 0) {
+            const ownedIds = new Set(
+              dexDocs
+                .filter((d) => (getNumberField(d.fields, 'obtainCount') ?? 1) > 0)
+                .map((d) => d.id)
+            );
+            const prevChar = ordered[idx - 1];
+            const unlocked = ownedIds.has(rewardCharacterId) || ownedIds.has(prevChar.id);
+            if (!unlocked) {
+              const prevName = getStringField(prevChar.fields, 'name') || prevChar.id;
+              return {
+                allowed: false,
+                isAdmin,
+                reason: `このキャラクターは未解放です。先に「${prevName}」を獲得するとプレイできます。`,
+              };
+            }
+          }
         }
       }
     }
@@ -1396,6 +1564,126 @@ async function startServer() {
 
     broadcastStatus();
     res.json({ ok: true, cmd, status: buildPublicStatus() });
+  });
+
+  // Admin-only direct ESP32 control (no camera, coin, or play sequence required)
+  app.post('/api/admin/mqtt/control', async (req: Request, res: Response) => {
+    const authResult = await verifyCaller(req);
+    if (!authResult) {
+      res.status(401).json({ error: '管理者ログインが必要です。' });
+      return;
+    }
+    const isAdminUser = await checkIsAdmin(authResult.decoded, authResult.idToken);
+    if (!isAdminUser) {
+      res.status(403).json({ error: '管理者権限が必要です。' });
+      return;
+    }
+
+    const body = (req.body || {}) as { cmd?: unknown; keepHeartbeat?: unknown };
+    const cmd = typeof body.cmd === 'string' ? (body.cmd.trim().toUpperCase() as AdminManualCommand) : ('' as AdminManualCommand);
+    if (!VALID_ADMIN_COMMANDS.has(cmd)) {
+      res.status(400).json({ error: '不正な操作コマンドです。' });
+      return;
+    }
+
+    if (brokerState !== 'connected' || !mqttClient?.connected) {
+      res.status(503).json({ error: 'MQTTブローカーに接続されていません。' });
+      return;
+    }
+
+    if (cmd !== 'STOP' && activeSession !== null) {
+      res.status(409).json({
+        error: '現在プレイヤーが操作中のため手動操作できません（緊急停止は可能）。',
+      });
+      return;
+    }
+
+    let sentPayload: string = cmd;
+    let ok = false;
+
+    if (cmd === 'STOP') {
+      clearAdminManualTimers(true);
+      clearSessionTimers();
+      activeSession = null;
+      ok = publishPlaintext('STOP');
+      sentPayload = 'STOP';
+    } else if (cmd === 'START') {
+      if (adminManualCutoffTimer) {
+        clearTimeout(adminManualCutoffTimer);
+        adminManualCutoffTimer = null;
+      }
+      adminManualMoving = null;
+      ok = publishPlaintext('START');
+      sentPayload = 'START';
+      if (ok) {
+        adminManualActive = true;
+        startAdminHeartbeatLoop();
+      }
+    } else if (cmd === 'RIGHT_ON') {
+      if (adminManualCutoffTimer) clearTimeout(adminManualCutoffTimer);
+      ok = publishPlaintext('RIGHT_ON');
+      sentPayload = 'RIGHT_ON';
+      if (ok) {
+        adminManualMoving = 'RIGHT';
+        adminManualCutoffTimer = setTimeout(() => {
+          if (adminManualMoving === 'RIGHT') {
+            publishPlaintext('RIGHT_OFF');
+            adminManualMoving = null;
+            adminManualCutoffTimer = null;
+            broadcastStatus();
+          }
+        }, MAX_MOVE_DURATION_MS);
+      }
+    } else if (cmd === 'RIGHT_OFF') {
+      if (adminManualCutoffTimer) {
+        clearTimeout(adminManualCutoffTimer);
+        adminManualCutoffTimer = null;
+      }
+      adminManualMoving = null;
+      ok = publishPlaintext('RIGHT_OFF');
+      sentPayload = 'RIGHT_OFF';
+    } else if (cmd === 'BACK_ON') {
+      if (adminManualCutoffTimer) clearTimeout(adminManualCutoffTimer);
+      ok = publishPlaintext('BACK_ON');
+      sentPayload = 'BACK_ON';
+      if (ok) {
+        adminManualMoving = 'BACK';
+        adminManualCutoffTimer = setTimeout(() => {
+          if (adminManualMoving === 'BACK') {
+            publishPlaintext('BACK_OFF');
+            stopAdminHeartbeatLoop();
+            adminManualMoving = null;
+            adminManualActive = false;
+            adminManualCutoffTimer = null;
+            broadcastStatus();
+          }
+        }, MAX_MOVE_DURATION_MS);
+      }
+    } else if (cmd === 'BACK_OFF' || cmd === 'DROP') {
+      if (adminManualCutoffTimer) {
+        clearTimeout(adminManualCutoffTimer);
+        adminManualCutoffTimer = null;
+      }
+      stopAdminHeartbeatLoop();
+      adminManualMoving = null;
+      adminManualActive = false;
+      ok = publishPlaintext('BACK_OFF');
+      sentPayload = 'BACK_OFF';
+    } else if (cmd === 'HEARTBEAT') {
+      if (body.keepHeartbeat === true) {
+        startAdminHeartbeatLoop();
+        ok = publishPlaintext('HEARTBEAT');
+      } else if (body.keepHeartbeat === false) {
+        stopAdminHeartbeatLoop();
+        ok = true;
+      } else {
+        ok = publishPlaintext('HEARTBEAT');
+      }
+      sentPayload = 'HEARTBEAT';
+    }
+
+    broadcastStatus();
+    res.json({ ok, cmd, sentPayload, status: buildPublicStatus() });
   });
 
   // ============================================================

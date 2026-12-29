@@ -1,5 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  ArrowDown,
+  ArrowRight,
+  ArrowUp,
   CheckCircle2,
   Coins,
   Cpu,
@@ -10,11 +13,14 @@ import {
   OctagonAlert,
   Package,
   Pencil,
+  Play,
   Plus,
   Power,
+  Radio,
   Settings,
   ShieldCheck,
   Sparkles,
+  Square,
   Trash2,
   Trophy,
   Users,
@@ -44,6 +50,7 @@ import {
 } from '../lib/firebase';
 import { createHistoryExpiresAt } from '../lib/historyCleanup';
 import {
+  AdminManualCommand,
   INITIAL_SERVER_MQTT_STATUS,
   ServerMqttBridge,
   ServerMqttStatus,
@@ -152,6 +159,11 @@ export function AdminView() {
   const mqttRef = useRef<ServerMqttBridge | null>(null);
   const [testBoothId, setTestBoothId] = useState('');
   const [mqttStatus, setMqttStatus] = useState<ServerMqttStatus>(INITIAL_SERVER_MQTT_STATUS);
+  const [adminHoldDir, setAdminHoldDir] = useState<'RIGHT' | 'BACK' | null>(null);
+  const adminHoldDirRef = useRef<'RIGHT' | 'BACK' | null>(null);
+  const [adminCtrlBusy, setAdminCtrlBusy] = useState(false);
+  const [adminLastAction, setAdminLastAction] = useState<string>('');
+  const pulseTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     if (settings) {
@@ -226,10 +238,75 @@ export function AdminView() {
     mqttRef.current = bridge;
     bridge.startStream();
     return () => {
+      if (pulseTimerRef.current !== null) {
+        window.clearTimeout(pulseTimerRef.current);
+        pulseTimerRef.current = null;
+      }
+      if (adminHoldDirRef.current) {
+        const releaseCmd = adminHoldDirRef.current === 'RIGHT' ? 'RIGHT_OFF' : 'BACK_OFF';
+        adminHoldDirRef.current = null;
+        void bridge.sendAdminControl(releaseCmd);
+      }
       bridge.dispose();
       mqttRef.current = null;
     };
   }, []);
+
+  const runAdminControl = async (
+    cmd: AdminManualCommand,
+    options?: { keepHeartbeat?: boolean; silent?: boolean }
+  ) => {
+    const bridge = mqttRef.current;
+    if (!bridge) return;
+    const res = await bridge.sendAdminControl(cmd, options);
+    if (!res.ok) {
+      if (!options?.silent) showToast(res.error || 'コマンド送信に失敗しました。', 'error');
+      return;
+    }
+    const label = res.sentPayload ? `${cmd}（送信: ${res.sentPayload}）` : cmd;
+    setAdminLastAction(`${new Date().toLocaleTimeString('ja-JP')} ${label}`);
+    if (!options?.silent && (cmd === 'START' || cmd === 'DROP' || cmd === 'STOP')) {
+      showToast(`${label} を送信しました。`, 'info');
+    }
+  };
+
+  const handleAdminHoldStart = (dir: 'RIGHT' | 'BACK') => {
+    if (mqttStatus.brokerState !== 'connected' || mqttStatus.sessionActive) return;
+    if (adminHoldDirRef.current === dir) return;
+    if (pulseTimerRef.current !== null) {
+      window.clearTimeout(pulseTimerRef.current);
+      pulseTimerRef.current = null;
+    }
+    adminHoldDirRef.current = dir;
+    setAdminHoldDir(dir);
+    void runAdminControl(dir === 'RIGHT' ? 'RIGHT_ON' : 'BACK_ON', { silent: true });
+  };
+
+  const handleAdminHoldEnd = (dir: 'RIGHT' | 'BACK') => {
+    if (adminHoldDirRef.current !== dir) return;
+    adminHoldDirRef.current = null;
+    setAdminHoldDir(null);
+    void runAdminControl(dir === 'RIGHT' ? 'RIGHT_OFF' : 'BACK_OFF', { silent: true });
+  };
+
+  const handleAdminPulse = async (dir: 'RIGHT' | 'BACK', durationMs = 500) => {
+    if (mqttStatus.brokerState !== 'connected' || mqttStatus.sessionActive || adminCtrlBusy) return;
+    if (pulseTimerRef.current !== null) {
+      window.clearTimeout(pulseTimerRef.current);
+      pulseTimerRef.current = null;
+    }
+    setAdminCtrlBusy(true);
+    setAdminHoldDir(dir);
+    adminHoldDirRef.current = dir;
+    await runAdminControl(dir === 'RIGHT' ? 'RIGHT_ON' : 'BACK_ON', { silent: true });
+    pulseTimerRef.current = window.setTimeout(() => {
+      pulseTimerRef.current = null;
+      adminHoldDirRef.current = null;
+      setAdminHoldDir(null);
+      setAdminCtrlBusy(false);
+      void runAdminControl(dir === 'RIGHT' ? 'RIGHT_OFF' : 'BACK_OFF', { silent: true });
+    }, durationMs);
+  };
 
   if (!firebaseUser) {
     return (
@@ -1059,16 +1136,31 @@ export function AdminView() {
                 <span className="text-zinc-300">獲得時に図鑑解放するキャラクター</span>
                 <select
                   value={pRewardCharacterId}
-                  onChange={(e) => setPRewardCharacterId(e.target.value)}
+                  onChange={(e) => {
+                    const nextId = e.target.value;
+                    setPRewardCharacterId(nextId);
+                    const ch = characters.find((c) => c.id === nextId);
+                    if (ch) {
+                      setPTitle(ch.name);
+                      setPImageUrl(ch.imageUrl || '');
+                      setPDesc(ch.description || '');
+                      if (ch.series) {
+                        setPCategory(ch.series);
+                      }
+                    }
+                  }}
                   className="w-full min-h-[40px] px-3 rounded-xl bg-[#18181f] border border-white/10 text-white"
                 >
                   <option value="">キャラクターを選択...</option>
-                  {characters.map((ch) => (
+                  {characters.map((ch, idx) => (
                     <option key={ch.id} value={ch.id}>
-                      {ch.name}
+                      No.{idx + 1} {ch.name}
                     </option>
                   ))}
                 </select>
+                <span className="block text-[10px] text-zinc-400">
+                  ※ キャラクターを選ぶと景品名・画像・カテゴリ・説明が自動入力されます（手動で変更可能）。獲得順はNo.1から順に解放されます。
+                </span>
               </label>
             )}
             <label className="block space-y-1">
@@ -1437,60 +1529,265 @@ export function AdminView() {
         </div>
       )}
 
-      {/* Relay Hardware Test Tab (Server-side MQTT Secrets, Simulation Mode) */}
+      {/* Relay Hardware Test & Direct ESP32 Manual Control Tab (Camera-free, Server-side MQTT Secrets) */}
       {tab === 'relay' && (
-        <div className="bg-[#23232b] border border-white/10 rounded-2xl p-5 space-y-4 text-xs">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h2 className="text-sm font-bold text-white">ESP32 MQTT状態・緊急停止（シミュレーションモード）</h2>
-            <span className={mqttStatus.esp32Status === 'ONLINE' ? 'text-emerald-400 font-semibold' : 'text-red-400 font-semibold'}>
-              ESP32: {mqttStatus.esp32Status} / 遅延: {mqttStatus.latencyText}
-            </span>
+        <div className="space-y-4">
+          <div className="bg-[#23232b] border border-white/10 rounded-2xl p-5 space-y-4 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-sm font-bold text-white flex items-center gap-2">
+                <Cpu className="w-4 h-4 text-violet-400" />
+                ESP32 手動操作・MQTT状態（カメラ不要）
+              </h2>
+              <span className={mqttStatus.esp32Status === 'ONLINE' ? 'text-emerald-400 font-semibold' : 'text-red-400 font-semibold'}>
+                ESP32: {mqttStatus.esp32Status} / 遅延: {mqttStatus.latencyText}
+              </span>
+            </div>
+
+            <p className="text-zinc-400 leading-relaxed">
+              カメラ映像なしでもESP32実機を直接操作できます。MQTT認証情報はサーバー側Secrets（<code className="text-violet-300">MQTT_USERNAME</code> / <code className="text-violet-300">MQTT_PASSWORD</code>）で管理されています。安全のため移動信号は最大10秒で自動OFFされます。
+            </p>
+
+            <div className="bg-[#18181f] border border-white/10 rounded-xl p-3 font-mono text-[11px] space-y-1 text-zinc-300">
+              <p>Secrets設定: <span className={mqttStatus.credentialsConfigured ? 'text-emerald-400' : 'text-red-400'}>{mqttStatus.credentialsConfigured ? '設定済み' : '未設定'}</span></p>
+              <p>ブローカー状態: <span className={mqttStatus.brokerState === 'connected' ? 'text-emerald-400' : 'text-amber-300'}>{mqttStatus.brokerState}</span></p>
+              <p>制御トピック: {mqttStatus.controlTopic}</p>
+              <p>状態トピック: {mqttStatus.statusTopic}</p>
+              <p>最終受信: {mqttStatus.lastStatusText || 'なし'}</p>
+              <p>最終送信: {mqttStatus.lastCommandSent || 'なし'}</p>
+              <p>
+                手動ハートビート:{' '}
+                <span className={mqttStatus.adminManualHeartbeatActive ? 'text-emerald-400 font-semibold' : 'text-zinc-400'}>
+                  {mqttStatus.adminManualHeartbeatActive ? '送信中（自動停止タイマー付き）' : '停止中'}
+                </span>
+              </p>
+            </div>
+
+            <div className="flex flex-wrap gap-2 items-center">
+              <select
+                value={testBoothId}
+                onChange={(e) => setTestBoothId(e.target.value)}
+                className="min-h-[40px] px-3 rounded-xl bg-[#18181f] border border-white/10 text-white"
+              >
+                {booths.length === 0 ? <option value="">ブース未登録</option> : booths.map((b) => <option key={b.id} value={b.id}>{b.code} — {b.name}</option>)}
+              </select>
+              <button
+                type="button"
+                onClick={async () => {
+                  const r = await mqttRef.current?.triggerReconnect();
+                  if (!r?.ok) showToast(r?.error || '再接続できませんでした。', 'error');
+                  else showToast('サーバーMQTTの再接続を実行しました。', 'info');
+                }}
+                className="min-h-[40px] px-4 rounded-xl bg-violet-600 hover:bg-violet-500 text-white font-semibold"
+              >
+                MQTT再接続
+              </button>
+              <button
+                type="button"
+                disabled={mqttStatus.brokerState !== 'connected'}
+                onClick={() => {
+                  if (pulseTimerRef.current !== null) {
+                    window.clearTimeout(pulseTimerRef.current);
+                    pulseTimerRef.current = null;
+                  }
+                  adminHoldDirRef.current = null;
+                  setAdminHoldDir(null);
+                  setAdminCtrlBusy(false);
+                  void runAdminControl('STOP');
+                }}
+                className="min-h-[40px] px-4 rounded-xl bg-red-600/25 border border-red-500/40 text-red-200 font-semibold disabled:opacity-40 flex items-center gap-1.5"
+              >
+                <Square className="w-3.5 h-3.5 fill-current" />
+                緊急停止（STOP）
+              </button>
+            </div>
           </div>
 
-          <p className="text-zinc-400 leading-relaxed">
-            MQTT認証情報はサーバー側Secrets（<code className="text-violet-300">MQTT_USERNAME</code> / <code className="text-violet-300">MQTT_PASSWORD</code>）で管理されています。ブラウザからの認証情報入力は不要です。現在リレーは未接続のシミュレーションモードです。
-          </p>
+          {/* Direct ESP32 Manual Control Deck */}
+          <div className="bg-[#23232b] border border-violet-500/30 rounded-2xl p-5 space-y-4 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                <Gamepad2 className="w-4 h-4 text-violet-400" />
+                ダイレクト操作コントローラー
+              </h3>
+              <span
+                className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border ${
+                  mqttStatus.sessionActive
+                    ? 'bg-amber-500/15 border-amber-500/30 text-amber-200'
+                    : mqttStatus.brokerState === 'connected'
+                      ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-300'
+                      : 'bg-zinc-700/40 border-white/10 text-zinc-400'
+                }`}
+              >
+                {mqttStatus.sessionActive
+                  ? 'プレイヤー操作中（STOPのみ可）'
+                  : mqttStatus.brokerState === 'connected'
+                    ? '操作可能'
+                    : 'ブローカー未接続'}
+              </span>
+            </div>
 
-          <div className="bg-[#18181f] border border-white/10 rounded-xl p-3 font-mono text-[11px] space-y-1 text-zinc-300">
-            <p>Secrets設定: <span className={mqttStatus.credentialsConfigured ? 'text-emerald-400' : 'text-red-400'}>{mqttStatus.credentialsConfigured ? '設定済み' : '未設定'}</span></p>
-            <p>ブローカー状態: {mqttStatus.brokerState}</p>
-            <p>制御トピック: {mqttStatus.controlTopic}</p>
-            <p>状態トピック: {mqttStatus.statusTopic}</p>
-            <p>最終受信: {mqttStatus.lastStatusText || 'なし'}</p>
-            <p>最終送信: {mqttStatus.lastCommandSent || 'なし'}</p>
-          </div>
+            {mqttStatus.esp32Status === 'OFFLINE' && mqttStatus.brokerState === 'connected' && (
+              <div className="bg-amber-500/10 border border-amber-500/30 rounded-xl px-3 py-2 text-[11px] text-amber-200">
+                ※ 現在ESP32の状態通知は OFFLINE ですが、デバッグ用にコマンドは直接送信できます。
+              </div>
+            )}
 
-          <div className="flex flex-wrap gap-2 items-center">
-            <select
-              value={testBoothId}
-              onChange={(e) => setTestBoothId(e.target.value)}
-              className="min-h-[40px] px-3 rounded-xl bg-[#18181f] border border-white/10 text-white"
-            >
-              {booths.length === 0 ? <option value="">ブース未登録</option> : booths.map((b) => <option key={b.id} value={b.id}>{b.code} — {b.name}</option>)}
-            </select>
-            <button
-              type="button"
-              onClick={async () => {
-                const r = await mqttRef.current?.triggerReconnect();
-                if (!r?.ok) showToast(r?.error || '再接続できませんでした。', 'error');
-                else showToast('サーバーMQTTの再接続を実行しました。', 'info');
-              }}
-              className="min-h-[40px] px-4 rounded-xl bg-violet-600 hover:bg-violet-500 text-white font-semibold"
-            >
-              MQTT再接続
-            </button>
-            <button
-              type="button"
-              disabled={!selectedTestBooth || mqttStatus.brokerState !== 'connected'}
-              onClick={async () => {
-                if (!selectedTestBooth) return;
-                const ok = await mqttRef.current?.sendStop(selectedTestBooth.id, 'admin_stop');
-                showToast(ok ? 'STOP信号を送信しました。' : 'STOP送信に失敗しました。', ok ? 'info' : 'error');
-              }}
-              className="min-h-[40px] px-4 rounded-xl bg-red-600/25 border border-red-500/40 text-red-200 font-semibold disabled:opacity-40"
-            >
-              緊急停止（STOP）
-            </button>
+            {/* Start & Heartbeat */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <button
+                type="button"
+                disabled={mqttStatus.brokerState !== 'connected' || mqttStatus.sessionActive}
+                onClick={() => void runAdminControl('START')}
+                className="min-h-[48px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-sm disabled:opacity-40 flex items-center justify-center gap-2 transition-colors"
+              >
+                <Play className="w-4 h-4 fill-current" />
+                開始（START）
+              </button>
+              <button
+                type="button"
+                disabled={mqttStatus.brokerState !== 'connected' || mqttStatus.sessionActive}
+                onClick={() =>
+                  void runAdminControl('HEARTBEAT', {
+                    keepHeartbeat: !mqttStatus.adminManualHeartbeatActive,
+                  })
+                }
+                className={`min-h-[48px] px-4 rounded-xl border font-semibold text-xs disabled:opacity-40 flex items-center justify-center gap-2 transition-colors ${
+                  mqttStatus.adminManualHeartbeatActive
+                    ? 'bg-violet-600/30 border-violet-400 text-violet-100'
+                    : 'bg-[#18181f] border-white/15 text-zinc-200 hover:bg-white/5'
+                }`}
+              >
+                <Radio className={`w-4 h-4 ${mqttStatus.adminManualHeartbeatActive ? 'animate-pulse text-emerald-400' : 'text-zinc-400'}`} />
+                {mqttStatus.adminManualHeartbeatActive ? 'HEARTBEAT停止' : 'HEARTBEAT連続送信'}
+              </button>
+            </div>
+
+            {/* Hold-to-Move + Drop Controls */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <button
+                type="button"
+                disabled={mqttStatus.brokerState !== 'connected' || mqttStatus.sessionActive}
+                onPointerDown={(e) => {
+                  e.preventDefault();
+                  handleAdminHoldStart('RIGHT');
+                }}
+                onPointerUp={() => handleAdminHoldEnd('RIGHT')}
+                onPointerCancel={() => handleAdminHoldEnd('RIGHT')}
+                onPointerLeave={() => handleAdminHoldEnd('RIGHT')}
+                onContextMenu={(e) => e.preventDefault()}
+                className={`min-h-[84px] px-4 rounded-2xl border-2 font-bold text-base touch-none select-none disabled:opacity-40 flex flex-col items-center justify-center gap-1 transition-all ${
+                  adminHoldDir === 'RIGHT' || mqttStatus.adminManualMoving === 'RIGHT'
+                    ? 'bg-sky-500 border-sky-300 text-white scale-[0.98]'
+                    : 'bg-sky-600/20 border-sky-500/40 text-sky-100 hover:bg-sky-600/30'
+                }`}
+              >
+                <ArrowRight className="w-6 h-6" />
+                <span>右（長押し）</span>
+                <span className="text-[10px] font-mono opacity-80">RIGHT_ON / OFF</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={mqttStatus.brokerState !== 'connected' || mqttStatus.sessionActive}
+                onPointerDown={(e) => {
+                  e.preventDefault();
+                  handleAdminHoldStart('BACK');
+                }}
+                onPointerUp={() => handleAdminHoldEnd('BACK')}
+                onPointerCancel={() => handleAdminHoldEnd('BACK')}
+                onPointerLeave={() => handleAdminHoldEnd('BACK')}
+                onContextMenu={(e) => e.preventDefault()}
+                className={`min-h-[84px] px-4 rounded-2xl border-2 font-bold text-base touch-none select-none disabled:opacity-40 flex flex-col items-center justify-center gap-1 transition-all ${
+                  adminHoldDir === 'BACK' || mqttStatus.adminManualMoving === 'BACK'
+                    ? 'bg-indigo-500 border-indigo-300 text-white scale-[0.98]'
+                    : 'bg-indigo-600/20 border-indigo-500/40 text-indigo-100 hover:bg-indigo-600/30'
+                }`}
+              >
+                <ArrowUp className="w-6 h-6" />
+                <span>奥（長押し）</span>
+                <span className="text-[10px] font-mono opacity-80">BACK_ON / OFF</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={mqttStatus.brokerState !== 'connected' || mqttStatus.sessionActive}
+                onClick={() => void runAdminControl('DROP')}
+                className="min-h-[84px] px-4 rounded-2xl border-2 bg-amber-600/20 border-amber-500/40 hover:bg-amber-600/30 text-amber-100 font-bold text-base disabled:opacity-40 flex flex-col items-center justify-center gap-1 transition-all active:scale-[0.98]"
+              >
+                <ArrowDown className="w-6 h-6" />
+                <span>下・下降</span>
+                <span className="text-[10px] font-mono opacity-80">BACK_OFF送信</span>
+              </button>
+            </div>
+
+            {/* 0.5s pulse tests & manual OFF safety buttons */}
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1">
+              <button
+                type="button"
+                disabled={mqttStatus.brokerState !== 'connected' || mqttStatus.sessionActive || adminCtrlBusy}
+                onClick={() => void handleAdminPulse('RIGHT', 500)}
+                className="min-h-[40px] px-3 rounded-xl bg-[#18181f] border border-white/10 hover:bg-white/5 text-zinc-200 font-semibold disabled:opacity-40"
+              >
+                右 0.5秒送り
+              </button>
+              <button
+                type="button"
+                disabled={mqttStatus.brokerState !== 'connected' || mqttStatus.sessionActive || adminCtrlBusy}
+                onClick={() => void handleAdminPulse('BACK', 500)}
+                className="min-h-[40px] px-3 rounded-xl bg-[#18181f] border border-white/10 hover:bg-white/5 text-zinc-200 font-semibold disabled:opacity-40"
+              >
+                奥 0.5秒送り
+              </button>
+              <button
+                type="button"
+                disabled={mqttStatus.brokerState !== 'connected' || mqttStatus.sessionActive}
+                onClick={() => {
+                  adminHoldDirRef.current = null;
+                  setAdminHoldDir(null);
+                  void runAdminControl('RIGHT_OFF', { silent: true });
+                }}
+                className="min-h-[40px] px-3 rounded-xl bg-[#18181f] border border-white/10 hover:bg-white/5 text-zinc-300 font-mono text-[11px] disabled:opacity-40"
+              >
+                RIGHT_OFF
+              </button>
+              <button
+                type="button"
+                disabled={mqttStatus.brokerState !== 'connected' || mqttStatus.sessionActive}
+                onClick={() => {
+                  adminHoldDirRef.current = null;
+                  setAdminHoldDir(null);
+                  void runAdminControl('BACK_OFF', { silent: true });
+                }}
+                className="min-h-[40px] px-3 rounded-xl bg-[#18181f] border border-white/10 hover:bg-white/5 text-zinc-300 font-mono text-[11px] disabled:opacity-40"
+              >
+                BACK_OFF
+              </button>
+            </div>
+
+            {/* Big Emergency Stop + Last Action */}
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-2 border-t border-white/10">
+              <div className="text-[11px] text-zinc-400 font-mono">
+                {adminLastAction ? `直近操作: ${adminLastAction}` : '直近操作: なし'}
+              </div>
+              <button
+                type="button"
+                disabled={mqttStatus.brokerState !== 'connected'}
+                onClick={() => {
+                  if (pulseTimerRef.current !== null) {
+                    window.clearTimeout(pulseTimerRef.current);
+                    pulseTimerRef.current = null;
+                  }
+                  adminHoldDirRef.current = null;
+                  setAdminHoldDir(null);
+                  setAdminCtrlBusy(false);
+                  void runAdminControl('STOP');
+                }}
+                className="min-h-[44px] px-5 rounded-xl bg-red-600 hover:bg-red-500 text-white font-bold text-xs disabled:opacity-40 flex items-center justify-center gap-1.5"
+              >
+                <OctagonAlert className="w-4 h-4" />
+                停止 / リセット（STOP）
+              </button>
+            </div>
           </div>
         </div>
       )}
@@ -1756,16 +2053,27 @@ export function AdminView() {
                 <span className="text-zinc-300">解放キャラクター</span>
                 <select
                   value={editPrizeRewardCharId}
-                  onChange={(e) => setEditPrizeRewardCharId(e.target.value)}
+                  onChange={(e) => {
+                    const nextId = e.target.value;
+                    setEditPrizeRewardCharId(nextId);
+                    const ch = characters.find((c) => c.id === nextId);
+                    if (ch) {
+                      setEditPrizeTitle(ch.name);
+                      setEditPrizeImageUrl(ch.imageUrl || '');
+                    }
+                  }}
                   className="w-full min-h-[42px] px-3 rounded-xl bg-[#18181f] border border-white/10 text-white"
                 >
                   <option value="">キャラクターを選択...</option>
-                  {characters.map((ch) => (
+                  {characters.map((ch, idx) => (
                     <option key={ch.id} value={ch.id}>
-                      {ch.name}
+                      No.{idx + 1} {ch.name}
                     </option>
                   ))}
                 </select>
+                <span className="block text-[10px] text-zinc-400">
+                  ※ 選択すると景品名・画像URLが自動入力されます（手動変更可）。
+                </span>
               </label>
             )}
             <p className="text-[11px] text-zinc-400">

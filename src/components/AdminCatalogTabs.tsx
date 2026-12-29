@@ -727,19 +727,22 @@ export function AdminCharactersTab({ characters, users, showToast }: AdminCharac
             登録されたキャラクターはまだありません。
           </div>
         ) : (
-          characters.map((ch) => {
+          characters.map((ch, idx) => {
             const rMeta = RARITY_META[ch.rarity || 'common'];
             return (
               <div
                 key={ch.id}
                 className={`bg-[#23232b] border ${rMeta.borderClass} rounded-xl p-3 flex items-center gap-3 text-xs`}
               >
-                <div className="w-16 h-16 rounded-xl bg-[#18181f] border border-white/10 overflow-hidden shrink-0 flex items-center justify-center">
+                <div className="w-16 h-16 rounded-xl bg-[#18181f] border border-white/10 overflow-hidden shrink-0 flex items-center justify-center relative">
                   {ch.imageUrl ? (
                     <img src={ch.imageUrl} alt={ch.name} className="w-full h-full object-cover" />
                   ) : (
                     <Sparkles className="w-6 h-6 text-amber-300" />
                   )}
+                  <span className="absolute top-1 left-1 px-1 py-0.5 rounded bg-black/75 text-[9px] font-mono text-zinc-200 leading-none tabular-nums">
+                    No.{idx + 1}
+                  </span>
                 </div>
                 <div className="flex-1 min-w-0 space-y-1">
                   <div className="flex items-center gap-1.5">
@@ -748,6 +751,9 @@ export function AdminCharactersTab({ characters, users, showToast }: AdminCharac
                     </span>
                     <span className="font-bold text-white truncate">{ch.name}</span>
                   </div>
+                  <p className="text-[10px] text-zinc-500">
+                    {idx === 0 ? '解放順 #1（最初からプレイ可）' : `解放順 #${idx + 1}（#${idx}獲得で解放）`}
+                  </p>
                   {ch.series && <p className="text-[11px] text-zinc-400 truncate">{ch.series}</p>}
                   <div className="flex items-center gap-1.5 pt-0.5">
                     <button

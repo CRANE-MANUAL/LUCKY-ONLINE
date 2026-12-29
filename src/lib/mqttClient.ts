@@ -23,6 +23,16 @@ export type PlaintextCraneCommand =
   | 'BACK_OFF'
   | 'STOP';
 
+export type AdminManualCommand =
+  | 'START'
+  | 'RIGHT_ON'
+  | 'RIGHT_OFF'
+  | 'BACK_ON'
+  | 'BACK_OFF'
+  | 'DROP'
+  | 'STOP'
+  | 'HEARTBEAT';
+
 export type ServerSessionStage =
   | 'idle'
   | 'started'
@@ -49,6 +59,9 @@ export interface ServerMqttStatus {
   activeBoothId: string | null;
   activeStage: ServerSessionStage;
   activeDropEndsAt?: number | null;
+  adminManualActive?: boolean;
+  adminManualMoving?: 'RIGHT' | 'BACK' | null;
+  adminManualHeartbeatActive?: boolean;
   updatedAt: number;
 }
 
@@ -69,6 +82,9 @@ export const INITIAL_SERVER_MQTT_STATUS: ServerMqttStatus = {
   activeBoothId: null,
   activeStage: 'idle',
   activeDropEndsAt: null,
+  adminManualActive: false,
+  adminManualMoving: null,
+  adminManualHeartbeatActive: false,
   updatedAt: 0,
 };
 
@@ -255,6 +271,47 @@ export class ServerMqttBridge {
     this.stopKeepalive();
     const res = await this.sendCommand(boothId, 'STOP', sessionId, { tabId });
     return res.ok;
+  }
+
+  public async sendAdminControl(
+    cmd: AdminManualCommand,
+    options?: { keepHeartbeat?: boolean }
+  ): Promise<{ ok: boolean; error?: string; sentPayload?: string; status?: ServerMqttStatus }> {
+    const token = await this.getIdToken();
+    if (!token) return { ok: false, error: '管理者ログインが必要です。' };
+    try {
+      const res = await fetch(apiUrl('/api/admin/mqtt/control'), {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          cmd,
+          ...(typeof options?.keepHeartbeat === 'boolean'
+            ? { keepHeartbeat: options.keepHeartbeat }
+            : {}),
+        }),
+      });
+      const json = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+        sentPayload?: string;
+        status?: ServerMqttStatus;
+      };
+      if (!res.ok) {
+        return { ok: false, error: json.error || `操作送信エラー (${res.status})` };
+      }
+      if (json.status) {
+        this.onStatus(json.status);
+      }
+      return { ok: Boolean(json.ok), sentPayload: json.sentPayload, status: json.status };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : '通信エラーが発生しました。',
+      };
+    }
   }
 
   public async triggerReconnect(): Promise<{ ok: boolean; error?: string }> {

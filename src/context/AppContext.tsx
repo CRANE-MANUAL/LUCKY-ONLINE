@@ -14,6 +14,7 @@ import {
   where,
 } from 'firebase/firestore';
 import { apiUrl } from '../lib/api';
+import { sortCharactersByOrder } from '../lib/characterUnlock';
 import {
   auth,
   BOOTSTRAP_ADMIN_EMAIL,
@@ -703,8 +704,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       q,
       (snap) => {
         const rows = snap.docs.map((d) => ({ ...(d.data() as CharacterDefinition), id: d.id }));
-        rows.sort((a, b) => (a.createdAt?.toMillis?.() || 0) - (b.createdAt?.toMillis?.() || 0));
-        setCharacters(rows);
+        setCharacters(sortCharactersByOrder(rows));
       },
       (err) => {
         console.warn('Characters listener error:', err.message);

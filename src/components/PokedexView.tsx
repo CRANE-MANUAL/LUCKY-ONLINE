@@ -93,6 +93,8 @@ export function PokedexView() {
           {characters.map((ch, idx) => {
             const obtainCount = ownedMap.get(ch.id) || 0;
             const unlocked = obtainCount > 0;
+            const prevChar = idx > 0 ? characters[idx - 1] : null;
+            const canChallenge = idx === 0 || (prevChar !== null && ownedMap.has(prevChar.id));
             const rMeta = RARITY_META[ch.rarity || 'common'];
             return (
               <button
@@ -105,7 +107,9 @@ export function PokedexView() {
                 className={`text-left bg-[#23232b] border rounded-2xl p-3 space-y-2.5 transition-all ${
                   unlocked
                     ? `${rMeta.borderClass} hover:bg-[#2a2a34] cursor-pointer`
-                    : 'border-white/5 opacity-75 cursor-default'
+                    : canChallenge
+                      ? 'border-violet-400/40 opacity-90 cursor-default'
+                      : 'border-white/5 opacity-70 cursor-default'
                 }`}
               >
                 <div className="aspect-square rounded-xl bg-[#16151d] border border-white/10 overflow-hidden relative flex items-center justify-center">
@@ -130,6 +134,11 @@ export function PokedexView() {
                       ×{obtainCount}
                     </span>
                   )}
+                  {!unlocked && canChallenge && (
+                    <span className="absolute bottom-1.5 right-1.5 px-1.5 py-0.5 rounded bg-violet-600/90 text-[9px] font-bold text-white">
+                      挑戦可
+                    </span>
+                  )}
                 </div>
                 <div className="space-y-1">
                   <div className="flex items-center gap-1.5">
@@ -140,8 +149,12 @@ export function PokedexView() {
                       {unlocked ? ch.name : '???'}
                     </span>
                   </div>
-                  <p className="text-[10px] text-zinc-400 truncate">
-                    {unlocked ? ch.series || 'シリーズ未設定' : '未獲得'}
+                  <p className={`text-[10px] truncate ${!unlocked && canChallenge ? 'text-violet-300 font-semibold' : 'text-zinc-400'}`}>
+                    {unlocked
+                      ? ch.series || 'シリーズ未設定'
+                      : canChallenge
+                        ? 'アンロック済み（獲得可能）'
+                        : `No.${String(idx).padStart(3, '0')}獲得で解放`}
                   </p>
                 </div>
               </button>

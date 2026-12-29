@@ -2,12 +2,14 @@ import React, { useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ChevronRight,
+  Lock,
   Package,
   Search,
   Settings,
   Trophy,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
+import { buildOwnedCharacterIdSet, getPrizeCharacterUnlockInfo } from '../lib/characterUnlock';
 import { isSafeHttpUrl } from '../lib/firebase';
 import { Booth, Prize } from '../types';
 
@@ -26,6 +28,9 @@ interface PlayablePrizeItem {
   hasEmptyBooth: boolean;
   totalQueueCount: number;
   searchableText: string;
+  charLocked?: boolean;
+  charOrderNumber?: number;
+  charPrevName?: string;
 }
 
 function isBoothOccupied(booth: Booth): boolean {
@@ -37,15 +42,28 @@ function isBoothOccupied(booth: Booth): boolean {
 function PrizePlayCard({
   item,
   onOpen,
+  onLockedClick,
 }: {
   item: PlayablePrizeItem;
   onOpen: (boothId: string, prizeId?: string) => void;
+  onLockedClick: (item: PlayablePrizeItem) => void;
 }) {
+  const locked = Boolean(item.charLocked);
   return (
     <button
       type="button"
-      onClick={() => onOpen(item.boothId, item.prizeId)}
-      className="group bg-[#23232b] hover:bg-[#2a2a35] border border-white/10 rounded-xl overflow-hidden flex flex-col text-left transition-colors active:scale-[0.99]"
+      onClick={() => {
+        if (locked) {
+          onLockedClick(item);
+          return;
+        }
+        onOpen(item.boothId, item.prizeId);
+      }}
+      className={`group bg-[#23232b] border rounded-xl overflow-hidden flex flex-col text-left transition-colors ${
+        locked
+          ? 'border-white/5 opacity-80 cursor-not-allowed'
+          : 'hover:bg-[#2a2a35] border-white/10 active:scale-[0.99]'
+      }`}
     >
       <div className="relative aspect-square w-full bg-[#2a2a35] flex items-center justify-center overflow-hidden">
         {isSafeHttpUrl(item.imageUrl) ? (
@@ -53,10 +71,25 @@ function PrizePlayCard({
             src={item.imageUrl}
             alt={item.title}
             referrerPolicy="no-referrer"
-            className="w-full h-full object-cover"
+            className={`w-full h-full object-cover ${locked ? 'grayscale brightness-50' : ''}`}
           />
         ) : (
-          <Package className="w-8 h-8 text-violet-400/50" />
+          <Package className={`w-8 h-8 ${locked ? 'text-zinc-600' : 'text-violet-400/50'}`} />
+        )}
+
+        {locked && (
+          <div className="absolute inset-0 bg-black/55 flex flex-col items-center justify-center gap-1 px-1 text-center">
+            <Lock className="w-6 h-6 text-zinc-200" />
+            <span className="text-[10px] font-bold text-zinc-100 leading-tight">
+              未解放
+            </span>
+          </div>
+        )}
+
+        {typeof item.charOrderNumber === 'number' && item.charOrderNumber > 0 && (
+          <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded bg-black/75 text-[9px] sm:text-[10px] font-mono font-bold text-amber-300 leading-none tabular-nums">
+            No.{item.charOrderNumber}
+          </span>
         )}
 
         {item.sizeText && (
@@ -78,20 +111,45 @@ function PrizePlayCard({
             </span>
             <span
               className={`font-semibold truncate ${
-                item.hasEmptyBooth ? 'text-emerald-400' : 'text-violet-300'
+                locked
+                  ? 'text-zinc-500'
+                  : item.hasEmptyBooth
+                    ? 'text-emerald-400'
+                    : 'text-violet-300'
               }`}
             >
-              {item.hasEmptyBooth ? '空台' : `待機 ${item.totalQueueCount}`}
+              {locked ? 'ロック中' : item.hasEmptyBooth ? '空台' : `待機 ${item.totalQueueCount}`}
             </span>
           </div>
-          {typeof item.winRewardPoints === 'number' && (
-            <p className="text-[9px] sm:text-[10px] text-amber-300/90 font-medium tabular-nums leading-none">
-              獲得 +{item.winRewardPoints} LP
+          {locked && item.charPrevName ? (
+            <p className="text-[9px] sm:text-[10px] text-amber-200/80 font-medium truncate leading-none">
+              「{item.charPrevName}」で解放
             </p>
+          ) : (
+            typeof item.winRewardPoints === 'number' && (
+              <p className="text-[9px] sm:text-[10px] text-amber-300/90 font-medium tabular-nums leading-none">
+                獲得 +{item.winRewardPoints} LP
+              </p>
+            )
           )}
 
-          <span className="w-full min-h-[30px] sm:min-h-[34px] px-2 py-1 rounded-lg bg-violet-600 group-hover:bg-violet-500 text-white text-[11px] sm:text-xs font-semibold flex items-center justify-center whitespace-nowrap">
-            {item.hasEmptyBooth ? 'プレイ' : '予約・観戦'}
+          <span
+            className={`w-full min-h-[30px] sm:min-h-[34px] px-2 py-1 rounded-lg text-[11px] sm:text-xs font-semibold flex items-center justify-center gap-1 whitespace-nowrap ${
+              locked
+                ? 'bg-zinc-700/80 text-zinc-300'
+                : 'bg-violet-600 group-hover:bg-violet-500 text-white'
+            }`}
+          >
+            {locked ? (
+              <>
+                <Lock className="w-3 h-3" />
+                未解放
+              </>
+            ) : item.hasEmptyBooth ? (
+              'プレイ'
+            ) : (
+              '予約・観戦'
+            )}
           </span>
         </div>
       </div>
@@ -100,9 +158,27 @@ function PrizePlayCard({
 }
 
 export function HomeAndBoothsView({ mode }: { mode: 'home' | 'booths' }) {
-  const { booths, boothsLoading, prizes, notices, settings, winRewardPoints, isAdmin, navigate } = useApp();
+  const {
+    firebaseUser,
+    guestState,
+    booths,
+    boothsLoading,
+    prizes,
+    characters,
+    pokedex,
+    notices,
+    settings,
+    winRewardPoints,
+    isAdmin,
+    navigate,
+    showToast,
+  } = useApp();
   const [search, setSearch] = useState('');
   const [category, setCategory] = useState('ALL');
+  const ownedCharIds = useMemo(
+    () => buildOwnedCharacterIdSet(firebaseUser ? pokedex : guestState.pokedex || []),
+    [firebaseUser, pokedex, guestState.pokedex]
+  );
   // Show all active booths (not stopped / emergency stopped), even if ESP32 or camera is offline
   const liveBooths = useMemo(
     () => booths.filter((b) => b.status === 'active' && !b.emergencyStopped),
@@ -143,6 +219,8 @@ export function HomeAndBoothsView({ mode }: { mode: 'home' | 'booths' }) {
           ? prize.winRewardPoints
           : winRewardPoints;
 
+      const unlockInfo = getPrizeCharacterUnlockInfo(prize, characters, ownedCharIds);
+
       items.push({
         key: `prize:${prize.id}:booth:${booth.id}`,
         prizeId: prize.id,
@@ -157,6 +235,9 @@ export function HomeAndBoothsView({ mode }: { mode: 'home' | 'booths' }) {
         boothCount: 1,
         hasEmptyBooth: !isBoothOccupied(booth),
         totalQueueCount: booth.queueCount || 0,
+        charLocked: unlockInfo?.locked ?? false,
+        charOrderNumber: unlockInfo?.orderNumber || undefined,
+        charPrevName: unlockInfo?.prevCharacter?.name || undefined,
         searchableText: [
           prize.title,
           prize.category,
@@ -237,6 +318,9 @@ export function HomeAndBoothsView({ mode }: { mode: 'home' | 'booths' }) {
       const totalQueueCount = g.booths.reduce((sum, b) => sum + (b.queueCount || 0), 0);
       const minPrice = g.priceOverride ?? Math.min(...g.booths.map((b) => b.priceCoins));
 
+      const matchedPrizeObj = g.prizeId ? prizeById.get(g.prizeId) : undefined;
+      const unlockInfo = getPrizeCharacterUnlockInfo(matchedPrizeObj, characters, ownedCharIds);
+
       items.push({
         key,
         prizeId: g.prizeId,
@@ -251,12 +335,15 @@ export function HomeAndBoothsView({ mode }: { mode: 'home' | 'booths' }) {
         boothCount: g.booths.length,
         hasEmptyBooth,
         totalQueueCount,
+        charLocked: unlockInfo?.locked ?? false,
+        charOrderNumber: unlockInfo?.orderNumber || undefined,
+        charPrevName: unlockInfo?.prevCharacter?.name || undefined,
         searchableText: [g.title, g.category, ...g.extraTerms].join(' ').toLowerCase(),
       });
     }
 
     return items;
-  }, [liveBooths, prizes, winRewardPoints]);
+  }, [liveBooths, prizes, winRewardPoints, characters, ownedCharIds]);
 
   const categories = useMemo(() => {
     const set = new Set<string>();
@@ -398,6 +485,14 @@ export function HomeAndBoothsView({ mode }: { mode: 'home' | 'booths' }) {
                 key={item.key}
                 item={item}
                 onOpen={(boothId, prizeId) => navigate('play', boothId, prizeId ?? null)}
+                onLockedClick={(lockedItem) => {
+                  showToast(
+                    lockedItem.charPrevName
+                      ? `先に「${lockedItem.charPrevName}」を獲得するとアンロックされます！`
+                      : '前のキャラクターを獲得するとアンロックされます！',
+                    'info'
+                  );
+                }}
               />
             ))}
           </div>
