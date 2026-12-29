@@ -40,6 +40,7 @@
         "rewardPoints": { "type": "number" },
         "totalWonPoints": { "type": "number" },
         "lastRefundedPlayId": { "type": "string", "maxLength": 128 },
+        "usedInventoryId": { "type": "string", "maxLength": 128 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -64,6 +65,9 @@
         "mqttTopicPrefix": { "type": "string", "minLength": 1, "maxLength": 120 },
         "maxMoveMs": { "type": "number" },
         "turnTimeSec": { "type": "number" },
+        "maxConsecutivePlays": { "type": "number" },
+        "assistTargetCount": { "type": "number" },
+        "assistMode": { "type": "string", "enum": ["guaranteed_win", "staff_move"] },
         "currentPlayerId": { "type": "string", "maxLength": 128 },
         "currentPlayerName": { "type": "string", "maxLength": 64 },
         "currentSessionId": { "type": "string", "maxLength": 128 },
@@ -78,6 +82,20 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "code", "name", "status", "emergencyStopped", "priceCoins", "mqttTopicPrefix", "maxMoveMs", "turnTimeSec", "queueCount", "esp32Online", "cameraOnline", "createdAt", "updatedAt"]
+    },
+    "AssistProgress": {
+      "title": "AssistProgress",
+      "description": "Per-user per-prize (falling back to boothId) assist gauge counter kept until won or staff assist completed.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "boothId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "prizeId": { "type": "string", "maxLength": 64 },
+        "count": { "type": "number" },
+        "lastHistoryId": { "type": "string", "maxLength": 128 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "boothId", "count", "updatedAt"]
     },
     "QueueEntry": {
       "title": "QueueEntry",
@@ -121,6 +139,9 @@
         "boothId": { "type": "string", "maxLength": 64 },
         "priceCoins": { "type": "number" },
         "winRewardPoints": { "type": "number" },
+        "prizeType": { "type": "string", "enum": ["physical", "item", "character"] },
+        "rewardItemId": { "type": "string", "maxLength": 64 },
+        "rewardCharacterId": { "type": "string", "maxLength": 64 },
         "isNew": { "type": "boolean" },
         "isFeatured": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" },
@@ -196,6 +217,7 @@
         "boothId": { "type": "string", "minLength": 1, "maxLength": 64 },
         "boothCode": { "type": "string", "maxLength": 24 },
         "boothName": { "type": "string", "maxLength": 80 },
+        "prizeId": { "type": "string", "maxLength": 64 },
         "prizeName": { "type": "string", "maxLength": 100 },
         "sessionId": { "type": "string", "maxLength": 128 },
         "historyId": { "type": "string", "maxLength": 128 },
@@ -225,6 +247,8 @@
         "historyId": { "type": "string", "maxLength": 128 },
         "costCoins": { "type": "number" },
         "rewardPoints": { "type": "number" },
+        "assistTriggered": { "type": "boolean" },
+        "assistMode": { "type": "string", "enum": ["guaranteed_win", "staff_move"] },
         "status": { "type": "string", "enum": ["pending", "won", "lost", "refunded"] },
         "judgedByUid": { "type": "string", "maxLength": 128 },
         "createdAt": { "type": "string", "format": "date-time" },
@@ -274,6 +298,77 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "displayName", "totalWins", "totalWonPoints", "updatedAt"]
+    },
+    "ItemDefinition": {
+      "title": "ItemDefinition",
+      "description": "Admin-managed item definition with one of 120 effects and optional target booth restrictions.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "imageUrl": { "type": "string", "maxLength": 500 },
+        "effectId": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "effectKind": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "effectValue": { "type": "number" },
+        "rarity": { "type": "string", "enum": ["common", "rare", "sr", "ssr"] },
+        "description": { "type": "string", "maxLength": 400 },
+        "targetBoothIds": { "type": "array", "items": { "type": "string" } },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "effectId", "effectKind", "effectValue", "rarity", "createdAt", "updatedAt"]
+    },
+    "CharacterDefinition": {
+      "title": "CharacterDefinition",
+      "description": "Admin-managed collectible character entry for the Pokedex.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "series": { "type": "string", "maxLength": 60 },
+        "imageUrl": { "type": "string", "maxLength": 500 },
+        "rarity": { "type": "string", "enum": ["common", "rare", "sr", "ssr"] },
+        "description": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "rarity", "createdAt", "updatedAt"]
+    },
+    "InventoryItem": {
+      "title": "InventoryItem",
+      "description": "Per-user owned item stack inside /users/{uid}/inventory/{itemId}.",
+      "type": "object",
+      "properties": {
+        "itemId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "imageUrl": { "type": "string", "maxLength": 500 },
+        "effectId": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "effectKind": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "effectValue": { "type": "number" },
+        "rarity": { "type": "string", "enum": ["common", "rare", "sr", "ssr"] },
+        "description": { "type": "string", "maxLength": 400 },
+        "targetBoothIds": { "type": "array", "items": { "type": "string" } },
+        "quantity": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["itemId", "name", "effectId", "effectKind", "effectValue", "rarity", "quantity", "updatedAt"]
+    },
+    "PokedexEntry": {
+      "title": "PokedexEntry",
+      "description": "Per-user unlocked character record inside /users/{uid}/pokedex/{characterId}.",
+      "type": "object",
+      "properties": {
+        "characterId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "series": { "type": "string", "maxLength": 60 },
+        "imageUrl": { "type": "string", "maxLength": 500 },
+        "rarity": { "type": "string", "enum": ["common", "rare", "sr", "ssr"] },
+        "description": { "type": "string", "maxLength": 500 },
+        "obtainCount": { "type": "number" },
+        "firstObtainedAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["characterId", "name", "rarity", "obtainCount", "updatedAt"]
     }
   },
   "firestore": {
@@ -288,6 +383,10 @@
     "/users/{uid}": {
       "schema": { "$ref": "#/entities/UserProfile" },
       "description": "Private user account profiles and coin balances."
+    },
+    "/users/{uid}/assistProgress/{progressId}": {
+      "schema": { "$ref": "#/entities/AssistProgress" },
+      "description": "Per-user per-prize assist gauge progress (keyed by p_{prizeId} or boothId fallback)."
     },
     "/booths/{boothId}": {
       "schema": { "$ref": "#/entities/Booth" },
@@ -336,6 +435,22 @@
     "/rankings/{uid}": {
       "schema": { "$ref": "#/entities/LeaderboardEntry" },
       "description": "PII-free public leaderboard for total wins and cumulative win reward LP."
+    },
+    "/items/{itemId}": {
+      "schema": { "$ref": "#/entities/ItemDefinition" },
+      "description": "Public item catalog managed by admins."
+    },
+    "/characters/{characterId}": {
+      "schema": { "$ref": "#/entities/CharacterDefinition" },
+      "description": "Public character catalog for the Pokedex managed by admins."
+    },
+    "/users/{uid}/inventory/{itemId}": {
+      "schema": { "$ref": "#/entities/InventoryItem" },
+      "description": "Per-user owned item inventory."
+    },
+    "/users/{uid}/pokedex/{characterId}": {
+      "schema": { "$ref": "#/entities/PokedexEntry" },
+      "description": "Per-user unlocked character collection."
     }
   }
 }

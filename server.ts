@@ -222,6 +222,8 @@ interface GuestJudgmentRecord {
   sessionId: string;
   costCoins: number;
   rewardPoints: number;
+  assistTriggered?: boolean;
+  assistMode?: 'guaranteed_win' | 'staff_move';
   status: 'pending' | 'won' | 'lost' | 'refunded';
   createdAtMs: number;
   expiresAtMs: number;
@@ -229,15 +231,129 @@ interface GuestJudgmentRecord {
 
 interface GuestPendingAward {
   id: string;
-  type: 'win' | 'refund';
+  type: 'win' | 'refund' | 'assist_reset';
   sessionId: string;
+  boothId?: string;
+  prizeId?: string;
   points?: number;
   refundCoins?: number;
+  rewardItem?: {
+    itemId: string;
+    name: string;
+    imageUrl?: string;
+    effectId: string;
+    effectKind: string;
+    effectValue: number;
+    rarity: 'common' | 'rare' | 'sr' | 'ssr';
+    description?: string;
+    targetBoothIds?: string[];
+  };
+  rewardCharacter?: {
+    characterId: string;
+    name: string;
+    series?: string;
+    imageUrl?: string;
+    rarity: 'common' | 'rare' | 'sr' | 'ssr';
+    description?: string;
+  };
   expiresAtMs: number;
 }
 
+interface AssistAlertRecord {
+  id: string;
+  boothId: string;
+  boothCode: string;
+  boothName: string;
+  prizeId?: string;
+  prizeName: string;
+  uid: string;
+  displayName: string;
+  isGuest: boolean;
+  assistMode: 'guaranteed_win' | 'staff_move';
+  assistCount: number;
+  assistTargetCount: number;
+  status: 'pending' | 'done';
+  createdAtMs: number;
+  expiresAtMs: number;
+}
+
+interface BoothChatMessageRecord {
+  id: string;
+  boothId: string;
+  senderId: string;
+  displayName: string;
+  text: string;
+  isBroadcaster?: boolean;
+  createdAtMs: number;
+}
+
+const BOOTH_CHAT_MAX_MESSAGES = 80;
+const BOOTH_CHAT_TTL_MS = 3 * 60 * 1000;
+const BOOTH_CHAT_COOLDOWN_MS = 800;
+const ASSIST_ALERT_TTL_MS = 15 * 60 * 1000;
+
 const guestJudgments = new Map<string, GuestJudgmentRecord>();
 const guestPendingAwards = new Map<string, GuestPendingAward[]>();
+const assistAlerts = new Map<string, AssistAlertRecord>();
+const boothChatMessages = new Map<string, BoothChatMessageRecord[]>();
+const boothChatClients = new Map<string, Set<Response>>();
+const boothChatLastSentAt = new Map<string, number>();
+
+function pruneAssistAlerts(now = Date.now()) {
+  for (const [id, rec] of assistAlerts.entries()) {
+    if (rec.expiresAtMs <= now || rec.status === 'done') {
+      assistAlerts.delete(id);
+    }
+  }
+}
+
+function getPendingAssistAlertsForBooth(boothId: string): AssistAlertRecord[] {
+  const now = Date.now();
+  pruneAssistAlerts(now);
+  const out: AssistAlertRecord[] = [];
+  for (const rec of assistAlerts.values()) {
+    if (rec.boothId === boothId && rec.status === 'pending' && rec.expiresAtMs > now) {
+      out.push(rec);
+    }
+  }
+  out.sort((a, b) => a.createdAtMs - b.createdAtMs);
+  return out;
+}
+
+function pruneBoothChat(now = Date.now()) {
+  const cutoff = now - BOOTH_CHAT_TTL_MS;
+  for (const [boothId, list] of boothChatMessages.entries()) {
+    const alive = list.filter((m) => m.createdAtMs > cutoff).slice(-BOOTH_CHAT_MAX_MESSAGES);
+    if (alive.length !== list.length) {
+      if (alive.length === 0) {
+        boothChatMessages.delete(boothId);
+      } else {
+        boothChatMessages.set(boothId, alive);
+      }
+      const clients = boothChatClients.get(boothId);
+      if (clients && clients.size > 0) {
+        for (const clientRes of Array.from(clients)) {
+          const ok = sendSseEvent(clientRes, {
+            type: 'prune',
+            boothId,
+            cutoffMs: cutoff,
+          });
+          if (!ok) {
+            clients.delete(clientRes);
+          }
+        }
+        if (clients.size === 0) {
+          boothChatClients.delete(boothId);
+        }
+      }
+    }
+  }
+  for (const [key, ts] of boothChatLastSentAt.entries()) {
+    if (now - ts > 60_000) {
+      boothChatLastSentAt.delete(key);
+    }
+  }
+}
 
 function pruneGuestJudgments(now = Date.now()) {
   for (const [id, rec] of guestJudgments.entries()) {
@@ -253,9 +369,11 @@ function pruneGuestJudgments(now = Date.now()) {
       guestPendingAwards.set(uid, alive);
     }
   }
+  pruneBoothChat(now);
 }
 
 setInterval(() => pruneGuestJudgments(), 30_000);
+setInterval(() => pruneBoothChat(), 15_000);
 
 function getPendingGuestJudgmentsForBooth(boothId: string): GuestJudgmentRecord[] {
   const now = Date.now();
@@ -774,6 +892,7 @@ async function verifyBoothPlayPermission(
     historyId?: string;
     txId?: string;
     prizeId?: string;
+    usedItemId?: string;
   }
 ): Promise<{ allowed: boolean; isAdmin: boolean; reason?: string }> {
   const isAdmin = await checkIsAdmin(decoded, idToken);
@@ -827,6 +946,31 @@ async function verifyBoothPlayPermission(
           !prizeBoothId || prizeBoothId === safeBoothId || boothPrizeId === lookupPrizeId;
         if (belongsToBooth && prizePriceCoins !== null && prizePriceCoins >= 0) {
           expectedPriceCoins = Math.round(prizePriceCoins);
+        }
+      }
+    }
+
+    // Apply eligible item discount / free play ticket when usedItemId is supplied
+    const safeUsedItemId = (opts.usedItemId || '').replace(/[^a-zA-Z0-9_-]/g, '');
+    if (safeUsedItemId && expectedPriceCoins > 0) {
+      const itemFields = await fetchFirestoreDoc(`items/${encodeURIComponent(safeUsedItemId)}`, idToken);
+      if (itemFields) {
+        const arrayVal = (itemFields.targetBoothIds as { arrayValue?: { values?: { stringValue?: string }[] } } | undefined)?.arrayValue?.values;
+        const targetBooths = Array.isArray(arrayVal)
+          ? arrayVal.map((v) => v.stringValue || '').filter(Boolean)
+          : [];
+        const eligible = targetBooths.length === 0 || targetBooths.includes(safeBoothId);
+        if (eligible) {
+          const efKind = getStringField(itemFields, 'effectKind') || '';
+          const efVal = Math.max(0, Number(getNumberField(itemFields, 'effectValue') ?? 0));
+          if (efKind === 'free_play') {
+            expectedPriceCoins = 0;
+          } else if (efKind === 'discount_pct') {
+            const pct = Math.min(100, efVal);
+            expectedPriceCoins = Math.max(0, Math.round(expectedPriceCoins * (1 - pct / 100)));
+          } else if (efKind === 'discount_flat') {
+            expectedPriceCoins = Math.max(0, Math.round(expectedPriceCoins - efVal));
+          }
         }
       }
     }
@@ -1046,6 +1190,7 @@ async function startServer() {
       historyId?: unknown;
       txId?: unknown;
       prizeId?: unknown;
+      usedItemId?: unknown;
       cmd?: unknown;
     };
     const boothId = typeof body.boothId === 'string' ? body.boothId.trim() : '';
@@ -1054,6 +1199,7 @@ async function startServer() {
     const historyId = typeof body.historyId === 'string' ? body.historyId.trim() : '';
     const txId = typeof body.txId === 'string' ? body.txId.trim() : '';
     const prizeId = typeof body.prizeId === 'string' ? body.prizeId.trim() : '';
+    const usedItemId = typeof body.usedItemId === 'string' ? body.usedItemId.trim() : '';
     const cmd = typeof body.cmd === 'string' ? (body.cmd.trim() as PlayCommand) : ('' as PlayCommand);
 
     if (!boothId || !VALID_COMMANDS.has(cmd)) {
@@ -1069,6 +1215,7 @@ async function startServer() {
         historyId,
         txId,
         prizeId,
+        usedItemId,
       });
       if (!perm.allowed) {
         res.status(403).json({ error: perm.reason || '操作権限がありません。' });
@@ -1410,6 +1557,7 @@ async function startServer() {
         relayNeeded: room.relayViewers.size > 0,
         relayCount: room.relayViewers.size,
         pendingGuestJudgments: getPendingGuestJudgmentsForBooth(room.boothId),
+        pendingAssistAlerts: getPendingAssistAlertsForBooth(room.boothId),
       });
       notifyRoomCameraStatus(room);
 
@@ -1753,6 +1901,8 @@ async function startServer() {
       sessionId?: unknown;
       costCoins?: unknown;
       rewardPoints?: unknown;
+      assistTriggered?: unknown;
+      assistMode?: unknown;
       displayName?: unknown;
     };
     const boothId = sanitizeBoothId(body.boothId);
@@ -1771,6 +1921,13 @@ async function startServer() {
         : `ゲスト${guestId.slice(-4)}`;
     const costCoins = Math.max(0, Math.min(100_000, Math.round(Number(body.costCoins) || 0)));
     const rewardPoints = Math.max(0, Math.min(100_000, Math.round(Number(body.rewardPoints) || 0)));
+    const assistTriggered = body.assistTriggered === true;
+    const assistMode: 'guaranteed_win' | 'staff_move' | undefined =
+      body.assistMode === 'staff_move'
+        ? 'staff_move'
+        : body.assistMode === 'guaranteed_win'
+          ? 'guaranteed_win'
+          : undefined;
     const prizeId = typeof body.prizeId === 'string' && body.prizeId.trim() ? body.prizeId.trim().slice(0, 64) : undefined;
     const record: GuestJudgmentRecord = {
       id,
@@ -1784,6 +1941,8 @@ async function startServer() {
       sessionId,
       costCoins,
       rewardPoints,
+      ...(assistTriggered ? { assistTriggered: true } : {}),
+      ...(assistMode ? { assistMode } : {}),
       status: 'pending',
       createdAtMs: now,
       expiresAtMs: now + GUEST_JUDGMENT_TTL_MS,
@@ -1833,6 +1992,8 @@ async function startServer() {
       outcome?: unknown;
       won?: unknown;
       rewardPoints?: unknown;
+      rewardItem?: Record<string, unknown>;
+      rewardCharacter?: Record<string, unknown>;
     };
     const judgmentId = typeof body.judgmentId === 'string' ? body.judgmentId.trim() : '';
     if (!judgmentId) {
@@ -1858,17 +2019,63 @@ async function startServer() {
     // Delete immediately after resolution so judgment data never lingers
     guestJudgments.delete(judgmentId);
 
+    const normalizeRarity = (r: unknown): 'common' | 'rare' | 'sr' | 'ssr' =>
+      r === 'rare' || r === 'sr' || r === 'ssr' ? r : 'common';
+
     if (outcome === 'won') {
       const pts = Math.max(
         0,
         Math.min(100_000, Math.round(Number(body.rewardPoints ?? record.rewardPoints) || 0))
       );
+      let rewardItem: GuestPendingAward['rewardItem'] = undefined;
+      if (body.rewardItem && typeof body.rewardItem === 'object') {
+        const ri = body.rewardItem;
+        const itemId = typeof ri.itemId === 'string' ? ri.itemId.trim().slice(0, 64) : '';
+        const name = typeof ri.name === 'string' ? ri.name.trim().slice(0, 80) : '';
+        const effectId = typeof ri.effectId === 'string' ? ri.effectId.trim().slice(0, 64) : '';
+        const effectKind = typeof ri.effectKind === 'string' ? ri.effectKind.trim().slice(0, 40) : '';
+        if (itemId && name && effectId && effectKind) {
+          rewardItem = {
+            itemId,
+            name,
+            ...(typeof ri.imageUrl === 'string' && ri.imageUrl.trim() ? { imageUrl: ri.imageUrl.trim().slice(0, 500) } : {}),
+            effectId,
+            effectKind,
+            effectValue: Math.max(0, Math.min(100_000, Number(ri.effectValue) || 0)),
+            rarity: normalizeRarity(ri.rarity),
+            ...(typeof ri.description === 'string' && ri.description.trim() ? { description: ri.description.trim().slice(0, 400) } : {}),
+            ...(Array.isArray(ri.targetBoothIds)
+              ? { targetBoothIds: ri.targetBoothIds.filter((x): x is string => typeof x === 'string').slice(0, 60) }
+              : {}),
+          };
+        }
+      }
+      let rewardCharacter: GuestPendingAward['rewardCharacter'] = undefined;
+      if (body.rewardCharacter && typeof body.rewardCharacter === 'object') {
+        const rc = body.rewardCharacter;
+        const characterId = typeof rc.characterId === 'string' ? rc.characterId.trim().slice(0, 64) : '';
+        const name = typeof rc.name === 'string' ? rc.name.trim().slice(0, 80) : '';
+        if (characterId && name) {
+          rewardCharacter = {
+            characterId,
+            name,
+            ...(typeof rc.series === 'string' && rc.series.trim() ? { series: rc.series.trim().slice(0, 60) } : {}),
+            ...(typeof rc.imageUrl === 'string' && rc.imageUrl.trim() ? { imageUrl: rc.imageUrl.trim().slice(0, 500) } : {}),
+            rarity: normalizeRarity(rc.rarity),
+            ...(typeof rc.description === 'string' && rc.description.trim() ? { description: rc.description.trim().slice(0, 500) } : {}),
+          };
+        }
+      }
       const list = guestPendingAwards.get(record.uid) || [];
       list.push({
         id: `awd_${now}_${crypto.randomBytes(4).toString('hex')}`,
         type: 'win',
         sessionId: record.sessionId,
+        boothId: record.boothId,
+        ...(record.prizeId ? { prizeId: record.prizeId } : {}),
         points: pts,
+        ...(rewardItem ? { rewardItem } : {}),
+        ...(rewardCharacter ? { rewardCharacter } : {}),
         expiresAtMs: now + GUEST_JUDGMENT_TTL_MS,
       });
       guestPendingAwards.set(record.uid, list);
@@ -1894,6 +2101,298 @@ async function startServer() {
     }
 
     res.json({ ok: true, outcome: 'lost' });
+  });
+
+  // ============================================================
+  // BOOTH REAL-TIME CHAT (SSE room stream + signed-in/guest POST)
+  // ============================================================
+  app.get('/api/booths/:boothId/chat', (req: Request, res: Response) => {
+    const boothId = sanitizeBoothId(req.params.boothId);
+    if (!boothId) {
+      res.status(400).json({ error: 'boothId が無効です。' });
+      return;
+    }
+    pruneBoothChat();
+    const messages = boothChatMessages.get(boothId) || [];
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ messages });
+  });
+
+  app.get('/api/booths/:boothId/chat/stream', (req: Request, res: Response) => {
+    const boothId = sanitizeBoothId(req.params.boothId);
+    if (!boothId) {
+      res.status(400).json({ error: 'boothId が無効です。' });
+      return;
+    }
+    pruneBoothChat();
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    let clients = boothChatClients.get(boothId);
+    if (!clients) {
+      clients = new Set<Response>();
+      boothChatClients.set(boothId, clients);
+    }
+    clients.add(res);
+
+    const existingMessages = boothChatMessages.get(boothId) || [];
+    sendSseEvent(res, {
+      type: 'init',
+      boothId,
+      messages: existingMessages,
+    });
+
+    const keepAliveTimer = setInterval(() => {
+      try {
+        res.write(': ping\n\n');
+      } catch {
+        // client disconnected
+      }
+    }, 20_000);
+
+    req.on('close', () => {
+      clearInterval(keepAliveTimer);
+      const roomClients = boothChatClients.get(boothId);
+      if (roomClients) {
+        roomClients.delete(res);
+        if (roomClients.size === 0) {
+          boothChatClients.delete(boothId);
+        }
+      }
+    });
+  });
+
+  app.post('/api/booths/:boothId/chat', async (req: Request, res: Response) => {
+    const boothId = sanitizeBoothId(req.params.boothId);
+    if (!boothId) {
+      res.status(400).json({ error: 'boothId が無効です。' });
+      return;
+    }
+
+    const authResult = await verifyCaller(req);
+    const guestId = sanitizeGuestId(req.headers['x-guest-id']);
+    let senderId = '';
+    let isBroadcasterSender = false;
+    if (authResult) {
+      senderId = authResult.decoded.uid;
+      try {
+        const pubAuth = await checkIsBroadcaster(authResult.decoded, authResult.idToken);
+        isBroadcasterSender = pubAuth.allowed;
+      } catch {
+        isBroadcasterSender = false;
+      }
+    } else if (guestId) {
+      senderId = guestId;
+    } else {
+      res.status(401).json({ error: '送信者情報が必要です。' });
+      return;
+    }
+
+    const body = (req.body || {}) as { text?: unknown; displayName?: unknown };
+    const text = typeof body.text === 'string' ? body.text.replace(/\s+/g, ' ').trim().slice(0, 200) : '';
+    if (!text) {
+      res.status(400).json({ error: 'メッセージを入力してください。' });
+      return;
+    }
+    const rawName = typeof body.displayName === 'string' ? body.displayName.replace(/\s+/g, ' ').trim().slice(0, 32) : '';
+    const displayName = rawName || (authResult ? 'プレイヤー' : `ゲスト${senderId.slice(-4)}`);
+
+    const now = Date.now();
+    const rateKey = `${boothId}:${senderId}`;
+    const lastSent = boothChatLastSentAt.get(rateKey) || 0;
+    if (now - lastSent < BOOTH_CHAT_COOLDOWN_MS) {
+      res.status(429).json({ error: '少し待ってから送信してください。' });
+      return;
+    }
+    boothChatLastSentAt.set(rateKey, now);
+
+    const message: BoothChatMessageRecord = {
+      id: `msg_${now}_${crypto.randomBytes(4).toString('hex')}`,
+      boothId,
+      senderId,
+      displayName,
+      text,
+      ...(isBroadcasterSender ? { isBroadcaster: true } : {}),
+      createdAtMs: now,
+    };
+
+    const current = boothChatMessages.get(boothId) || [];
+    const next = [...current, message].slice(-BOOTH_CHAT_MAX_MESSAGES);
+    boothChatMessages.set(boothId, next);
+
+    const clients = boothChatClients.get(boothId);
+    if (clients && clients.size > 0) {
+      for (const clientRes of Array.from(clients)) {
+        const ok = sendSseEvent(clientRes, { type: 'message', boothId, message });
+        if (!ok) {
+          clients.delete(clientRes);
+        }
+      }
+      if (clients.size === 0) {
+        boothChatClients.delete(boothId);
+      }
+    }
+
+    res.json({ ok: true, message });
+  });
+
+  // ============================================================
+  // BOOTH ASSIST ALERTS (staff_move & guaranteed_win visibility)
+  // ============================================================
+  app.post('/api/booths/:boothId/assist-alert', async (req: Request, res: Response) => {
+    const boothId = sanitizeBoothId(req.params.boothId);
+    if (!boothId) {
+      res.status(400).json({ error: 'boothId が無効です。' });
+      return;
+    }
+
+    const authResult = await verifyCaller(req);
+    const guestId = sanitizeGuestId(req.headers['x-guest-id']);
+    let uid = '';
+    let isGuest = false;
+    if (authResult) {
+      uid = authResult.decoded.uid;
+    } else if (guestId) {
+      uid = guestId;
+      isGuest = true;
+    } else {
+      res.status(401).json({ error: 'ユーザー情報が必要です。' });
+      return;
+    }
+
+    const body = (req.body || {}) as {
+      boothCode?: unknown;
+      boothName?: unknown;
+      prizeId?: unknown;
+      prizeName?: unknown;
+      displayName?: unknown;
+      assistMode?: unknown;
+      assistCount?: unknown;
+      assistTargetCount?: unknown;
+    };
+    const prizeId =
+      typeof body.prizeId === 'string' && body.prizeId.trim()
+        ? body.prizeId.trim().slice(0, 64)
+        : undefined;
+    const assistMode: 'guaranteed_win' | 'staff_move' =
+      body.assistMode === 'staff_move' ? 'staff_move' : 'guaranteed_win';
+    const assistCount = Math.max(0, Math.min(1000, Math.round(Number(body.assistCount) || 0)));
+    const assistTargetCount = Math.max(1, Math.min(1000, Math.round(Number(body.assistTargetCount) || 1)));
+    const rawName =
+      typeof body.displayName === 'string'
+        ? body.displayName.replace(/\s+/g, ' ').trim().slice(0, 32)
+        : '';
+    const displayName = rawName || (isGuest ? `ゲスト${uid.slice(-4)}` : 'プレイヤー');
+
+    const now = Date.now();
+    pruneAssistAlerts(now);
+
+    for (const existing of assistAlerts.values()) {
+      if (
+        existing.boothId === boothId &&
+        existing.uid === uid &&
+        (existing.prizeId || '') === (prizeId || '') &&
+        existing.assistMode === assistMode &&
+        existing.status === 'pending' &&
+        existing.expiresAtMs > now
+      ) {
+        existing.assistCount = assistCount;
+        existing.expiresAtMs = now + ASSIST_ALERT_TTL_MS;
+        const room = webrtcRooms.get(boothId);
+        if (room?.publisher) {
+          sendSseEvent(room.publisher.res, { type: 'assist_alert', boothId, alert: existing });
+        }
+        res.json({ ok: true, alert: existing, deduped: true });
+        return;
+      }
+    }
+
+    const alert: AssistAlertRecord = {
+      id: `ast_${now}_${crypto.randomBytes(4).toString('hex')}`,
+      boothId,
+      boothCode: typeof body.boothCode === 'string' ? body.boothCode.trim().slice(0, 24) : '',
+      boothName: typeof body.boothName === 'string' ? body.boothName.trim().slice(0, 80) : '',
+      ...(prizeId ? { prizeId } : {}),
+      prizeName: typeof body.prizeName === 'string' ? body.prizeName.trim().slice(0, 100) : '',
+      uid,
+      displayName,
+      isGuest,
+      assistMode,
+      assistCount,
+      assistTargetCount,
+      status: 'pending',
+      createdAtMs: now,
+      expiresAtMs: now + ASSIST_ALERT_TTL_MS,
+    };
+    assistAlerts.set(alert.id, alert);
+
+    const room = webrtcRooms.get(boothId);
+    if (room?.publisher) {
+      sendSseEvent(room.publisher.res, { type: 'assist_alert', boothId, alert });
+    }
+
+    res.json({ ok: true, alert });
+  });
+
+  app.get('/api/booths/:boothId/assist-alerts', async (req: Request, res: Response) => {
+    const authResult = await verifyCaller(req);
+    if (!authResult) {
+      res.status(401).json({ error: 'ログインが必要です。' });
+      return;
+    }
+    const pubAuth = await checkIsBroadcaster(authResult.decoded, authResult.idToken);
+    if (!pubAuth.allowed) {
+      res.status(403).json({ error: '配信アカウント権限が必要です。' });
+      return;
+    }
+    const boothId = sanitizeBoothId(req.params.boothId);
+    if (!boothId) {
+      res.status(400).json({ error: 'boothId が無効です。' });
+      return;
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ alerts: getPendingAssistAlertsForBooth(boothId) });
+  });
+
+  app.post('/api/booths/:boothId/assist-alerts/:alertId/resolve', async (req: Request, res: Response) => {
+    const authResult = await verifyCaller(req);
+    if (!authResult) {
+      res.status(401).json({ error: 'ログインが必要です。' });
+      return;
+    }
+    const pubAuth = await checkIsBroadcaster(authResult.decoded, authResult.idToken);
+    if (!pubAuth.allowed) {
+      res.status(403).json({ error: '配信アカウント権限が必要です。' });
+      return;
+    }
+    const boothId = sanitizeBoothId(req.params.boothId);
+    const alertId = typeof req.params.alertId === 'string' ? req.params.alertId.trim().slice(0, 80) : '';
+    const record = assistAlerts.get(alertId);
+    if (!record || record.boothId !== boothId) {
+      res.json({ ok: true, alreadyResolved: true });
+      return;
+    }
+    record.status = 'done';
+    assistAlerts.delete(alertId);
+
+    if (record.isGuest) {
+      const now = Date.now();
+      const current = guestPendingAwards.get(record.uid) || [];
+      current.push({
+        id: `ar_${now}_${crypto.randomBytes(3).toString('hex')}`,
+        type: 'assist_reset',
+        sessionId: '',
+        boothId: record.boothId,
+        ...(record.prizeId ? { prizeId: record.prizeId } : {}),
+        expiresAtMs: now + GUEST_JUDGMENT_TTL_MS,
+      });
+      guestPendingAwards.set(record.uid, current);
+    }
+
+    res.json({ ok: true, alert: record });
   });
 
   // Connect to EMQX Cloud once server boots (only if Secrets configured)

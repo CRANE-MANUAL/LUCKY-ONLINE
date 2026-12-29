@@ -4,6 +4,7 @@ import {
   Coins,
   Cpu,
   Gamepad2,
+  Gift,
   Megaphone,
   MessageSquareWarning,
   OctagonAlert,
@@ -13,6 +14,7 @@ import {
   Power,
   Settings,
   ShieldCheck,
+  Sparkles,
   Trash2,
   Trophy,
   Users,
@@ -52,9 +54,11 @@ import {
   normalizeSupportStatus,
   SUPPORT_STATUS_OPTIONS,
 } from '../lib/supportStatus';
-import { Booth, BoothStatus, NoticeCategory, Prize, SupportRequest, SupportRequestStatus, UserProfile } from '../types';
+import { getAssistKey } from '../lib/assistKey';
+import { AssistMode, Booth, BoothStatus, NoticeCategory, Prize, PrizeType, SupportRequest, SupportRequestStatus, UserProfile } from '../types';
+import { AdminCharactersTab, AdminItemsTab } from './AdminCatalogTabs';
 
-type AdminTab = 'booths' | 'prizes' | 'users' | 'support' | 'notices' | 'relay' | 'settings';
+type AdminTab = 'booths' | 'prizes' | 'items' | 'characters' | 'users' | 'support' | 'notices' | 'relay' | 'settings';
 
 export function AdminView() {
   const {
@@ -62,6 +66,8 @@ export function AdminView() {
     isAdmin,
     booths,
     prizes,
+    items,
+    characters,
     notices,
     settings,
     navigate,
@@ -77,6 +83,9 @@ export function AdminView() {
   const [supportRequests, setSupportRequests] = useState<SupportRequest[]>([]);
   const [priceEditBooth, setPriceEditBooth] = useState<Booth | null>(null);
   const [priceEditValue, setPriceEditValue] = useState<number>(100);
+  const [editMaxConsecutive, setEditMaxConsecutive] = useState<number>(1);
+  const [editAssistTarget, setEditAssistTarget] = useState<number>(0);
+  const [editAssistMode, setEditAssistMode] = useState<AssistMode>('guaranteed_win');
 
   // Booth creation form
   const [bCode, setBCode] = useState('');
@@ -87,6 +96,9 @@ export function AdminView() {
   const [bTopicPrefix, setBTopicPrefix] = useState('lucky-online/booths/booth-01');
   const [bMaxMoveMs, setBMaxMoveMs] = useState(5000);
   const [bTurnSec, setBTurnSec] = useState(45);
+  const [bMaxConsecutivePlays, setBMaxConsecutivePlays] = useState(1);
+  const [bAssistTargetCount, setBAssistTargetCount] = useState(0);
+  const [bAssistMode, setBAssistMode] = useState<AssistMode>('guaranteed_win');
   const [bRule, setBRule] = useState('');
 
   // Prize creation form
@@ -98,6 +110,9 @@ export function AdminView() {
   const [pBoothId, setPBoothId] = useState('');
   const [pPriceCoins, setPPriceCoins] = useState('');
   const [pWinRewardPoints, setPWinRewardPoints] = useState('');
+  const [pType, setPType] = useState<PrizeType>('physical');
+  const [pRewardItemId, setPRewardItemId] = useState('');
+  const [pRewardCharacterId, setPRewardCharacterId] = useState('');
   const [pDesc, setPDesc] = useState('');
 
   // Prize edit modal
@@ -107,6 +122,10 @@ export function AdminView() {
   const [editPrizeBoothId, setEditPrizeBoothId] = useState('');
   const [editPrizePrice, setEditPrizePrice] = useState('');
   const [editPrizeReward, setEditPrizeReward] = useState('');
+  const [editPrizeType, setEditPrizeType] = useState<PrizeType>('physical');
+  const [editPrizeRewardItemId, setEditPrizeRewardItemId] = useState('');
+  const [editPrizeRewardCharId, setEditPrizeRewardCharId] = useState('');
+  const [editPrizeImageUrl, setEditPrizeImageUrl] = useState('');
 
   // Notice creation form
   const [nTitle, setNTitle] = useState('');
@@ -265,6 +284,9 @@ export function AdminView() {
         mqttTopicPrefix: bTopicPrefix.trim().slice(0, 120),
         maxMoveMs: Math.min(Math.max(500, Math.round(bMaxMoveMs)), 15000),
         turnTimeSec: Math.min(Math.max(15, Math.round(bTurnSec)), 180),
+        maxConsecutivePlays: Math.min(Math.max(1, Math.round(bMaxConsecutivePlays)), 10),
+        assistTargetCount: Math.min(Math.max(0, Math.round(bAssistTargetCount)), 100),
+        assistMode: bAssistMode,
         currentPlayerId: null,
         currentPlayerName: null,
         currentSessionId: null,
@@ -280,6 +302,9 @@ export function AdminView() {
       });
       setBCode('');
       setBName('');
+      setBMaxConsecutivePlays(1);
+      setBAssistTargetCount(0);
+      setBAssistMode('guaranteed_win');
       setBRule('');
       showToast('ブースをデータベースに登録しました。', 'success');
     } catch (err) {
@@ -352,6 +377,9 @@ export function AdminView() {
         boothId: pBoothId || '',
         priceCoins: parsedPrice !== null && Number.isFinite(parsedPrice) ? parsedPrice : null,
         winRewardPoints: parsedReward !== null && Number.isFinite(parsedReward) ? parsedReward : null,
+        prizeType: pType,
+        rewardItemId: pType === 'item' ? pRewardItemId || null : null,
+        rewardCharacterId: pType === 'character' ? pRewardCharacterId || null : null,
         isNew: true,
         isFeatured: false,
         createdAt: serverTimestamp(),
@@ -363,6 +391,9 @@ export function AdminView() {
       setPBoothId('');
       setPPriceCoins('');
       setPWinRewardPoints('');
+      setPType('physical');
+      setPRewardItemId('');
+      setPRewardCharacterId('');
       setPDesc('');
       showToast('景品を登録しました。', 'success');
     } catch (err) {
@@ -377,6 +408,10 @@ export function AdminView() {
     setEditPrizeBoothId(p.boothId || '');
     setEditPrizePrice(typeof p.priceCoins === 'number' ? String(p.priceCoins) : '');
     setEditPrizeReward(typeof p.winRewardPoints === 'number' ? String(p.winRewardPoints) : '');
+    setEditPrizeType(p.prizeType || 'physical');
+    setEditPrizeRewardItemId(p.rewardItemId || '');
+    setEditPrizeRewardCharId(p.rewardCharacterId || '');
+    setEditPrizeImageUrl(p.imageUrl || '');
   };
 
   const handleSaveEditPrize = async (e: React.FormEvent) => {
@@ -393,10 +428,14 @@ export function AdminView() {
     try {
       await updateDoc(doc(db, 'prizes', editPrize.id), {
         title: editPrizeTitle.trim().slice(0, 100),
+        imageUrl: editPrizeImageUrl.trim().slice(0, 500),
         stock: Math.max(0, Math.round(editPrizeStock)),
         boothId: editPrizeBoothId || '',
         priceCoins: parsedPrice !== null && Number.isFinite(parsedPrice) ? parsedPrice : null,
         winRewardPoints: parsedReward !== null && Number.isFinite(parsedReward) ? parsedReward : null,
+        prizeType: editPrizeType,
+        rewardItemId: editPrizeType === 'item' ? editPrizeRewardItemId || null : null,
+        rewardCharacterId: editPrizeType === 'character' ? editPrizeRewardCharId || null : null,
         updatedAt: serverTimestamp(),
       });
       setEditPrize(null);
@@ -547,6 +586,12 @@ export function AdminView() {
         const [userSnap, rankSnap] = await Promise.all([trx.get(userRef), trx.get(rankRef)]);
         const histRef = req.historyId ? doc(db, 'playHistory', req.historyId) : null;
         const histSnap = histRef ? await trx.get(histRef) : null;
+        const matchedPrizeId =
+          req.prizeId ||
+          (req.prizeName ? prizes.find((p) => p.title === req.prizeName)?.id : undefined);
+        const assistDocKey = getAssistKey(req.boothId, matchedPrizeId);
+        const assistRef = assistDocKey ? doc(db, 'users', req.uid, 'assistProgress', assistDocKey) : null;
+        const assistSnap = assistRef ? await trx.get(assistRef) : null;
 
         if (userSnap.exists()) {
           const u = userSnap.data() as UserProfile;
@@ -569,6 +614,12 @@ export function AdminView() {
             trx.set(rankRef, rankingPayload);
           }
         }
+        if (assistRef && assistSnap?.exists()) {
+          trx.update(assistRef, {
+            count: 0,
+            updatedAt: serverTimestamp(),
+          });
+        }
         if (histRef && histSnap?.exists()) {
           trx.update(histRef, {
             result: 'won',
@@ -589,6 +640,8 @@ export function AdminView() {
   const tabs: { id: AdminTab; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
     { id: 'booths', label: 'ブース管理', icon: Gamepad2 },
     { id: 'prizes', label: '景品登録', icon: Package },
+    { id: 'items', label: `アイテム管理(${items.length})`, icon: Gift },
+    { id: 'characters', label: `キャラ管理(${characters.length})`, icon: Sparkles },
     { id: 'users', label: 'ユーザー一覧', icon: Users },
     { id: 'support', label: openSupportCount > 0 ? `サポート(${openSupportCount})` : 'サポート依頼', icon: MessageSquareWarning },
     { id: 'notices', label: 'お知らせ', icon: Megaphone },
@@ -742,6 +795,41 @@ export function AdminView() {
                 />
               </label>
             </div>
+            <div className="grid grid-cols-2 gap-2.5">
+              <label className="space-y-1">
+                <span className="text-zinc-300">連続プレイ上限（回）</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={10}
+                  value={bMaxConsecutivePlays}
+                  onChange={(e) => setBMaxConsecutivePlays(Number(e.target.value))}
+                  className="w-full min-h-[40px] px-2.5 rounded-xl bg-[#18181f] border border-white/10 text-white tabular-nums"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-zinc-300">アシスト回数（0=OFF）</span>
+                <input
+                  type="number"
+                  min={0}
+                  max={100}
+                  value={bAssistTargetCount}
+                  onChange={(e) => setBAssistTargetCount(Number(e.target.value))}
+                  className="w-full min-h-[40px] px-2.5 rounded-xl bg-[#18181f] border border-white/10 text-white tabular-nums"
+                />
+              </label>
+            </div>
+            <label className="block space-y-1">
+              <span className="text-zinc-300">アシスト方式</span>
+              <select
+                value={bAssistMode}
+                onChange={(e) => setBAssistMode(e.target.value as AssistMode)}
+                className="w-full min-h-[40px] px-3 rounded-xl bg-[#18181f] border border-white/10 text-white"
+              >
+                <option value="guaranteed_win">貯まると必ず獲得（確定獲得）</option>
+                <option value="staff_move">貯まると店員が取れやすい位置に移動（自力獲得）</option>
+              </select>
+            </label>
             <label className="block space-y-1">
               <span className="text-zinc-300">プレイルール（任意）</span>
               <textarea
@@ -790,6 +878,15 @@ export function AdminView() {
                     <div className="flex flex-wrap items-center gap-3 text-zinc-300 tabular-nums">
                       <span>状態: <strong className={b.emergencyStopped ? 'text-red-400' : b.status === 'active' ? 'text-emerald-400' : 'text-amber-300'}>{b.emergencyStopped ? '緊急停止' : b.status === 'active' ? '稼働中' : b.status === 'maintenance' ? 'メンテ' : '停止中'}</strong></span>
                       <span>料金: <strong>{b.priceCoins} LP</strong></span>
+                      <span>連続: <strong>{b.maxConsecutivePlays ?? 1}回</strong></span>
+                      <span>
+                        アシスト:{' '}
+                        <strong>
+                          {(b.assistTargetCount ?? 0) > 0
+                            ? `${b.assistTargetCount}回（${b.assistMode === 'staff_move' ? '店員移動' : '必ず獲得'}）`
+                            : 'OFF'}
+                        </strong>
+                      </span>
                       <span>プレイ中: <strong>{b.currentPlayerName || 'なし'}</strong></span>
                       <span>待機: <strong>{b.queueCount}人</strong></span>
                     </div>
@@ -843,10 +940,13 @@ export function AdminView() {
                         onClick={() => {
                           setPriceEditBooth(b);
                           setPriceEditValue(b.priceCoins);
+                          setEditMaxConsecutive(b.maxConsecutivePlays ?? 1);
+                          setEditAssistTarget(b.assistTargetCount ?? 0);
+                          setEditAssistMode(b.assistMode === 'staff_move' ? 'staff_move' : 'guaranteed_win');
                         }}
                         className="min-h-[36px] px-3 rounded-lg bg-[#2f2f3b] hover:bg-[#3a3a48] text-zinc-200 font-semibold"
                       >
-                        料金変更
+                        設定変更
                       </button>
                       <button
                         type="button"
@@ -926,11 +1026,57 @@ export function AdminView() {
               </label>
             </div>
             <label className="block space-y-1">
+              <span className="text-zinc-300">景品タイプ</span>
+              <select
+                value={pType}
+                onChange={(e) => setPType(e.target.value as PrizeType)}
+                className="w-full min-h-[40px] px-3 rounded-xl bg-[#18181f] border border-white/10 text-white"
+              >
+                <option value="physical">通常景品</option>
+                <option value="item">アイテム景品</option>
+                <option value="character">キャラクター景品（図鑑）</option>
+              </select>
+            </label>
+            {pType === 'item' && (
+              <label className="block space-y-1">
+                <span className="text-zinc-300">獲得時に付与するアイテム</span>
+                <select
+                  value={pRewardItemId}
+                  onChange={(e) => setPRewardItemId(e.target.value)}
+                  className="w-full min-h-[40px] px-3 rounded-xl bg-[#18181f] border border-white/10 text-white"
+                >
+                  <option value="">アイテムを選択...</option>
+                  {items.map((it) => (
+                    <option key={it.id} value={it.id}>
+                      {it.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
+            {pType === 'character' && (
+              <label className="block space-y-1">
+                <span className="text-zinc-300">獲得時に図鑑解放するキャラクター</span>
+                <select
+                  value={pRewardCharacterId}
+                  onChange={(e) => setPRewardCharacterId(e.target.value)}
+                  className="w-full min-h-[40px] px-3 rounded-xl bg-[#18181f] border border-white/10 text-white"
+                >
+                  <option value="">キャラクターを選択...</option>
+                  {characters.map((ch) => (
+                    <option key={ch.id} value={ch.id}>
+                      {ch.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
+            <label className="block space-y-1">
               <span className="text-zinc-300">サイズ表記（任意）</span>
               <input value={pSize} onChange={(e) => setPSize(e.target.value)} placeholder="約20cm" className="w-full min-h-[40px] px-3 rounded-xl bg-[#18181f] border border-white/10 text-white" />
             </label>
             <label className="block space-y-1">
-              <span className="text-zinc-300">画像URL（https:// 任意）</span>
+              <span className="text-zinc-300">景品画像URL（アイテム・キャラ画像とは別）</span>
               <input type="url" value={pImageUrl} onChange={(e) => setPImageUrl(e.target.value)} placeholder="https://..." className="w-full min-h-[40px] px-3 rounded-xl bg-[#18181f] border border-white/10 text-white" />
             </label>
             <label className="block space-y-1">
@@ -967,6 +1113,16 @@ export function AdminView() {
                         <span className="text-amber-300">
                           獲得時: <strong>{typeof p.winRewardPoints === 'number' ? `+${p.winRewardPoints} LP` : '全体設定'}</strong>
                         </span>
+                        {p.prizeType === 'item' && p.rewardItemId && (
+                          <span className="text-emerald-300">
+                            付与アイテム: <strong>{items.find((i) => i.id === p.rewardItemId)?.name || p.rewardItemId}</strong>
+                          </span>
+                        )}
+                        {p.prizeType === 'character' && p.rewardCharacterId && (
+                          <span className="text-sky-300">
+                            解放キャラ: <strong>{characters.find((c) => c.id === p.rewardCharacterId)?.name || p.rewardCharacterId}</strong>
+                          </span>
+                        )}
                       </div>
                     </div>
                     <div className="flex items-center gap-1.5 shrink-0">
@@ -993,6 +1149,16 @@ export function AdminView() {
             )}
           </div>
         </div>
+      )}
+
+      {/* Items Tab */}
+      {tab === 'items' && (
+        <AdminItemsTab items={items} booths={booths} users={users} showToast={showToast} />
+      )}
+
+      {/* Characters Tab */}
+      {tab === 'characters' && (
+        <AdminCharactersTab characters={characters} users={users} showToast={showToast} />
       )}
 
       {/* Users & Coin Grant Tab */}
@@ -1386,16 +1552,26 @@ export function AdminView() {
           <form
             onSubmit={async (e) => {
               e.preventDefault();
+              const nextPrice = Math.max(0, Math.min(100000, Math.round(priceEditValue)));
+              const nextConsec = Math.min(Math.max(1, Math.round(editMaxConsecutive)), 10);
+              const nextAssist = Math.min(Math.max(0, Math.round(editAssistTarget)), 100);
               await updateBoothField(
                 priceEditBooth.id,
-                { priceCoins: Math.max(0, Math.round(priceEditValue)) },
-                `${priceEditBooth.name} の料金を ${Math.max(0, Math.round(priceEditValue))} LP に変更しました。`
+                {
+                  priceCoins: nextPrice,
+                  maxConsecutivePlays: nextConsec,
+                  assistTargetCount: nextAssist,
+                  assistMode: editAssistMode,
+                },
+                `${priceEditBooth.name} の設定を更新しました（${nextPrice} LP / 連続${nextConsec}回 / アシスト${
+                  nextAssist > 0 ? `${nextAssist}回・${editAssistMode === 'staff_move' ? '店員移動' : '必ず獲得'}` : 'OFF'
+                }）。`
               );
               setPriceEditBooth(null);
             }}
             className="w-full max-w-sm bg-[#23232b] border border-white/10 rounded-2xl p-5 space-y-4 text-xs"
           >
-            <h3 className="text-sm font-bold text-white">料金変更：{priceEditBooth.name}</h3>
+            <h3 className="text-sm font-bold text-white">ブース設定変更：{priceEditBooth.name}</h3>
             <label className="block space-y-1">
               <span className="text-zinc-300">1プレイ料金（LP）</span>
               <input
@@ -1409,6 +1585,48 @@ export function AdminView() {
                 className="w-full min-h-[44px] px-3 rounded-xl bg-[#18181f] border border-white/10 text-white font-mono text-base tabular-nums"
               />
             </label>
+            <div className="grid grid-cols-2 gap-3">
+              <label className="space-y-1">
+                <span className="text-zinc-300">連続プレイ上限（回）</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={10}
+                  value={editMaxConsecutive}
+                  onChange={(e) => setEditMaxConsecutive(Number(e.target.value))}
+                  required
+                  className="w-full min-h-[42px] px-3 rounded-xl bg-[#18181f] border border-white/10 text-white font-mono tabular-nums"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-zinc-300">アシスト回数（0=OFF）</span>
+                <input
+                  type="number"
+                  min={0}
+                  max={100}
+                  value={editAssistTarget}
+                  onChange={(e) => setEditAssistTarget(Number(e.target.value))}
+                  required
+                  className="w-full min-h-[42px] px-3 rounded-xl bg-[#18181f] border border-white/10 text-white font-mono tabular-nums"
+                />
+              </label>
+            </div>
+            <label className="block space-y-1">
+              <span className="text-zinc-300">アシスト方式</span>
+              <select
+                value={editAssistMode}
+                onChange={(e) => setEditAssistMode(e.target.value as AssistMode)}
+                className="w-full min-h-[42px] px-3 rounded-xl bg-[#18181f] border border-white/10 text-white"
+              >
+                <option value="guaranteed_win">貯まると必ず獲得（確定獲得）</option>
+                <option value="staff_move">貯まると店員が取れやすい位置に移動（自力獲得）</option>
+              </select>
+            </label>
+            <p className="text-[11px] text-zinc-400">
+              {editAssistMode === 'staff_move'
+                ? '指定回数に達すると配信画面へアシスト通知が表示され、店員が景品を取れやすい位置に移動します（自力で獲得）。'
+                : '指定回数に達したプレイは、景品が取れなくても自動で確定獲得になります。'}
+            </p>
             <div className="flex justify-end gap-2">
               <button
                 type="button"
@@ -1494,6 +1712,62 @@ export function AdminView() {
                 />
               </label>
             </div>
+            <label className="block space-y-1">
+              <span className="text-zinc-300">景品画像URL（アイテム・キャラ画像とは別）</span>
+              <input
+                type="url"
+                value={editPrizeImageUrl}
+                onChange={(e) => setEditPrizeImageUrl(e.target.value)}
+                placeholder="https://..."
+                className="w-full min-h-[42px] px-3 rounded-xl bg-[#18181f] border border-white/10 text-white"
+              />
+            </label>
+            <label className="block space-y-1">
+              <span className="text-zinc-300">景品タイプ</span>
+              <select
+                value={editPrizeType}
+                onChange={(e) => setEditPrizeType(e.target.value as PrizeType)}
+                className="w-full min-h-[42px] px-3 rounded-xl bg-[#18181f] border border-white/10 text-white"
+              >
+                <option value="physical">通常景品</option>
+                <option value="item">アイテム景品</option>
+                <option value="character">キャラクター景品（図鑑）</option>
+              </select>
+            </label>
+            {editPrizeType === 'item' && (
+              <label className="block space-y-1">
+                <span className="text-zinc-300">付与アイテム</span>
+                <select
+                  value={editPrizeRewardItemId}
+                  onChange={(e) => setEditPrizeRewardItemId(e.target.value)}
+                  className="w-full min-h-[42px] px-3 rounded-xl bg-[#18181f] border border-white/10 text-white"
+                >
+                  <option value="">アイテムを選択...</option>
+                  {items.map((it) => (
+                    <option key={it.id} value={it.id}>
+                      {it.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
+            {editPrizeType === 'character' && (
+              <label className="block space-y-1">
+                <span className="text-zinc-300">解放キャラクター</span>
+                <select
+                  value={editPrizeRewardCharId}
+                  onChange={(e) => setEditPrizeRewardCharId(e.target.value)}
+                  className="w-full min-h-[42px] px-3 rounded-xl bg-[#18181f] border border-white/10 text-white"
+                >
+                  <option value="">キャラクターを選択...</option>
+                  {characters.map((ch) => (
+                    <option key={ch.id} value={ch.id}>
+                      {ch.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
             <p className="text-[11px] text-zinc-400">
               料金・獲得時LPを空欄にすると、それぞれブース標準・全体設定が適用されます。
             </p>

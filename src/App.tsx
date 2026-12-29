@@ -13,9 +13,11 @@ import { BottomNav } from './components/BottomNav';
 import { CameraPublisherView } from './components/CameraPublisherView';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { HomeAndBoothsView } from './components/HomeAndBoothsView';
+import { ItemsView } from './components/ItemsView';
 import { PrivacyView, TermsView } from './components/LegalViews';
 import { Logo } from './components/Logo';
 import { PlayView } from './components/PlayView';
+import { PokedexView } from './components/PokedexView';
 import { RankingView } from './components/RankingView';
 import { WinView } from './components/WinView';
 import { AppProvider, useApp } from './context/AppContext';
@@ -168,6 +170,8 @@ function AppShell() {
       <main className="flex-1 w-full max-w-7xl mx-auto px-4 pt-5 pb-24 md:pb-12">
         {(route === 'home' || route === 'booths') && <HomeAndBoothsView mode={route} />}
         {route === 'mypage' && <MyPageView />}
+        {route === 'items' && <ItemsView />}
+        {route === 'pokedex' && <PokedexView />}
         {route === 'play_history' && <PlayHistoryView />}
         {route === 'coin_history' && <CoinHistoryView />}
         {route === 'notices' && <NoticesView />}

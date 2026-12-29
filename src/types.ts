@@ -7,12 +7,17 @@ export type NoticeCategory = 'info' | 'event' | 'maintenance' | 'prize';
 export type SupportRequestType = 'reset_position' | 'malfunction' | 'win_judgment';
 export type SupportRequestStatus = 'unread' | 'checking' | 'delayed' | 'resolved' | 'open' | 'dismissed';
 export type WinJudgmentStatus = 'pending' | 'won' | 'lost' | 'refunded';
+export type AssistMode = 'guaranteed_win' | 'staff_move';
+export type ItemRarity = 'common' | 'rare' | 'sr' | 'ssr';
+export type PrizeType = 'physical' | 'item' | 'character';
 
 export type RouteId =
   | 'home'
   | 'booths'
   | 'play'
   | 'mypage'
+  | 'items'
+  | 'pokedex'
   | 'play_history'
   | 'coin_history'
   | 'notices'
@@ -39,6 +44,7 @@ export interface UserProfile {
   rewardPoints?: number;
   totalWonPoints?: number;
   lastRefundedPlayId?: string;
+  usedInventoryId?: string;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
 }
@@ -66,6 +72,9 @@ export interface Booth {
   mqttTopicPrefix: string;
   maxMoveMs: number;
   turnTimeSec: number;
+  maxConsecutivePlays?: number;
+  assistTargetCount?: number;
+  assistMode?: AssistMode;
   currentPlayerId?: string | null;
   currentPlayerName?: string | null;
   currentSessionId?: string | null;
@@ -98,9 +107,63 @@ export interface Prize {
   boothId?: string;
   priceCoins?: number;
   winRewardPoints?: number;
+  prizeType?: PrizeType;
+  rewardItemId?: string | null;
+  rewardCharacterId?: string | null;
   isNew: boolean;
   isFeatured: boolean;
   createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
+export interface ItemDefinition {
+  id: string;
+  name: string;
+  imageUrl?: string;
+  effectId: string;
+  effectKind: string;
+  effectValue: number;
+  rarity: ItemRarity;
+  description?: string;
+  targetBoothIds?: string[];
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
+export interface CharacterDefinition {
+  id: string;
+  name: string;
+  series?: string;
+  imageUrl?: string;
+  rarity: ItemRarity;
+  description?: string;
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
+export interface InventoryItem {
+  itemId: string;
+  name: string;
+  imageUrl?: string;
+  effectId: string;
+  effectKind: string;
+  effectValue: number;
+  rarity: ItemRarity;
+  description?: string;
+  targetBoothIds?: string[];
+  quantity: number;
+  updatedAt?: Timestamp;
+}
+
+export interface PokedexEntry {
+  characterId: string;
+  name: string;
+  series?: string;
+  imageUrl?: string;
+  rarity: ItemRarity;
+  description?: string;
+  obtainCount: number;
+  firstObtainedAt?: Timestamp;
   updatedAt?: Timestamp;
 }
 
@@ -153,6 +216,7 @@ export interface SupportRequest {
   boothId: string;
   boothCode?: string;
   boothName: string;
+  prizeId?: string;
   prizeName?: string;
   sessionId?: string | null;
   historyId?: string | null;
@@ -177,11 +241,50 @@ export interface WinJudgment {
   historyId?: string | null;
   costCoins?: number;
   rewardPoints: number;
+  assistTriggered?: boolean;
+  assistMode?: AssistMode;
   status: WinJudgmentStatus;
   judgedByUid?: string | null;
   createdAt?: Timestamp;
   judgedAt?: Timestamp | null;
   expiresAt?: Timestamp;
+}
+
+export interface AssistProgress {
+  uid: string;
+  boothId: string;
+  prizeId?: string;
+  count: number;
+  lastHistoryId?: string;
+  updatedAt?: Timestamp;
+}
+
+export interface AssistAlert {
+  id: string;
+  boothId: string;
+  boothCode?: string;
+  boothName?: string;
+  prizeId?: string;
+  prizeName?: string;
+  uid: string;
+  displayName: string;
+  isGuest: boolean;
+  assistMode: AssistMode;
+  assistCount: number;
+  assistTargetCount: number;
+  status: 'pending' | 'done';
+  createdAtMs: number;
+  expiresAtMs: number;
+}
+
+export interface BoothChatMessage {
+  id: string;
+  boothId: string;
+  senderId: string;
+  displayName: string;
+  text: string;
+  isBroadcaster?: boolean;
+  createdAtMs: number;
 }
 
 export interface GlobalSettings {

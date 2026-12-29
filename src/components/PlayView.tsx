@@ -3,6 +3,7 @@ import {
   ArrowRight,
   ArrowUp,
   ChevronLeft,
+  Gift,
   HelpCircle,
   Lock,
   Maximize2,
@@ -40,6 +41,7 @@ import {
 } from '../lib/firebase';
 import {
   applyGuestRefund,
+  consumeGuestInventoryItem,
   finishGuestPlayRecord,
   loadGuestState,
   recordGuestPlayStart,
@@ -50,6 +52,7 @@ import {
   ServerMqttStatus,
 } from '../lib/mqttClient';
 import { createHistoryExpiresAt } from '../lib/historyCleanup';
+import { formatItemTargetBooths, getItemEffect, RARITY_META } from '../lib/itemEffects';
 import {
   playDownSfx,
   playStartSfx,
@@ -60,9 +63,11 @@ import {
   unlockAudio,
   useSoundPreferences,
 } from '../lib/sound';
+import { BoothChat } from './BoothChat';
+import { getAssistKey } from '../lib/assistKey';
 import { createWinJudgmentExpiresAt } from '../lib/winJudgmentCleanup';
 import { startCameraViewer, WebRtcSessionHandle, WebRtcStats } from '../lib/webrtc';
-import { Booth, QueueEntry, SupportRequestType, UserProfile } from '../types';
+import { AssistMode, AssistProgress, Booth, InventoryItem, QueueEntry, SupportRequestType, UserProfile } from '../types';
 
 type ControlStage = 'idle' | 'right' | 'depth' | 'dropping' | 'locked';
 
@@ -89,6 +94,7 @@ export function PlayView() {
     isAdmin,
     booths,
     prizes,
+    inventory,
     selectedBoothId,
     selectedPrizeId,
     settings,
@@ -99,6 +105,9 @@ export function PlayView() {
   const { prefs: soundPrefs, toggleAllSound } = useSoundPreferences();
   const isSoundEnabled = soundPrefs.bgmEnabled || soundPrefs.sfxEnabled;
 
+  const [selectedItem, setSelectedItem] = useState<InventoryItem | null>(null);
+  const [showItemPicker, setShowItemPicker] = useState(false);
+
   const booth = booths.find((b) => b.id === selectedBoothId) || null;
   const selectedPrize =
     (selectedPrizeId ? prizes.find((p) => p.id === selectedPrizeId) : undefined) ||
@@ -107,14 +116,74 @@ export function PlayView() {
     null;
   const effectivePrizeId = selectedPrize?.id || booth?.prizeId || '';
   const effectivePrizeName = selectedPrize?.title || booth?.prizeName || booth?.name || '';
-  const effectivePriceCoins =
+  const basePriceCoins =
     typeof selectedPrize?.priceCoins === 'number' && selectedPrize.priceCoins >= 0
       ? selectedPrize.priceCoins
       : (booth?.priceCoins ?? 0);
+  const ownedPlayItems: InventoryItem[] = firebaseUser
+    ? inventory
+    : (guestState.inventory || []).map((x) => ({
+        itemId: x.itemId,
+        name: x.name,
+        imageUrl: x.imageUrl,
+        effectId: x.effectId,
+        effectKind: x.effectKind,
+        effectValue: x.effectValue,
+        rarity: x.rarity,
+        description: x.description,
+        targetBoothIds: x.targetBoothIds,
+        quantity: x.quantity,
+      }));
+  const eligibleItems = booth
+    ? ownedPlayItems.filter((it) => {
+        if (it.effectKind === 'grant_lp' || (it.quantity || 0) < 1) return false;
+        const targets = it.targetBoothIds || [];
+        return targets.length === 0 || targets.includes(booth.id);
+      })
+    : [];
+  const activeItem =
+    selectedItem && eligibleItems.some((it) => it.itemId === selectedItem.itemId)
+      ? selectedItem
+      : null;
+  const effectivePriceCoins = (() => {
+    if (!activeItem) return basePriceCoins;
+    if (activeItem.effectKind === 'free_play') return 0;
+    if (activeItem.effectKind === 'discount_pct') {
+      return Math.max(0, Math.round(basePriceCoins * (1 - Math.min(100, activeItem.effectValue || 0) / 100)));
+    }
+    if (activeItem.effectKind === 'discount_flat') {
+      return Math.max(0, Math.round(basePriceCoins - Math.max(0, activeItem.effectValue || 0)));
+    }
+    return basePriceCoins;
+  })();
+  const effectiveTurnTimeSec = (() => {
+    const base = booth?.turnTimeSec ?? 45;
+    if (activeItem?.effectKind === 'time_plus_sec') {
+      return Math.min(180, base + Math.max(0, Math.round(activeItem.effectValue || 0)));
+    }
+    return base;
+  })();
   const effectiveWinRewardPoints =
     typeof selectedPrize?.winRewardPoints === 'number' && selectedPrize.winRewardPoints >= 0
       ? selectedPrize.winRewardPoints
       : winRewardPoints;
+  const maxConsecutivePlays = Math.max(
+    1,
+    Math.min(
+      25,
+      Math.round(booth?.maxConsecutivePlays ?? 1) +
+        (activeItem?.effectKind === 'consecutive_plus'
+          ? Math.max(0, Math.round(activeItem.effectValue || 0))
+          : 0)
+    )
+  );
+  const assistTargetCount = Math.max(
+    0,
+    Math.min(100, Math.round(booth?.assistTargetCount ?? 0))
+  );
+  const assistMode: AssistMode =
+    booth?.assistMode === 'staff_move' ? 'staff_move' : 'guaranteed_win';
+  const assistKey = getAssistKey(booth?.id, effectivePrizeId);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const relayImgRef = useRef<HTMLImageElement | null>(null);
   const videoStageRef = useRef<HTMLDivElement | null>(null);
@@ -142,6 +211,10 @@ export function PlayView() {
   const remoteTabLocksRef = useRef<Map<string, RemoteTabLockEntry>>(new Map());
   const activeCostCoinsRef = useRef<number>(0);
   const deductedSplitRef = useRef<{ free: number; paid: number }>({ free: 0, paid: 0 });
+  const consecutiveCompletedRef = useRef(0);
+  const consecutiveHoldDeadlineRef = useRef<number | null>(null);
+  const activeAssistCountRef = useRef(0);
+  const releasingHoldRef = useRef(false);
 
   const [webrtcStats, setWebrtcStats] = useState<WebRtcStats>({
     status: 'idle',
@@ -159,6 +232,9 @@ export function PlayView() {
   const [turnStartLeftSec, setTurnStartLeftSec] = useState<number | null>(null);
   const [busyAction, setBusyAction] = useState(false);
   const [hasRemoteTabLock, setHasRemoteTabLock] = useState(false);
+  const [consecutiveCompleted, setConsecutiveCompleted] = useState(0);
+  const [consecutiveHoldLeftSec, setConsecutiveHoldLeftSec] = useState<number | null>(null);
+  const [assistCount, setAssistCount] = useState(0);
 
   const [showMqttModal, setShowMqttModal] = useState(false);
   const [showRuleModal, setShowRuleModal] = useState(false);
@@ -183,12 +259,16 @@ export function PlayView() {
       booth.currentPlayerId !== activeUid &&
       (!booth.turnExpiresAt || booth.turnExpiresAt > Date.now())
   );
+  const isConsecutiveHold = Boolean(
+    stage === 'idle' && consecutiveCompleted > 0 && consecutiveCompleted < maxConsecutivePlays
+  );
   const isMySessionElsewhere = Boolean(
     booth &&
       firebaseUser &&
       booth.currentPlayerId === firebaseUser.uid &&
       (!booth.turnExpiresAt || booth.turnExpiresAt > Date.now()) &&
-      stage === 'idle'
+      stage === 'idle' &&
+      !isConsecutiveHold
   );
   const isPlayingOtherBooth = Boolean(
     firebaseUser &&
@@ -202,6 +282,12 @@ export function PlayView() {
   const isBlockedByOtherTabOrDevice =
     isMySessionElsewhere || isPlayingOtherBooth || hasRemoteTabLock;
   const isQueueAheadOfMe = queue.length > 0 && myQueueIndex !== 0;
+  const canRequestSupport = Boolean(
+    booth &&
+      (isMyTurn ||
+        isConsecutiveHold ||
+        (myQueueIndex === 0 && !isOccupiedByOther && !isBlockedByOtherTabOrDevice))
+  );
 
   const isEspOnline =
     mqttStatus.brokerState === 'connected' &&
@@ -225,6 +311,42 @@ export function PlayView() {
       }
     );
     return unsub;
+  }, [booth?.id]);
+
+  // Listen to per-prize assist gauge progress (kept even after leaving the booth until won or staff assist completed)
+  useEffect(() => {
+    if (!booth || !assistKey) {
+      setAssistCount(0);
+      return;
+    }
+    if (!firebaseUser) {
+      setAssistCount(guestState.assistCounts?.[assistKey] || 0);
+      return;
+    }
+    const assistRef = doc(db, 'users', firebaseUser.uid, 'assistProgress', assistKey);
+    const unsub = onSnapshot(
+      assistRef,
+      (snap) => {
+        if (snap.exists()) {
+          const data = snap.data() as AssistProgress;
+          setAssistCount(Math.max(0, Math.round(data.count || 0)));
+        } else {
+          setAssistCount(0);
+        }
+      },
+      () => {
+        setAssistCount(0);
+      }
+    );
+    return unsub;
+  }, [booth?.id, assistKey, firebaseUser?.uid, guestState.assistCounts]);
+
+  // Reset consecutive play streak when switching booths
+  useEffect(() => {
+    consecutiveCompletedRef.current = 0;
+    consecutiveHoldDeadlineRef.current = null;
+    setConsecutiveCompleted(0);
+    setConsecutiveHoldLeftSec(null);
   }, [booth?.id]);
 
   const isVideoLive = webrtcStats.status === 'connected';
@@ -593,6 +715,22 @@ export function PlayView() {
         }
 
         // Send win-judgment prompt to broadcaster device when a play completes (auto-deletes after 5 min)
+        const assistReached = Boolean(
+          result === 'completed' &&
+            assistTargetCount > 0 &&
+            activeAssistCountRef.current >= assistTargetCount
+        );
+        const assistTriggered = assistReached && assistMode === 'guaranteed_win';
+        const staffMoveAssistActive = assistReached && assistMode === 'staff_move';
+        const nextCompleted =
+          result === 'completed' && !assistTriggered ? consecutiveCompletedRef.current + 1 : 0;
+        const shouldContinueConsecutive = Boolean(
+          result === 'completed' &&
+            !assistTriggered &&
+            nextCompleted < maxConsecutivePlays &&
+            returnHome
+        );
+
         if (result === 'completed' && finishedBooth && finishedSessionId) {
           const pts = Math.max(0, Math.min(100_000, Math.round(effectiveWinRewardPoints)));
           const costForJudgment = Math.max(0, Math.min(100_000, Math.round(finishedCostCoins || effectivePriceCoins)));
@@ -614,6 +752,8 @@ export function PlayView() {
                 sessionId: finishedSessionId,
                 costCoins: costForJudgment,
                 rewardPoints: pts,
+                ...(assistTriggered ? { assistTriggered: true, assistMode: 'guaranteed_win' } : {}),
+                ...(staffMoveAssistActive ? { assistMode: 'staff_move' } : {}),
               }),
             }).catch(() => {});
           } else if (firebaseUser && profile) {
@@ -632,6 +772,8 @@ export function PlayView() {
               historyId: finishedHistoryId || null,
               costCoins: costForJudgment,
               rewardPoints: pts,
+              ...(assistTriggered ? { assistTriggered: true, assistMode: 'guaranteed_win' } : {}),
+              ...(staffMoveAssistActive ? { assistMode: 'staff_move' } : {}),
               status: 'pending',
               createdAt: serverTimestamp(),
               expiresAt: createWinJudgmentExpiresAt(),
@@ -646,15 +788,23 @@ export function PlayView() {
           (!finishedSessionId || finishedBooth.currentSessionId === finishedSessionId)
         ) {
           try {
-            await updateDoc(doc(db, 'booths', finishedBooth.id), {
-              currentPlayerId: null,
-              currentPlayerName: null,
-              currentSessionId: null,
-              turnExpiresAt: null,
-              updatedAt: serverTimestamp(),
-            });
+            if (shouldContinueConsecutive) {
+              await updateDoc(doc(db, 'booths', finishedBooth.id), {
+                currentSessionId: null,
+                turnExpiresAt: Date.now() + TURN_START_TIMEOUT_MS,
+                updatedAt: serverTimestamp(),
+              });
+            } else {
+              await updateDoc(doc(db, 'booths', finishedBooth.id), {
+                currentPlayerId: null,
+                currentPlayerName: null,
+                currentSessionId: null,
+                turnExpiresAt: null,
+                updatedAt: serverTimestamp(),
+              });
+            }
           } catch (err) {
-            console.warn('Failed to release booth lock:', err);
+            console.warn('Failed to update booth lock:', err);
           }
         }
 
@@ -665,10 +815,41 @@ export function PlayView() {
         setActiveHistoryId(null);
         setTimeLeftSec(0);
 
-        if (returnHome && hadActivePlay) {
-          webrtcRef.current?.stop();
-          webrtcRef.current = null;
-          navigate('home');
+        if (assistTriggered) {
+          consecutiveCompletedRef.current = 0;
+          consecutiveHoldDeadlineRef.current = null;
+          setConsecutiveCompleted(0);
+          setConsecutiveHoldLeftSec(null);
+          showToast('アシストゲージ達成！景品確定獲得です！', 'success');
+          if (returnHome && hadActivePlay) {
+            webrtcRef.current?.stop();
+            webrtcRef.current = null;
+            navigate('home');
+          }
+        } else if (shouldContinueConsecutive) {
+          consecutiveCompletedRef.current = nextCompleted;
+          consecutiveHoldDeadlineRef.current = Date.now() + TURN_START_TIMEOUT_MS;
+          setConsecutiveCompleted(nextCompleted);
+          setConsecutiveHoldLeftSec(Math.ceil(TURN_START_TIMEOUT_MS / 1000));
+          showToast(
+            staffMoveAssistActive
+              ? 'アシスト発動中！スタッフが景品を取れやすい位置に移動します。'
+              : `連続プレイ可能です（${nextCompleted}/${maxConsecutivePlays} 回終了・残り ${maxConsecutivePlays - nextCompleted} 回）。`,
+            'success'
+          );
+        } else {
+          consecutiveCompletedRef.current = 0;
+          consecutiveHoldDeadlineRef.current = null;
+          setConsecutiveCompleted(0);
+          setConsecutiveHoldLeftSec(null);
+          if (staffMoveAssistActive) {
+            showToast('アシスト発動中！スタッフが景品を取れやすい位置に移動します。', 'success');
+          }
+          if (returnHome && hadActivePlay) {
+            webrtcRef.current?.stop();
+            webrtcRef.current = null;
+            navigate('home');
+          }
         }
       } finally {
         endingRef.current = false;
@@ -685,6 +866,9 @@ export function PlayView() {
       effectivePrizeName,
       effectivePriceCoins,
       effectiveWinRewardPoints,
+      assistTargetCount,
+      assistMode,
+      maxConsecutivePlays,
       refundPlayAtomic,
       refreshGuestState,
       navigate,
@@ -716,14 +900,22 @@ export function PlayView() {
       setTimeLeftSec(Math.ceil(remainingMs / 1000));
       if (remainingMs <= 0) {
         dropDeadlineRef.current = null;
+        const willContinue =
+          assistTargetCount > 0 &&
+          assistMode === 'guaranteed_win' &&
+          activeAssistCountRef.current >= assistTargetCount
+            ? false
+            : consecutiveCompletedRef.current + 1 < maxConsecutivePlays;
         endPlaySession('completed', true);
-        showToast('プレイが終了しました。続けて遊ぶ場合は再度予約してください。', 'info');
+        if (!willContinue) {
+          showToast('プレイが終了しました。続けて遊ぶ場合は再度予約してください。', 'info');
+        }
       }
     };
     tick();
     const id = window.setInterval(tick, 200);
     return () => window.clearInterval(id);
-  }, [stage, endPlaySession, showToast]);
+  }, [stage, endPlaySession, showToast, assistTargetCount, assistMode, maxConsecutivePlays]);
 
   // Countdown timer while moving (right / depth)
   useEffect(() => {
@@ -907,6 +1099,63 @@ export function PlayView() {
     return () => window.clearInterval(id);
   }, [shouldCountTurnStart, booth?.id, firebaseUser?.uid, showToast]);
 
+  // Helper: release consecutive-play booth hold atomically
+  const releaseConsecutiveHold = useCallback(
+    async (goHomeAfter: boolean, toastText?: string) => {
+      if (releasingHoldRef.current) return;
+      releasingHoldRef.current = true;
+      const targetBooth = booth;
+      try {
+        consecutiveCompletedRef.current = 0;
+        consecutiveHoldDeadlineRef.current = null;
+        setConsecutiveCompleted(0);
+        setConsecutiveHoldLeftSec(null);
+        if (targetBooth && firebaseUser && targetBooth.currentPlayerId === firebaseUser.uid) {
+          await updateDoc(doc(db, 'booths', targetBooth.id), {
+            currentPlayerId: null,
+            currentPlayerName: null,
+            currentSessionId: null,
+            turnExpiresAt: null,
+            updatedAt: serverTimestamp(),
+          }).catch(() => {});
+        }
+        if (toastText) showToast(toastText, 'info');
+        if (goHomeAfter) {
+          webrtcRef.current?.stop();
+          webrtcRef.current = null;
+          navigate('home');
+        }
+      } finally {
+        releasingHoldRef.current = false;
+      }
+    },
+    [booth, firebaseUser, navigate, showToast]
+  );
+
+  // Auto-release consecutive-play hold if the player stays idle for 20s
+  useEffect(() => {
+    if (!isConsecutiveHold) {
+      consecutiveHoldDeadlineRef.current = null;
+      setConsecutiveHoldLeftSec(null);
+      return;
+    }
+    if (!consecutiveHoldDeadlineRef.current) {
+      consecutiveHoldDeadlineRef.current = Date.now() + TURN_START_TIMEOUT_MS;
+    }
+    const tick = () => {
+      const deadline = consecutiveHoldDeadlineRef.current;
+      if (!deadline) return;
+      const remainMs = Math.max(0, deadline - Date.now());
+      setConsecutiveHoldLeftSec(Math.ceil(remainMs / 1000));
+      if (remainMs <= 0) {
+        void releaseConsecutiveHold(true, '連続プレイの待機時間が終了したため、ホームへ戻りました。');
+      }
+    };
+    tick();
+    const id = window.setInterval(tick, 250);
+    return () => window.clearInterval(id);
+  }, [isConsecutiveHold, releaseConsecutiveHold]);
+
   // Abort play immediately on broker disconnect, ESP32 OFFLINE, explicit camera offline, or emergency stop.
   // For transient video reconnect blips, disable controls immediately and allow a 5s grace period to recover.
   useEffect(() => {
@@ -1042,21 +1291,55 @@ export function PlayView() {
         if (!res?.ok) {
           throw new Error(res?.error || 'START信号の送信に失敗しました。');
         }
+        const usedItemSnapshot = activeItem;
+        if (usedItemSnapshot) {
+          consumeGuestInventoryItem(usedItemSnapshot.itemId);
+          setSelectedItem(null);
+        }
         const recorded = recordGuestPlayStart({
           boothId: booth.id,
           boothCode: booth.code,
           boothName: booth.name,
+          prizeId: effectivePrizeId || undefined,
           prizeName: effectivePrizeName,
           costCoins: effectivePriceCoins,
           sessionId,
           historyId,
           orderCode: generateOrderCode('GST'),
+          trackAssist: assistTargetCount > 0,
         });
         refreshGuestState();
         if (!recorded.ok) {
           await bridgeRef.current?.sendStop(booth.id, sessionId, tabIdRef.current);
           throw new Error(recorded.error || 'コインが不足しています。');
         }
+        activeAssistCountRef.current = recorded.assistCount ?? 0;
+        if (
+          (assistTargetCount > 0 && (recorded.assistCount ?? 0) >= assistTargetCount) ||
+          usedItemSnapshot?.effectKind === 'assist_staff_call'
+        ) {
+          const guestSnap = loadGuestState();
+          void fetch(apiUrl(`/api/booths/${encodeURIComponent(booth.id)}/assist-alert`), {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Guest-Id': guestSnap.uid,
+            },
+            body: JSON.stringify({
+              boothCode: booth.code || '',
+              boothName: booth.name || '',
+              prizeId: effectivePrizeId || undefined,
+              prizeName: effectivePrizeName,
+              displayName: guestSnap.displayName,
+              assistMode:
+                usedItemSnapshot?.effectKind === 'assist_staff_call' ? 'staff_move' : assistMode,
+              assistCount: recorded.assistCount ?? assistTargetCount,
+              assistTargetCount: assistTargetCount || 1,
+            }),
+          }).catch(() => {});
+        }
+        consecutiveHoldDeadlineRef.current = null;
+        setConsecutiveHoldLeftSec(null);
         activeCostCoinsRef.current = effectivePriceCoins;
         deductedSplitRef.current = { free: effectivePriceCoins, paid: 0 };
         rightMovedMsRef.current = 0;
@@ -1071,7 +1354,7 @@ export function PlayView() {
           sessionId,
           rewardPoints: effectiveWinRewardPoints,
         });
-        setTimeLeftSec(booth.turnTimeSec);
+        setTimeLeftSec(effectiveTurnTimeSec);
         setStage('right');
         unlockAudio();
         playStartSfx();
@@ -1079,7 +1362,14 @@ export function PlayView() {
           endPlaySession('emergency_stopped', false, true, true);
           showToast('通信が途絶えたため、プレイを中断しました。', 'error');
         }, tabIdRef.current);
-        showToast('ゲストプレイ開始！まず「→」ボタンを長押ししてください。', 'success');
+        showToast(
+          assistTargetCount > 0 && (recorded.assistCount ?? 0) >= assistTargetCount
+            ? assistMode === 'staff_move'
+              ? 'アシスト発動！配信画面へ通知しました。店員が取れやすい位置に移動します。'
+              : 'アシスト達成！このプレイは確定獲得です！'
+            : 'ゲストプレイ開始！まず「→」ボタンを長押ししてください。',
+          'success'
+        );
       } catch (err) {
         showToast(err instanceof Error ? err.message : 'プレイ開始に失敗しました。', 'error');
       } finally {
@@ -1104,19 +1394,27 @@ export function PlayView() {
     const sessionId = `sess_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`;
     const historyId = `play_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`;
     const txId = `tx_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`;
-    const expiresAt = Date.now() + booth.turnTimeSec * 1000;
+    const expiresAt = Date.now() + effectiveTurnTimeSec * 1000;
+    const usedItemSnapshot = activeItem;
 
     let committedSplit = { free: 0, paid: 0 };
+    let nextAssistAfterStart = assistCount;
     try {
       selfLeavingQueueRef.current = true;
       await runTransaction(db, async (trx) => {
         const userRef = doc(db, 'users', firebaseUser.uid);
         const boothRef = doc(db, 'booths', booth.id);
         const queueRef = doc(db, 'booths', booth.id, 'queue', firebaseUser.uid);
-        const [userSnap, boothSnap, queueSnap] = await Promise.all([
+        const assistRef = doc(db, 'users', firebaseUser.uid, 'assistProgress', assistKey);
+        const invRef = usedItemSnapshot
+          ? doc(db, 'users', firebaseUser.uid, 'inventory', usedItemSnapshot.itemId)
+          : null;
+        const [userSnap, boothSnap, queueSnap, assistSnap, invSnap] = await Promise.all([
           trx.get(userRef),
           trx.get(boothRef),
           trx.get(queueRef),
+          assistTargetCount > 0 ? trx.get(assistRef) : Promise.resolve(null),
+          invRef ? trx.get(invRef) : Promise.resolve(null),
         ]);
 
         if (!userSnap.exists() || !boothSnap.exists()) {
@@ -1130,14 +1428,14 @@ export function PlayView() {
         }
         const stillLocked =
           b.currentPlayerId && (!b.turnExpiresAt || b.turnExpiresAt > Date.now());
-        if (stillLocked) {
+        if (stillLocked && !(b.currentPlayerId === firebaseUser.uid && isConsecutiveHold)) {
           throw new Error(
             b.currentPlayerId === firebaseUser.uid
               ? '別端末または別タブで既にプレイ中です。'
               : '他のプレイヤーが操作中です。順番待ちをご利用ください。'
           );
         }
-        if (queue.length > 0 && (!queueSnap.exists() || myQueueIndex !== 0)) {
+        if (!isConsecutiveHold && queue.length > 0 && (!queueSnap.exists() || myQueueIndex !== 0)) {
           throw new Error('予約順にご案内中です。先頭の方の順番です。');
         }
         if (u.coins < effectivePriceCoins) {
@@ -1195,6 +1493,34 @@ export function PlayView() {
           expiresAt: createHistoryExpiresAt(),
         });
 
+        if (assistTargetCount > 0) {
+          const prevCount =
+            assistSnap && assistSnap.exists()
+              ? Math.max(0, Math.round((assistSnap.data() as AssistProgress).count || 0))
+              : 0;
+          nextAssistAfterStart = prevCount + 1;
+          trx.set(assistRef, {
+            uid: firebaseUser.uid,
+            boothId: b.id,
+            ...(effectivePrizeId ? { prizeId: effectivePrizeId } : {}),
+            count: nextAssistAfterStart,
+            lastHistoryId: historyId,
+            updatedAt: serverTimestamp(),
+          });
+        }
+
+        if (invRef && invSnap && invSnap.exists()) {
+          const curQty = (invSnap.data() as InventoryItem).quantity || 0;
+          if (curQty <= 1) {
+            trx.delete(invRef);
+          } else {
+            trx.update(invRef, {
+              quantity: curQty - 1,
+              updatedAt: serverTimestamp(),
+            });
+          }
+        }
+
         trx.set(doc(db, 'coinHistory', txId), {
           id: txId,
           uid: firebaseUser.uid,
@@ -1209,6 +1535,12 @@ export function PlayView() {
           expiresAt: createHistoryExpiresAt(),
         });
       });
+      activeAssistCountRef.current = nextAssistAfterStart;
+      if (usedItemSnapshot) {
+        setSelectedItem(null);
+      }
+      consecutiveHoldDeadlineRef.current = null;
+      setConsecutiveHoldLeftSec(null);
 
       // Send plaintext START through authenticated server proxy (server verifies booth lock + per-prize coin consumption + tabId)
       const res = await bridgeRef.current?.sendCommand(booth.id, 'START', sessionId, {
@@ -1216,6 +1548,7 @@ export function PlayView() {
         txId,
         prizeId: effectivePrizeId || undefined,
         tabId: tabIdRef.current,
+        ...(usedItemSnapshot ? { usedItemId: usedItemSnapshot.itemId } : {}),
       });
       if (!res?.ok) {
         // Release booth lock & automatically refund LP if START failed
@@ -1259,7 +1592,7 @@ export function PlayView() {
         sessionId,
         rewardPoints: effectiveWinRewardPoints,
       });
-      setTimeLeftSec(booth.turnTimeSec);
+      setTimeLeftSec(effectiveTurnTimeSec);
       setStage('right');
       unlockAudio();
       playStartSfx();
@@ -1270,7 +1603,45 @@ export function PlayView() {
         showToast('通信が途絶えたため、プレイを中断しました。', 'error');
       }, tabIdRef.current);
 
-      showToast('プレイ開始！まず「→」ボタンを長押ししてください。', 'success');
+      if (
+        (assistTargetCount > 0 && nextAssistAfterStart >= assistTargetCount) ||
+        usedItemSnapshot?.effectKind === 'assist_staff_call'
+      ) {
+        void (async () => {
+          try {
+            const token = await firebaseUser.getIdToken();
+            await fetch(apiUrl(`/api/booths/${encodeURIComponent(booth.id)}/assist-alert`), {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${token}`,
+              },
+              body: JSON.stringify({
+                boothCode: booth.code || '',
+                boothName: booth.name || '',
+                prizeId: effectivePrizeId || undefined,
+                prizeName: effectivePrizeName,
+                displayName: profile.displayName || 'プレイヤー',
+                assistMode:
+                  usedItemSnapshot?.effectKind === 'assist_staff_call' ? 'staff_move' : assistMode,
+                assistCount: nextAssistAfterStart,
+                assistTargetCount: assistTargetCount || 1,
+              }),
+            });
+          } catch {
+            // ignore non-critical alert error
+          }
+        })();
+      }
+
+      showToast(
+        assistTargetCount > 0 && nextAssistAfterStart >= assistTargetCount
+          ? assistMode === 'staff_move'
+            ? 'アシスト発動！配信画面へ通知しました。店員が取れやすい位置に移動します。'
+            : 'アシスト達成！このプレイは確定獲得です！'
+          : 'プレイ開始！まず「→」ボタンを長押ししてください。',
+        'success'
+      );
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'プレイ開始に失敗しました。';
       showToast(msg, 'error');
@@ -1456,6 +1827,10 @@ export function PlayView() {
   };
 
   const handleOpenSupport = () => {
+    if (!canRequestSupport) {
+      showToast('サポートは自分の番のときのみ利用できます。', 'info');
+      return;
+    }
     if (!firebaseUser || !profile) {
       navigate('login');
       return;
@@ -1467,6 +1842,11 @@ export function PlayView() {
 
   const handleSubmitSupport = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!canRequestSupport) {
+      setShowSupportModal(false);
+      showToast('サポートは自分の番のときのみ利用できます。', 'info');
+      return;
+    }
     if (!booth || !firebaseUser || !profile) {
       navigate('login');
       return;
@@ -1481,6 +1861,7 @@ export function PlayView() {
         boothId: booth.id,
         boothCode: (booth.code || '').slice(0, 24),
         boothName: (booth.name || '').slice(0, 80),
+        prizeId: effectivePrizeId || null,
         prizeName: effectivePrizeName.slice(0, 100),
         sessionId: activeSessionId || null,
         historyId: activeHistoryId || null,
@@ -1526,6 +1907,8 @@ export function PlayView() {
           onClick={() => {
             if (isMyTurn) {
               endPlaySession('cancelled', true, false);
+            } else if (isConsecutiveHold) {
+              void releaseConsecutiveHold(false);
             } else if (booth && firebaseUser && myQueueIndex >= 0) {
               inQueueRef.current = null;
               void leaveQueueOnExit(booth.id, firebaseUser.uid);
@@ -1623,15 +2006,62 @@ export function PlayView() {
               alt="ライブ映像"
               className={`absolute inset-0 w-full h-full object-cover bg-black transition-opacity duration-150 ${isRelayVideoLive ? 'opacity-100' : 'opacity-0 pointer-events-none'}`}
             />
-            {isVideoLive && (
-              <button
-                type="button"
-                onClick={toggleFullscreen}
-                aria-label={isFullscreen ? '全画面を終了' : '全画面表示'}
-                className="absolute bottom-3 right-3 z-10 w-10 h-10 rounded-xl bg-black/65 hover:bg-black/80 border border-white/15 flex items-center justify-center text-white transition-colors"
-              >
-                {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
-              </button>
+            {(isVideoLive || assistTargetCount > 0) && (
+              <div className="absolute bottom-3 right-3 z-10 flex items-end gap-2">
+                {assistTargetCount > 0 && (() => {
+                  const clamped = Math.min(assistCount, assistTargetCount);
+                  const pct = Math.min(100, Math.round((clamped / assistTargetCount) * 100));
+                  const isAssistReady = assistCount >= assistTargetCount;
+                  return (
+                    <div
+                      className={`w-[138px] sm:w-[152px] rounded-xl px-2.5 py-2 backdrop-blur-md border ${
+                        isAssistReady
+                          ? 'bg-amber-950/85 border-amber-400/70'
+                          : 'bg-black/70 border-white/15'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-1 text-[10px] font-bold">
+                        <span className={isAssistReady ? 'text-amber-300' : 'text-zinc-200'}>
+                          アシストゲージ
+                        </span>
+                        <span className={`font-mono tabular-nums ${isAssistReady ? 'text-amber-200' : 'text-violet-300'}`}>
+                          {clamped}/{assistTargetCount}
+                        </span>
+                      </div>
+                      <div className="mt-1 h-2 w-full rounded-full bg-white/15 overflow-hidden">
+                        <div
+                          style={{ width: `${pct}%` }}
+                          className={`h-full rounded-full transition-all duration-300 ${
+                            isAssistReady
+                              ? 'bg-gradient-to-r from-amber-400 to-yellow-300'
+                              : 'bg-gradient-to-r from-violet-500 to-fuchsia-400'
+                          }`}
+                        />
+                      </div>
+                      {isAssistReady && (
+                        <p className="mt-1 text-[9px] font-extrabold text-amber-300 text-center">
+                          {assistMode === 'staff_move' ? '店員移動アシスト！' : '確定獲得！'}
+                        </p>
+                      )}
+                      {!isAssistReady && (
+                        <p className="mt-1 text-[9px] text-zinc-400 text-center">
+                          {assistMode === 'staff_move' ? '達成で店員が移動' : '達成で必ず獲得'}
+                        </p>
+                      )}
+                    </div>
+                  );
+                })()}
+                {isVideoLive && (
+                  <button
+                    type="button"
+                    onClick={toggleFullscreen}
+                    aria-label={isFullscreen ? '全画面を終了' : '全画面表示'}
+                    className="w-10 h-10 rounded-xl bg-black/65 hover:bg-black/80 border border-white/15 flex items-center justify-center text-white transition-colors shrink-0"
+                  >
+                    {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
+                  </button>
+                )}
+              </div>
             )}
             {!isVideoLive && (
               <div className="absolute inset-0 w-full h-full flex flex-col items-center justify-center p-6 text-center space-y-3 bg-[#18181f]">
@@ -1728,17 +2158,19 @@ export function PlayView() {
                     ? '現在メンテナンス中です'
                     : isBlockedByOtherTabOrDevice
                       ? '別端末または別タブで利用中です'
-                      : isOccupiedByOther
-                        ? `${booth.currentPlayerName || '他のプレイヤー'} がプレイ中`
-                        : isQueueAheadOfMe
-                          ? '次の順番の方を案内中（予約優先）'
-                          : myQueueIndex === 0 && turnStartLeftSec !== null
-                            ? `順番が来ました！あと ${turnStartLeftSec} 秒以内に開始しない場合は交代します`
-                            : myQueueIndex === 0 && canOperate
-                              ? '順番が来ました！PLAYを押してください。'
-                              : canOperate
-                                ? 'PLAYを押してスタート！'
-                                : 'ただいま準備中です'}
+                      : isConsecutiveHold
+                        ? `連続プレイ中（${consecutiveCompleted}/${maxConsecutivePlays} 回終了）· あと ${consecutiveHoldLeftSec ?? 0} 秒以内にPLAYできます`
+                        : isOccupiedByOther
+                          ? `${booth.currentPlayerName || '他のプレイヤー'} がプレイ中`
+                          : isQueueAheadOfMe
+                            ? '次の順番の方を案内中（予約優先）'
+                            : myQueueIndex === 0 && turnStartLeftSec !== null
+                              ? `順番が来ました！あと ${turnStartLeftSec} 秒以内に開始しない場合は交代します`
+                              : myQueueIndex === 0 && canOperate
+                                ? '順番が来ました！PLAYを押してください。'
+                                : canOperate
+                                  ? 'PLAYを押してスタート！'
+                                  : 'ただいま準備中です'}
               </span>
             )}
             {stage === 'right' && <span className="text-violet-300">1/2：→ボタンを長押しして離すと次へ進みます</span>}
@@ -1764,7 +2196,7 @@ export function PlayView() {
                   <span>別端末・別タブで</span>
                   <span>利用中</span>
                 </button>
-              ) : isOccupiedByOther || isQueueAheadOfMe ? (
+              ) : (isOccupiedByOther || isQueueAheadOfMe) && !isConsecutiveHold ? (
                 <button
                   type="button"
                   disabled={busyAction || (isBlockedByOtherTabOrDevice && myQueueIndex < 0)}
@@ -1791,16 +2223,63 @@ export function PlayView() {
                   onClick={handleStartPlay}
                   className="w-30 h-30 rounded-full bg-violet-600 hover:bg-violet-500 border-4 border-violet-300 text-white shadow-xl shadow-violet-950/60 flex flex-col items-center justify-center gap-0.5 font-display font-extrabold text-2xl transition-transform active:scale-95 disabled:opacity-45 disabled:cursor-not-allowed"
                 >
-                  <span>PLAY</span>
+                  <span>{isConsecutiveHold ? '続ける' : 'PLAY'}</span>
                   <span className="text-[11px] font-mono font-semibold text-violet-100 tabular-nums">
-                    {effectivePriceCoins} LP
+                    {activeItem && effectivePriceCoins < basePriceCoins ? (
+                      <>
+                        <span className="line-through opacity-60 mr-1">{basePriceCoins}</span>
+                        <span className="text-emerald-200">{effectivePriceCoins} LP</span>
+                      </>
+                    ) : (
+                      `${effectivePriceCoins} LP`
+                    )}
                   </span>
-                  {turnStartLeftSec !== null && (
+                  {isConsecutiveHold && consecutiveHoldLeftSec !== null ? (
                     <span className="text-[10px] font-sans font-bold text-amber-200 tabular-nums">
-                      残り {turnStartLeftSec}秒
+                      あと {consecutiveHoldLeftSec}秒
                     </span>
+                  ) : (
+                    turnStartLeftSec !== null && (
+                      <span className="text-[10px] font-sans font-bold text-amber-200 tabular-nums">
+                        残り {turnStartLeftSec}秒
+                      </span>
+                    )
                   )}
                 </button>
+              )}
+
+              {/* Item Picker Button (eligible for this booth) */}
+              <button
+                type="button"
+                onClick={() => setShowItemPicker(true)}
+                className={`min-h-[38px] px-4 rounded-xl border text-xs font-semibold inline-flex items-center gap-1.5 transition-colors ${
+                  activeItem
+                    ? 'bg-emerald-600/20 border-emerald-400/50 text-emerald-200 hover:bg-emerald-600/30'
+                    : 'bg-white/10 border-white/15 text-zinc-200 hover:bg-white/15'
+                }`}
+              >
+                <Gift className="w-3.5 h-3.5" />
+                {activeItem
+                  ? `使用中: ${activeItem.name}`
+                  : eligibleItems.length > 0
+                    ? `アイテム使用（${eligibleItems.length}種）`
+                    : 'アイテム使用'}
+              </button>
+
+              {isConsecutiveHold && (
+                <button
+                  type="button"
+                  onClick={() => void releaseConsecutiveHold(true)}
+                  className="min-h-[38px] px-4 rounded-xl bg-white/10 hover:bg-white/15 border border-white/15 text-xs font-semibold text-zinc-200"
+                >
+                  終了してホームへ戻る
+                </button>
+              )}
+
+              {maxConsecutivePlays > 1 && !isConsecutiveHold && (
+                <p className="text-[11px] text-violet-300/90 text-center tabular-nums">
+                  連続プレイ上限: {maxConsecutivePlays}回まで
+                </p>
               )}
 
               {isGuestMode && (
@@ -1870,18 +2349,29 @@ export function PlayView() {
             </div>
           )}
 
-          {/* Always-accessible Support button (reset position / malfunction / win judgment) */}
-          <div className="pt-1 border-t border-white/10 flex justify-center">
+          {/* Support button (available only during the player's own turn) */}
+          <div className="pt-1 border-t border-white/10 flex flex-col items-center gap-1">
             <button
               type="button"
+              disabled={!canRequestSupport}
               onClick={handleOpenSupport}
-              className="min-h-[40px] px-4 py-2 rounded-xl bg-white/10 hover:bg-white/15 border border-white/10 text-zinc-100 text-xs font-semibold inline-flex items-center gap-1.5"
+              className="min-h-[40px] px-4 py-2 rounded-xl bg-white/10 hover:bg-white/15 border border-white/10 text-zinc-100 text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-40 disabled:cursor-not-allowed"
             >
               <MessageSquareWarning className="w-4 h-4 text-violet-300" />
               サポート
             </button>
+            {!canRequestSupport && (
+              <span className="text-[10px] text-zinc-400">
+                サポートは自分の番のみ利用できます
+              </span>
+            )}
           </div>
         </div>
+      </div>
+
+      {/* Booth Chat (real-time conversation among users inside this booth) */}
+      <div className="w-full max-w-5xl mx-auto px-3 lg:px-4 pb-6 pt-2">
+        <BoothChat boothId={booth.id} />
       </div>
 
       {/* Admin-only connection status modal */}
@@ -2048,6 +2538,119 @@ export function PlayView() {
               </button>
             </div>
           </form>
+        </div>
+      )}
+
+      {/* Item Picker Modal */}
+      {showItemPicker && booth && (
+        <div
+          className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4"
+          onClick={() => setShowItemPicker(false)}
+        >
+          <div
+            className="w-full max-w-md bg-[#23232b] border border-white/10 rounded-2xl p-5 space-y-4 max-h-[85vh] flex flex-col"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-2 shrink-0">
+              <h2 className="text-base font-bold text-white flex items-center gap-2">
+                <Gift className="w-5 h-5 text-violet-400" />
+                この台で使えるアイテム
+              </h2>
+              <button
+                type="button"
+                onClick={() => setShowItemPicker(false)}
+                className="w-9 h-9 rounded-lg hover:bg-white/10 flex items-center justify-center text-zinc-400"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="overflow-y-auto space-y-2.5 flex-1 min-h-0">
+              {eligibleItems.length === 0 ? (
+                <p className="text-xs text-zinc-400 text-center py-8">
+                  この台で使用可能なプレイ用アイテムを所持していません。
+                </p>
+              ) : (
+                eligibleItems.map((it) => {
+                  const ef = getItemEffect(it.effectId);
+                  const rMeta = RARITY_META[it.rarity || 'common'];
+                  const isSelected = activeItem?.itemId === it.itemId;
+                  return (
+                    <button
+                      key={it.itemId}
+                      type="button"
+                      onClick={() => {
+                        setSelectedItem(isSelected ? null : it);
+                        setShowItemPicker(false);
+                        showToast(
+                          isSelected
+                            ? 'アイテム選択を解除しました。'
+                            : `「${it.name}」を次のプレイに適用します。`,
+                          'success'
+                        );
+                      }}
+                      className={`w-full text-left p-3 rounded-xl border flex items-center gap-3 transition-colors ${
+                        isSelected
+                          ? 'bg-emerald-600/20 border-emerald-400/60'
+                          : 'bg-[#18181f] border-white/10 hover:border-violet-400/50'
+                      }`}
+                    >
+                      <div className="w-12 h-12 rounded-lg bg-[#23232b] border border-white/10 overflow-hidden shrink-0 flex items-center justify-center">
+                        {it.imageUrl ? (
+                          <img src={it.imageUrl} alt={it.name} className="w-full h-full object-cover" />
+                        ) : (
+                          <Gift className="w-5 h-5 text-violet-300" />
+                        )}
+                      </div>
+                      <div className="flex-1 min-w-0 space-y-0.5 text-xs">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-bold text-white truncate">{it.name}</span>
+                          <span className="font-mono text-zinc-300 tabular-nums shrink-0">
+                            ×{it.quantity}
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                          <span className={`px-1.5 py-0.5 rounded border font-bold ${rMeta.badgeClass}`}>
+                            {rMeta.shortLabel}
+                          </span>
+                          <span className="text-violet-300 font-semibold">
+                            {ef?.label || it.effectId}
+                          </span>
+                        </div>
+                        <p className="text-[10px] text-zinc-400 truncate">
+                          {formatItemTargetBooths(it.targetBoothIds, booths)}
+                        </p>
+                      </div>
+                    </button>
+                  );
+                })
+              )}
+            </div>
+
+            <div className="flex justify-between gap-2 shrink-0">
+              {activeItem ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedItem(null);
+                    setShowItemPicker(false);
+                  }}
+                  className="min-h-[40px] px-4 rounded-xl bg-zinc-700 hover:bg-zinc-600 text-xs font-semibold text-white"
+                >
+                  選択を解除
+                </button>
+              ) : (
+                <span />
+              )}
+              <button
+                type="button"
+                onClick={() => setShowItemPicker(false)}
+                className="min-h-[40px] px-5 rounded-xl bg-violet-600 hover:bg-violet-500 text-xs font-semibold text-white"
+              >
+                閉じる
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

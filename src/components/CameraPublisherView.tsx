@@ -3,6 +3,7 @@ import {
   Camera,
   CheckCircle2,
   ChevronLeft,
+  Hand,
   MessageSquareWarning,
   RefreshCw,
   RotateCcw,
@@ -47,7 +48,9 @@ import {
   WebRtcStats,
 } from '../lib/webrtc';
 import { isWinJudgmentExpired } from '../lib/winJudgmentCleanup';
-import { Booth, QueueEntry, SupportRequest, SupportRequestStatus, UserProfile, WinJudgment } from '../types';
+import { getAssistKey } from '../lib/assistKey';
+import { AssistAlert, Booth, InventoryItem, PokedexEntry, QueueEntry, SupportRequest, SupportRequestStatus, UserProfile, WinJudgment } from '../types';
+import { BoothChat } from './BoothChat';
 
 interface WakeLockSentinelLike {
   release: () => Promise<void>;
@@ -55,7 +58,7 @@ interface WakeLockSentinelLike {
 }
 
 export function CameraPublisherView() {
-  const { firebaseUser, isAdmin, isBroadcaster, booths, prizes, settings, winRewardPoints, navigate, showToast } = useApp();
+  const { firebaseUser, isAdmin, isBroadcaster, booths, prizes, items, characters, settings, winRewardPoints, navigate, showToast } = useApp();
 
   const getAuthoritativeRewardPoints = useCallback(
     (prizeId?: string | null) => {
@@ -88,6 +91,8 @@ export function CameraPublisherView() {
   const [errorText, setErrorText] = useState('');
   const [fsJudgments, setFsJudgments] = useState<WinJudgment[]>([]);
   const [guestJudgments, setGuestJudgments] = useState<GuestJudgmentPrompt[]>([]);
+  const [assistAlerts, setAssistAlerts] = useState<AssistAlert[]>([]);
+  const [resolvingAssistId, setResolvingAssistId] = useState<string | null>(null);
   const [judgingId, setJudgingId] = useState<string | null>(null);
   const [supportRequests, setSupportRequests] = useState<SupportRequest[]>([]);
   const [updatingSupportId, setUpdatingSupportId] = useState<string | null>(null);
@@ -96,6 +101,9 @@ export function CameraPublisherView() {
   const [skippingQueueUid, setSkippingQueueUid] = useState<string | null>(null);
   const supportInitializedRef = useRef(false);
   const seenSupportIdsRef = useRef<Set<string>>(new Set());
+  const autoResolvingAssistIdsRef = useRef<Set<string>>(new Set());
+  const resolveFsRef = useRef<((item: WinJudgment, outcome: 'won' | 'lost' | 'refund') => Promise<void>) | null>(null);
+  const resolveGuestRef = useRef<((item: GuestJudgmentPrompt, outcome: 'won' | 'lost' | 'refund') => Promise<void>) | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   useEffect(() => {
@@ -108,9 +116,47 @@ export function CameraPublisherView() {
       const now = Date.now();
       setNowMs(now);
       setGuestJudgments((prev) => prev.filter((j) => j.status === 'pending' && j.expiresAtMs > now));
+      setAssistAlerts((prev) => prev.filter((a) => a.status === 'pending' && a.expiresAtMs > now));
     }, 1000);
     return () => window.clearInterval(id);
   }, []);
+
+  // Poll pending assist alerts for selected booth (works even before publishing starts)
+  useEffect(() => {
+    if (!firebaseUser || !isBroadcaster || !boothId) {
+      setAssistAlerts([]);
+      return;
+    }
+    let cancelled = false;
+    const fetchAlerts = async () => {
+      try {
+        const token = await firebaseUser.getIdToken();
+        const res = await fetch(
+          apiUrl(`/api/booths/${encodeURIComponent(boothId)}/assist-alerts`),
+          {
+            headers: { Authorization: `Bearer ${token}` },
+            cache: 'no-store',
+          }
+        );
+        if (!res.ok || cancelled) return;
+        const json = (await res.json()) as { alerts?: AssistAlert[] };
+        if (Array.isArray(json.alerts) && !cancelled) {
+          const now = Date.now();
+          setAssistAlerts(json.alerts.filter((a) => a.status === 'pending' && a.expiresAtMs > now));
+        }
+      } catch {
+        // ignore transient polling error
+      }
+    };
+    void fetchAlerts();
+    const id = window.setInterval(() => {
+      void fetchAlerts();
+    }, 5000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [firebaseUser, isBroadcaster, boothId]);
 
   // Subscribe to pending Firestore winJudgments for the selected booth (5-minute TTL)
   useEffect(() => {
@@ -345,6 +391,23 @@ export function CameraPublisherView() {
           });
           showToast('前回のプレイの獲得判定が届いています。', 'info');
         },
+        onAssistAlertsSync: (items) => {
+          const now = Date.now();
+          setAssistAlerts(items.filter((a) => a.status === 'pending' && a.expiresAtMs > now));
+        },
+        onAssistAlert: (alert) => {
+          setAssistAlerts((prev) => {
+            const exists = prev.some((a) => a.id === alert.id);
+            if (exists) return prev.map((a) => (a.id === alert.id ? alert : a));
+            return [...prev, alert];
+          });
+          showToast(
+            alert.assistMode === 'staff_move'
+              ? `アシスト発動！${alert.displayName} さんの景品を取れやすい位置に移動してください。`
+              : `アシスト達成！${alert.displayName} さんが確定獲得になりました。`,
+            'info'
+          );
+        },
       });
 
       setPublishing(true);
@@ -495,16 +558,30 @@ export function CameraPublisherView() {
       const won = outcome === 'won';
       if (won) {
         const awardPts = Math.max(0, Math.min(100_000, Math.round(pts)));
+        const matchedPrize = item.prizeId ? prizes.find((p) => p.id === item.prizeId) : undefined;
+        const rewardItemDef = matchedPrize?.rewardItemId
+          ? items.find((i) => i.id === matchedPrize.rewardItemId)
+          : undefined;
+        const rewardCharDef = matchedPrize?.rewardCharacterId
+          ? characters.find((c) => c.id === matchedPrize.rewardCharacterId)
+          : undefined;
         await runTransaction(db, async (trx) => {
           const jRef = doc(db, 'winJudgments', item.id);
           const uRef = doc(db, 'users', item.uid);
           const rRef = doc(db, 'rankings', item.uid);
           const hRef = item.historyId ? doc(db, 'playHistory', item.historyId) : null;
-          const [jSnap, uSnap, rSnap, hSnap] = await Promise.all([
+          const assistDocKey = getAssistKey(item.boothId, item.prizeId);
+          const assistRef = assistDocKey ? doc(db, 'users', item.uid, 'assistProgress', assistDocKey) : null;
+          const invRef = rewardItemDef ? doc(db, 'users', item.uid, 'inventory', rewardItemDef.id) : null;
+          const dexRef = rewardCharDef ? doc(db, 'users', item.uid, 'pokedex', rewardCharDef.id) : null;
+          const [jSnap, uSnap, rSnap, hSnap, assistSnap, invSnap, dexSnap] = await Promise.all([
             trx.get(jRef),
             trx.get(uRef),
             trx.get(rRef),
             hRef ? trx.get(hRef) : Promise.resolve(null),
+            assistRef ? trx.get(assistRef) : Promise.resolve(null),
+            invRef ? trx.get(invRef) : Promise.resolve(null),
+            dexRef ? trx.get(dexRef) : Promise.resolve(null),
           ]);
           if (!jSnap.exists()) {
             throw new Error('判定データは既に処理済みまたは期限切れです。');
@@ -563,6 +640,59 @@ export function CameraPublisherView() {
               expiresAt: createHistoryExpiresAt(),
             });
           }
+          if (assistRef && assistSnap && assistSnap.exists()) {
+            trx.update(assistRef, {
+              count: 0,
+              updatedAt: serverTimestamp(),
+            });
+          }
+          if (rewardItemDef && invRef) {
+            const prevQty = invSnap && invSnap.exists() ? (invSnap.data() as InventoryItem).quantity || 0 : 0;
+            const invPayload = {
+              itemId: rewardItemDef.id,
+              name: rewardItemDef.name.slice(0, 80),
+              imageUrl: (rewardItemDef.imageUrl || '').slice(0, 500),
+              effectId: rewardItemDef.effectId,
+              effectKind: rewardItemDef.effectKind,
+              effectValue: rewardItemDef.effectValue,
+              rarity: rewardItemDef.rarity,
+              description: (rewardItemDef.description || '').slice(0, 400),
+              targetBoothIds: Array.isArray(rewardItemDef.targetBoothIds) ? rewardItemDef.targetBoothIds : [],
+              quantity: Math.min(9999, prevQty + 1),
+              updatedAt: serverTimestamp(),
+            };
+            if (invSnap && invSnap.exists()) {
+              trx.update(invRef, invPayload);
+            } else {
+              trx.set(invRef, invPayload);
+            }
+          }
+          if (rewardCharDef && dexRef) {
+            const prevCount = dexSnap && dexSnap.exists() ? (dexSnap.data() as PokedexEntry).obtainCount || 0 : 0;
+            if (dexSnap && dexSnap.exists()) {
+              trx.update(dexRef, {
+                name: rewardCharDef.name.slice(0, 80),
+                series: (rewardCharDef.series || '').slice(0, 60),
+                imageUrl: (rewardCharDef.imageUrl || '').slice(0, 500),
+                rarity: rewardCharDef.rarity,
+                description: (rewardCharDef.description || '').slice(0, 500),
+                obtainCount: Math.min(99999, prevCount + 1),
+                updatedAt: serverTimestamp(),
+              });
+            } else {
+              trx.set(dexRef, {
+                characterId: rewardCharDef.id,
+                name: rewardCharDef.name.slice(0, 80),
+                series: (rewardCharDef.series || '').slice(0, 60),
+                imageUrl: (rewardCharDef.imageUrl || '').slice(0, 500),
+                rarity: rewardCharDef.rarity,
+                description: (rewardCharDef.description || '').slice(0, 500),
+                obtainCount: 1,
+                firstObtainedAt: serverTimestamp(),
+                updatedAt: serverTimestamp(),
+              });
+            }
+          }
           if (hRef && hSnap && hSnap.exists()) {
             trx.update(hRef, { result: 'won' });
           }
@@ -597,6 +727,13 @@ export function CameraPublisherView() {
     if (!firebaseUser) return;
     setJudgingId(item.id);
     const pts = getAuthoritativeRewardPoints(item.prizeId);
+    const matchedPrize = item.prizeId ? prizes.find((p) => p.id === item.prizeId) : undefined;
+    const rewardItemDef = outcome === 'won' && matchedPrize?.rewardItemId
+      ? items.find((i) => i.id === matchedPrize.rewardItemId)
+      : undefined;
+    const rewardCharDef = outcome === 'won' && matchedPrize?.rewardCharacterId
+      ? characters.find((c) => c.id === matchedPrize.rewardCharacterId)
+      : undefined;
     try {
       const token = await firebaseUser.getIdToken();
       const res = await fetch(apiUrl('/api/win-judgment'), {
@@ -611,6 +748,33 @@ export function CameraPublisherView() {
           outcome,
           won: outcome === 'won',
           rewardPoints: pts,
+          ...(rewardItemDef
+            ? {
+                rewardItem: {
+                  itemId: rewardItemDef.id,
+                  name: rewardItemDef.name,
+                  imageUrl: rewardItemDef.imageUrl,
+                  effectId: rewardItemDef.effectId,
+                  effectKind: rewardItemDef.effectKind,
+                  effectValue: rewardItemDef.effectValue,
+                  rarity: rewardItemDef.rarity,
+                  description: rewardItemDef.description,
+                  targetBoothIds: rewardItemDef.targetBoothIds,
+                },
+              }
+            : {}),
+          ...(rewardCharDef
+            ? {
+                rewardCharacter: {
+                  characterId: rewardCharDef.id,
+                  name: rewardCharDef.name,
+                  series: rewardCharDef.series,
+                  imageUrl: rewardCharDef.imageUrl,
+                  rarity: rewardCharDef.rarity,
+                  description: rewardCharDef.description,
+                },
+              }
+            : {}),
         }),
       });
       const json = (await res.json().catch(() => ({}))) as {
@@ -643,6 +807,85 @@ export function CameraPublisherView() {
       showToast(msg, 'error');
     } finally {
       setJudgingId(null);
+    }
+  };
+
+  resolveFsRef.current = handleResolveFirestoreJudgment;
+  resolveGuestRef.current = handleResolveGuestJudgment;
+
+  // Auto-resolve assistTriggered guaranteed_win judgments only (never auto-win staff_move)
+  useEffect(() => {
+    if (!firebaseUser || !isBroadcaster || judgingId !== null) return;
+    const now = Date.now();
+    const pendingFsAssist = fsJudgments.find(
+      (j) =>
+        j.status === 'pending' &&
+        j.assistTriggered === true &&
+        j.assistMode !== 'staff_move' &&
+        !isWinJudgmentExpired(j.createdAt, j.expiresAt, now) &&
+        !autoResolvingAssistIdsRef.current.has(j.id)
+    );
+    if (pendingFsAssist && resolveFsRef.current) {
+      autoResolvingAssistIdsRef.current.add(pendingFsAssist.id);
+      showToast(`${pendingFsAssist.displayName} さんのアシスト達成を自動獲得処理します。`, 'info');
+      void resolveFsRef.current(pendingFsAssist, 'won');
+      return;
+    }
+
+    const pendingGuestAssist = guestJudgments.find(
+      (j) =>
+        j.status === 'pending' &&
+        j.assistTriggered === true &&
+        j.assistMode !== 'staff_move' &&
+        j.expiresAtMs > now &&
+        !autoResolvingAssistIdsRef.current.has(j.id)
+    );
+    if (pendingGuestAssist && resolveGuestRef.current) {
+      autoResolvingAssistIdsRef.current.add(pendingGuestAssist.id);
+      showToast('ゲストのアシスト達成を自動獲得処理します。', 'info');
+      void resolveGuestRef.current(pendingGuestAssist, 'won');
+    }
+  }, [firebaseUser, isBroadcaster, judgingId, fsJudgments, guestJudgments, showToast]);
+
+  const handleResolveAssistAlert = async (alert: AssistAlert) => {
+    if (!firebaseUser) return;
+    setResolvingAssistId(alert.id);
+    try {
+      const token = await firebaseUser.getIdToken();
+      await fetch(
+        apiUrl(
+          `/api/booths/${encodeURIComponent(alert.boothId)}/assist-alerts/${encodeURIComponent(alert.id)}/resolve`
+        ),
+        {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` },
+        }
+      );
+      // Reset Firestore assist progress gauge for signed-in users when staff finishes moving the prize
+      if (alert.assistMode === 'staff_move' && !alert.isGuest && alert.uid && (alert.boothId || alert.prizeId)) {
+        const assistDocKey = getAssistKey(alert.boothId, alert.prizeId);
+        if (assistDocKey) {
+          try {
+            await updateDoc(doc(db, 'users', alert.uid, 'assistProgress', assistDocKey), {
+              count: 0,
+              updatedAt: serverTimestamp(),
+            });
+          } catch {
+            // ignore if progress doc does not exist
+          }
+        }
+      }
+      setAssistAlerts((prev) => prev.filter((a) => a.id !== alert.id));
+      showToast(
+        alert.assistMode === 'staff_move'
+          ? `${alert.displayName} さんのアシスト対応を完了し、ゲージをリセットしました。`
+          : 'アシスト通知を確認済みにしました。',
+        'success'
+      );
+    } catch {
+      showToast('アシスト通知の更新に失敗しました。', 'error');
+    } finally {
+      setResolvingAssistId(null);
     }
   };
 
@@ -865,6 +1108,63 @@ export function CameraPublisherView() {
           </p>
         )}
 
+        {/* Active Assist Alert Card (staff_move & guaranteed_win) */}
+        {assistAlerts.length > 0 && (
+          <div className="space-y-2.5">
+            {assistAlerts.map((alert) => {
+              const isStaffMove = alert.assistMode === 'staff_move';
+              const isBusy = resolvingAssistId === alert.id;
+              return (
+                <div
+                  key={alert.id}
+                  className={`rounded-2xl p-4 border-2 shadow-lg space-y-2.5 ${
+                    isStaffMove
+                      ? 'bg-amber-950/75 border-amber-400 shadow-amber-950/40'
+                      : 'bg-violet-950/70 border-violet-400 shadow-violet-950/40'
+                  }`}
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div className="space-y-1">
+                      <p className="text-sm font-extrabold text-white flex items-center gap-1.5">
+                        {isStaffMove ? (
+                          <Hand className="w-4 h-4 text-amber-300 shrink-0" />
+                        ) : (
+                          <Trophy className="w-4 h-4 text-amber-300 shrink-0" />
+                        )}
+                        {isStaffMove
+                          ? 'アシスト発動：景品を取れやすい位置に移動してください！'
+                          : 'アシスト達成：確定獲得プレイ'}
+                      </p>
+                      <p className="text-xs text-amber-100">
+                        {alert.displayName}
+                        {alert.isGuest ? '（ゲスト）' : ''} / {alert.prizeName || alert.boothName || alert.boothId}
+                        <span className="ml-2 font-mono font-bold tabular-nums text-amber-300">
+                          {alert.assistCount}/{alert.assistTargetCount}
+                        </span>
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex justify-end">
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={() => void handleResolveAssistAlert(alert)}
+                      className={`min-h-[42px] px-4 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 disabled:opacity-50 ${
+                        isStaffMove
+                          ? 'bg-amber-500 hover:bg-amber-400 text-zinc-950'
+                          : 'bg-violet-600 hover:bg-violet-500 text-white'
+                      }`}
+                    >
+                      <CheckCircle2 className="w-4 h-4" />
+                      {isStaffMove ? '移動完了（ゲージリセット）' : '確認済み'}
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
         {/* Win Judgment Prompt Card (5-minute auto-delete) */}
         {(() => {
           const activeFs = fsJudgments.filter(
@@ -909,7 +1209,19 @@ export function CameraPublisherView() {
           return (
             <div className="bg-violet-950/60 border-2 border-violet-400/70 rounded-2xl p-4 space-y-3 shadow-lg shadow-violet-950/40">
               <div className="flex items-start justify-between gap-2">
-                <div className="space-y-0.5">
+                <div className="space-y-1">
+                  {current.item.assistTriggered && current.item.assistMode !== 'staff_move' && (
+                    <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md bg-amber-500/20 border border-amber-400/60 text-[11px] font-extrabold text-amber-200">
+                      <Trophy className="w-3.5 h-3.5 text-amber-300" />
+                      アシスト達成（確定獲得）
+                    </span>
+                  )}
+                  {current.item.assistMode === 'staff_move' && (
+                    <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md bg-orange-500/20 border border-orange-400/60 text-[11px] font-extrabold text-orange-200">
+                      <Hand className="w-3.5 h-3.5 text-orange-300" />
+                      店員移動アシスト対象（自力獲得）
+                    </span>
+                  )}
                   <p className="text-sm font-bold text-white flex items-center gap-1.5">
                     <Trophy className="w-4 h-4 text-amber-300" />
                     前回のプレイは獲得でしたか？
@@ -1171,6 +1483,9 @@ export function CameraPublisherView() {
             </section>
           );
         })()}
+
+        {/* Booth Chat for Broadcasters */}
+        {boothId && <BoothChat boothId={boothId} compact />}
 
         {/* Controls & Booth ID Camera Management */}
         <div className="bg-[#23232b] border border-white/10 rounded-2xl p-4 space-y-3 text-xs">

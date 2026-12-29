@@ -1,4 +1,5 @@
-import { PlayResult } from '../types';
+import { ItemRarity, PlayResult } from '../types';
+import { getAssistKey } from './assistKey';
 
 export const GUEST_STORAGE_KEY = 'lucky_online_guest_v1';
 export const GUEST_INITIAL_FREE_COINS = 2000;
@@ -29,6 +30,32 @@ export interface GuestCoinRecord {
   createdAtMs: number;
 }
 
+export interface GuestInventoryItem {
+  itemId: string;
+  name: string;
+  imageUrl?: string;
+  effectId: string;
+  effectKind: string;
+  effectValue: number;
+  rarity: ItemRarity;
+  description?: string;
+  targetBoothIds?: string[];
+  quantity: number;
+  updatedAtMs: number;
+}
+
+export interface GuestPokedexEntry {
+  characterId: string;
+  name: string;
+  series?: string;
+  imageUrl?: string;
+  rarity: ItemRarity;
+  description?: string;
+  obtainCount: number;
+  firstObtainedAtMs: number;
+  updatedAtMs: number;
+}
+
 export interface GuestState {
   uid: string;
   displayName: string;
@@ -40,6 +67,9 @@ export interface GuestState {
   totalPlays: number;
   totalWins: number;
   initialBonusGranted?: boolean;
+  assistCounts?: Record<string, number>;
+  inventory?: GuestInventoryItem[];
+  pokedex?: GuestPokedexEntry[];
   playHistory: GuestPlayRecord[];
   coinHistory: GuestCoinRecord[];
 }
@@ -74,6 +104,9 @@ function createInitialGuestState(): GuestState {
     totalPlays: 0,
     totalWins: 0,
     initialBonusGranted: true,
+    assistCounts: {},
+    inventory: [],
+    pokedex: [],
     playHistory: [],
     coinHistory: [],
   };
@@ -165,6 +198,26 @@ export function loadGuestState(): GuestState {
       totalWins:
         typeof parsed.totalWins === 'number' && parsed.totalWins >= 0 ? parsed.totalWins : 0,
       initialBonusGranted,
+      assistCounts:
+        parsed.assistCounts && typeof parsed.assistCounts === 'object'
+          ? Object.fromEntries(
+              Object.entries(parsed.assistCounts).filter(
+                ([k, v]) => typeof k === 'string' && typeof v === 'number' && v >= 0
+              )
+            )
+          : {},
+      inventory: Array.isArray(parsed.inventory)
+        ? parsed.inventory.filter(
+            (x): x is GuestInventoryItem =>
+              Boolean(x && typeof x.itemId === 'string' && typeof x.name === 'string' && typeof x.quantity === 'number' && x.quantity > 0)
+          )
+        : [],
+      pokedex: Array.isArray(parsed.pokedex)
+        ? parsed.pokedex.filter(
+            (x): x is GuestPokedexEntry =>
+              Boolean(x && typeof x.characterId === 'string' && typeof x.name === 'string' && typeof x.obtainCount === 'number' && x.obtainCount > 0)
+          )
+        : [],
       playHistory: pruneHistory(
         Array.isArray(parsed.playHistory) ? parsed.playHistory : [],
         (r) => r.startedAtMs || 0
@@ -209,12 +262,14 @@ export function recordGuestPlayStart(params: {
   boothId: string;
   boothCode?: string;
   boothName: string;
+  prizeId?: string;
   prizeName?: string;
   costCoins: number;
   sessionId: string;
   historyId: string;
   orderCode: string;
-}): { ok: boolean; error?: string; state: GuestState } {
+  trackAssist?: boolean;
+}): { ok: boolean; error?: string; state: GuestState; assistCount?: number } {
   const current = loadGuestState();
   if (current.coins < params.costCoins) {
     return {
@@ -231,6 +286,13 @@ export function recordGuestPlayStart(params: {
   const newPaid = current.paidCoins - dPaid;
   const balanceAfter = newFree + newPaid;
   const now = Date.now();
+  const nextAssistCounts = { ...(current.assistCounts || {}) };
+  const assistKey = getAssistKey(params.boothId, params.prizeId);
+  let nextAssistCount = nextAssistCounts[assistKey] || 0;
+  if (params.trackAssist && assistKey) {
+    nextAssistCount += 1;
+    nextAssistCounts[assistKey] = nextAssistCount;
+  }
 
   const next = saveGuestState({
     ...current,
@@ -238,6 +300,7 @@ export function recordGuestPlayStart(params: {
     paidCoins: newPaid,
     coins: balanceAfter,
     totalPlays: current.totalPlays + 1,
+    assistCounts: nextAssistCounts,
     playHistory: [
       {
         id: params.historyId,
@@ -267,7 +330,7 @@ export function recordGuestPlayStart(params: {
     ],
   });
 
-  return { ok: true, state: next };
+  return { ok: true, state: next, assistCount: nextAssistCount };
 }
 
 export function finishGuestPlayRecord(historyId: string, result: PlayResult): GuestState {
@@ -280,6 +343,8 @@ export function finishGuestPlayRecord(historyId: string, result: PlayResult): Gu
 
 export function applyGuestWinReward(params: {
   sessionId?: string | null;
+  boothId?: string | null;
+  prizeId?: string | null;
   points: number;
   orderCode?: string;
 }): GuestState {
@@ -298,6 +363,12 @@ export function applyGuestWinReward(params: {
   const target = params.sessionId
     ? current.playHistory.find((item) => item.sessionId === params.sessionId)
     : undefined;
+  const resetBoothId = params.boothId || target?.boothId || '';
+  const assistKey = getAssistKey(resetBoothId, params.prizeId);
+  const nextAssistCounts = { ...(current.assistCounts || {}) };
+  if (assistKey && assistKey in nextAssistCounts) {
+    nextAssistCounts[assistKey] = 0;
+  }
   const nextHistory = params.sessionId
     ? current.playHistory.map((item) =>
         item.sessionId === params.sessionId ? { ...item, result: 'won' as PlayResult } : item
@@ -326,6 +397,7 @@ export function applyGuestWinReward(params: {
     totalWins: current.totalWins + 1,
     totalWonPoints: (current.totalWonPoints || 0) + reward,
     rewardPoints: 0,
+    assistCounts: nextAssistCounts,
     playHistory: nextHistory,
     coinHistory: nextCoinHistory,
   });
@@ -401,4 +473,161 @@ export function updateGuestDisplayName(displayName: string): GuestState {
     ...current,
     displayName: nextName,
   });
+}
+
+export function resetGuestAssistCount(boothId?: string | null, prizeId?: string | null): GuestState {
+  const current = loadGuestState();
+  const assistKey = getAssistKey(boothId, prizeId);
+  if (!assistKey) return current;
+  const nextAssistCounts = { ...(current.assistCounts || {}) };
+  if (!(assistKey in nextAssistCounts) || nextAssistCounts[assistKey] === 0) {
+    return current;
+  }
+  nextAssistCounts[assistKey] = 0;
+  return saveGuestState({
+    ...current,
+    assistCounts: nextAssistCounts,
+  });
+}
+
+export function addGuestInventoryItem(item: {
+  itemId: string;
+  name: string;
+  imageUrl?: string;
+  effectId: string;
+  effectKind: string;
+  effectValue: number;
+  rarity: ItemRarity;
+  description?: string;
+  targetBoothIds?: string[];
+  amount?: number;
+}): GuestState {
+  const current = loadGuestState();
+  const list = [...(current.inventory || [])];
+  const amount = Math.max(1, Math.round(item.amount || 1));
+  const now = Date.now();
+  const idx = list.findIndex((x) => x.itemId === item.itemId);
+  if (idx >= 0) {
+    list[idx] = {
+      ...list[idx],
+      name: item.name,
+      imageUrl: item.imageUrl,
+      effectId: item.effectId,
+      effectKind: item.effectKind,
+      effectValue: item.effectValue,
+      rarity: item.rarity,
+      description: item.description,
+      targetBoothIds: item.targetBoothIds,
+      quantity: Math.min(9999, list[idx].quantity + amount),
+      updatedAtMs: now,
+    };
+  } else {
+    list.unshift({
+      itemId: item.itemId,
+      name: item.name,
+      imageUrl: item.imageUrl,
+      effectId: item.effectId,
+      effectKind: item.effectKind,
+      effectValue: item.effectValue,
+      rarity: item.rarity,
+      description: item.description,
+      targetBoothIds: item.targetBoothIds,
+      quantity: Math.min(9999, amount),
+      updatedAtMs: now,
+    });
+  }
+  return saveGuestState({ ...current, inventory: list });
+}
+
+export function consumeGuestInventoryItem(itemId: string): { ok: boolean; state: GuestState; item?: GuestInventoryItem } {
+  const current = loadGuestState();
+  const list = [...(current.inventory || [])];
+  const idx = list.findIndex((x) => x.itemId === itemId);
+  if (idx < 0 || list[idx].quantity < 1) {
+    return { ok: false, state: current };
+  }
+  const target = list[idx];
+  if (target.quantity <= 1) {
+    list.splice(idx, 1);
+  } else {
+    list[idx] = { ...target, quantity: target.quantity - 1, updatedAtMs: Date.now() };
+  }
+  return { ok: true, state: saveGuestState({ ...current, inventory: list }), item: target };
+}
+
+export function claimGuestLpItem(itemId: string): { ok: boolean; lpGranted: number; state: GuestState } {
+  const current = loadGuestState();
+  const list = [...(current.inventory || [])];
+  const idx = list.findIndex((x) => x.itemId === itemId);
+  if (idx < 0 || list[idx].quantity < 1 || list[idx].effectKind !== 'grant_lp') {
+    return { ok: false, lpGranted: 0, state: current };
+  }
+  const target = list[idx];
+  const lp = Math.max(0, Math.min(100_000, Math.round(target.effectValue || 0)));
+  if (target.quantity <= 1) {
+    list.splice(idx, 1);
+  } else {
+    list[idx] = { ...target, quantity: target.quantity - 1, updatedAtMs: Date.now() };
+  }
+  const now = Date.now();
+  const nextFree = current.freeCoins + lp;
+  const balanceAfter = nextFree + current.paidCoins;
+  const state = saveGuestState({
+    ...current,
+    freeCoins: nextFree,
+    coins: balanceAfter,
+    inventory: list,
+    coinHistory: [
+      {
+        id: `g_item_${now}_${Math.random().toString(16).slice(2, 6)}`,
+        type: 'grant',
+        amount: lp,
+        balanceAfter,
+        reason: `アイテム使用: ${target.name}`,
+        orderCode: `ITM-${now.toString(36).toUpperCase()}`,
+        createdAtMs: now,
+      },
+      ...current.coinHistory,
+    ],
+  });
+  return { ok: true, lpGranted: lp, state };
+}
+
+export function unlockGuestCharacter(character: {
+  characterId: string;
+  name: string;
+  series?: string;
+  imageUrl?: string;
+  rarity: ItemRarity;
+  description?: string;
+}): GuestState {
+  const current = loadGuestState();
+  const list = [...(current.pokedex || [])];
+  const now = Date.now();
+  const idx = list.findIndex((x) => x.characterId === character.characterId);
+  if (idx >= 0) {
+    list[idx] = {
+      ...list[idx],
+      name: character.name,
+      series: character.series,
+      imageUrl: character.imageUrl,
+      rarity: character.rarity,
+      description: character.description,
+      obtainCount: Math.min(99999, list[idx].obtainCount + 1),
+      updatedAtMs: now,
+    };
+  } else {
+    list.unshift({
+      characterId: character.characterId,
+      name: character.name,
+      series: character.series,
+      imageUrl: character.imageUrl,
+      rarity: character.rarity,
+      description: character.description,
+      obtainCount: 1,
+      firstObtainedAtMs: now,
+      updatedAtMs: now,
+    });
+  }
+  return saveGuestState({ ...current, pokedex: list });
 }

@@ -25,15 +25,29 @@ import {
   OperationType,
   testFirestoreConnection,
 } from '../lib/firebase';
-import { applyGuestRefund, applyGuestWinReward, generateDefaultUserName, GuestState, loadGuestState } from '../lib/guestStore';
+import {
+  addGuestInventoryItem,
+  applyGuestRefund,
+  applyGuestWinReward,
+  generateDefaultUserName,
+  GuestState,
+  loadGuestState,
+  resetGuestAssistCount,
+  unlockGuestCharacter,
+} from '../lib/guestStore';
 import { cleanupExpiredHistory, createHistoryExpiresAt } from '../lib/historyCleanup';
 import { playGetSfx, setBgmSuppressed } from '../lib/sound';
 import { cleanupExpiredWinJudgments } from '../lib/winJudgmentCleanup';
 import {
   Booth,
+  CharacterDefinition,
   GlobalSettings,
+  InventoryItem,
+  ItemDefinition,
+  ItemRarity,
   MqttCredentials,
   Notice,
+  PokedexEntry,
   Prize,
   RouteId,
   UserProfile,
@@ -108,6 +122,10 @@ interface AppContextValue {
   booths: Booth[];
   boothsLoading: boolean;
   prizes: Prize[];
+  items: ItemDefinition[];
+  characters: CharacterDefinition[];
+  inventory: InventoryItem[];
+  pokedex: PokedexEntry[];
   notices: Notice[];
   settings: GlobalSettings | null;
   route: RouteId;
@@ -150,6 +168,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [booths, setBooths] = useState<Booth[]>([]);
   const [boothsLoading, setBoothsLoading] = useState(true);
   const [prizes, setPrizes] = useState<Prize[]>([]);
+  const [items, setItems] = useState<ItemDefinition[]>([]);
+  const [characters, setCharacters] = useState<CharacterDefinition[]>([]);
+  const [inventory, setInventory] = useState<InventoryItem[]>([]);
+  const [pokedex, setPokedex] = useState<PokedexEntry[]>([]);
   const [notices, setNotices] = useState<Notice[]>([]);
   const [settings, setSettings] = useState<GlobalSettings | null>(null);
 
@@ -161,6 +183,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     if (hash === 'notices') return 'notices';
     if (hash === 'ranking') return 'ranking';
     if (hash === 'mypage') return 'mypage';
+    if (hash === 'items') return 'items';
+    if (hash === 'pokedex') return 'pokedex';
     if (hash === 'support') return 'support';
     if (hash === 'terms') return 'terms';
     if (hash === 'privacy') return 'privacy';
@@ -188,7 +212,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     routeRef.current = route;
-    setBgmSuppressed(route === 'camera');
+    setBgmSuppressed(route !== 'play');
   }, [route]);
 
   // Kept strictly in JS memory (never written to localStorage or source code)
@@ -481,20 +505,48 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         const json = (await res.json()) as {
           awards?: {
             id: string;
-            type?: 'win' | 'refund';
+            type?: 'win' | 'refund' | 'assist_reset';
             sessionId?: string;
+            boothId?: string;
+            prizeId?: string;
             points?: number;
             refundCoins?: number;
+            rewardItem?: {
+              itemId: string;
+              name: string;
+              imageUrl?: string;
+              effectId: string;
+              effectKind: string;
+              effectValue: number;
+              rarity: ItemRarity;
+              description?: string;
+              targetBoothIds?: string[];
+            };
+            rewardCharacter?: {
+              characterId: string;
+              name: string;
+              series?: string;
+              imageUrl?: string;
+              rarity: ItemRarity;
+              description?: string;
+            };
           }[];
         };
         if (Array.isArray(json.awards) && json.awards.length > 0) {
           let totalPts = 0;
           let totalRefund = 0;
           let hasWinAward = false;
+          let hasAssistReset = false;
           let winSessionId = '';
           let latest = current;
+          const grantedNames: string[] = [];
           for (const a of json.awards) {
-            if (a.type === 'refund') {
+            if (a.type === 'assist_reset') {
+              if (a.boothId || a.prizeId) {
+                latest = resetGuestAssistCount(a.boothId, a.prizeId);
+                hasAssistReset = true;
+              }
+            } else if (a.type === 'refund') {
               const rCoins = Math.max(0, Math.round(Number(a.refundCoins) || 0));
               if (rCoins > 0) {
                 latest = applyGuestRefund({
@@ -507,11 +559,27 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
               }
             } else {
               const pts = Math.max(0, Math.round(Number(a.points) || 0));
+              const played = lastPlayedRef.current;
+              const winBoothId =
+                a.boothId ||
+                (played && (!a.sessionId || played.sessionId === a.sessionId)
+                  ? played.boothId
+                  : undefined);
               latest = applyGuestWinReward({
                 sessionId: a.sessionId,
+                boothId: winBoothId,
+                prizeId: a.prizeId,
                 points: pts,
                 orderCode: `WIN-${a.id.slice(-8).toUpperCase()}`,
               });
+              if (a.rewardItem) {
+                latest = addGuestInventoryItem({ ...a.rewardItem, amount: 1 });
+                grantedNames.push(`アイテム「${a.rewardItem.name}」`);
+              }
+              if (a.rewardCharacter) {
+                latest = unlockGuestCharacter(a.rewardCharacter);
+                grantedNames.push(`キャラ「${a.rewardCharacter.name}」`);
+              }
               totalPts += pts;
               hasWinAward = true;
               if (a.sessionId) winSessionId = a.sessionId;
@@ -519,6 +587,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           }
           if (!cancelled) {
             setGuestState(latest);
+            if (grantedNames.length > 0) {
+              showToast(`${grantedNames.join('・')}を獲得しました！`, 'success');
+            }
+            if (hasAssistReset && !hasWinAward && totalRefund === 0) {
+              showToast('スタッフが景品を取れやすい位置に移動しました！アシストゲージをリセットしました。', 'success');
+            }
             if (hasWinAward) {
               const played = lastPlayedRef.current;
               const matchedHistory = winSessionId
@@ -604,6 +678,77 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     );
     return unsub;
   }, []);
+
+  // Live listener for public item catalog
+  useEffect(() => {
+    const q = query(collection(db, 'items'), limit(120));
+    const unsub = onSnapshot(
+      q,
+      (snap) => {
+        const rows = snap.docs.map((d) => ({ ...(d.data() as ItemDefinition), id: d.id }));
+        rows.sort((a, b) => (b.createdAt?.toMillis?.() || 0) - (a.createdAt?.toMillis?.() || 0));
+        setItems(rows);
+      },
+      (err) => {
+        console.warn('Items listener error:', err.message);
+      }
+    );
+    return unsub;
+  }, []);
+
+  // Live listener for public character catalog (Pokedex)
+  useEffect(() => {
+    const q = query(collection(db, 'characters'), limit(200));
+    const unsub = onSnapshot(
+      q,
+      (snap) => {
+        const rows = snap.docs.map((d) => ({ ...(d.data() as CharacterDefinition), id: d.id }));
+        rows.sort((a, b) => (a.createdAt?.toMillis?.() || 0) - (b.createdAt?.toMillis?.() || 0));
+        setCharacters(rows);
+      },
+      (err) => {
+        console.warn('Characters listener error:', err.message);
+      }
+    );
+    return unsub;
+  }, []);
+
+  // Live listeners for signed-in user's inventory & pokedex
+  useEffect(() => {
+    if (!authReady || !firebaseUser) {
+      setInventory([]);
+      setPokedex([]);
+      return;
+    }
+    const uid = firebaseUser.uid;
+    const unsubInv = onSnapshot(
+      collection(db, 'users', uid, 'inventory'),
+      (snap) => {
+        const rows = snap.docs
+          .map((d) => ({ ...(d.data() as InventoryItem), itemId: d.id }))
+          .filter((x) => (x.quantity || 0) > 0);
+        rows.sort((a, b) => (b.updatedAt?.toMillis?.() || 0) - (a.updatedAt?.toMillis?.() || 0));
+        setInventory(rows);
+      },
+      (err) => {
+        console.warn('Inventory listener error:', err.message);
+      }
+    );
+    const unsubDex = onSnapshot(
+      collection(db, 'users', uid, 'pokedex'),
+      (snap) => {
+        const rows = snap.docs.map((d) => ({ ...(d.data() as PokedexEntry), characterId: d.id }));
+        setPokedex(rows);
+      },
+      (err) => {
+        console.warn('Pokedex listener error:', err.message);
+      }
+    );
+    return () => {
+      unsubInv();
+      unsubDex();
+    };
+  }, [authReady, firebaseUser?.uid]);
 
   // Live listener for published notices (admin sees drafts too)
   useEffect(() => {
@@ -692,6 +837,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         booths,
         boothsLoading,
         prizes,
+        items,
+        characters,
+        inventory,
+        pokedex,
         notices,
         settings,
         route,

@@ -12,6 +12,7 @@ import {
 import { apiUrl } from './api';
 import { auth, db } from './firebase';
 import { loadGuestState } from './guestStore';
+import { AssistAlert, AssistMode } from '../types';
 
 export type WebRtcStatus =
   | 'idle'
@@ -59,6 +60,8 @@ export interface GuestJudgmentPrompt {
   sessionId: string;
   costCoins?: number;
   rewardPoints: number;
+  assistTriggered?: boolean;
+  assistMode?: AssistMode;
   status: 'pending' | 'won' | 'lost' | 'refunded';
   createdAtMs: number;
   expiresAtMs: number;
@@ -331,6 +334,8 @@ export function startCameraPublisher(params: {
   onStats: (stats: WebRtcStats) => void;
   onGuestJudgment?: (judgment: GuestJudgmentPrompt) => void;
   onGuestJudgmentsSync?: (judgments: GuestJudgmentPrompt[]) => void;
+  onAssistAlert?: (alert: AssistAlert) => void;
+  onAssistAlertsSync?: (alerts: AssistAlert[]) => void;
 }): WebRtcPublisherHandle {
   const {
     boothId,
@@ -340,6 +345,8 @@ export function startCameraPublisher(params: {
     onStats,
     onGuestJudgment,
     onGuestJudgmentsSync,
+    onAssistAlert,
+    onAssistAlertsSync,
   } = params;
   let currentStream = params.stream;
   let stopped = false;
@@ -643,6 +650,8 @@ export function startCameraPublisher(params: {
       candidate?: string;
       pendingGuestJudgments?: GuestJudgmentPrompt[];
       judgment?: GuestJudgmentPrompt;
+      pendingAssistAlerts?: AssistAlert[];
+      alert?: AssistAlert;
     };
     try {
       data = JSON.parse(raw);
@@ -657,11 +666,19 @@ export function startCameraPublisher(params: {
       if (Array.isArray(data.pendingGuestJudgments) && onGuestJudgmentsSync) {
         onGuestJudgmentsSync(data.pendingGuestJudgments);
       }
+      if (Array.isArray(data.pendingAssistAlerts) && onAssistAlertsSync) {
+        onAssistAlertsSync(data.pendingAssistAlerts);
+      }
       return;
     }
 
     if (data.type === 'win_judgment_prompt' && data.judgment && onGuestJudgment) {
       onGuestJudgment(data.judgment);
+      return;
+    }
+
+    if (data.type === 'assist_alert' && data.alert && onAssistAlert) {
+      onAssistAlert(data.alert);
       return;
     }
 

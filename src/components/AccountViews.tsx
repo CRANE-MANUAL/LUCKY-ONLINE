@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import {
   Bell,
+  BookOpen,
   Camera,
   Check,
   ChevronLeft,
@@ -8,6 +9,7 @@ import {
   Coins,
   FileText,
   Gamepad2,
+  Gift,
   HelpCircle,
   History,
   LogOut,
@@ -99,6 +101,9 @@ export function MyPageView() {
     profile,
     guestState,
     refreshGuestState,
+    inventory,
+    pokedex,
+    characters,
     isAdmin,
     isBroadcaster,
     loginWithGoogle,
@@ -114,6 +119,12 @@ export function MyPageView() {
   const freeCoins = isGuest ? guestState.freeCoins : profile.freeCoins;
   const totalPlays = isGuest ? guestState.totalPlays : profile.totalPlays;
   const totalWins = isGuest ? guestState.totalWins : profile.totalWins;
+  const ownedItemCount = isGuest
+    ? (guestState.inventory || []).reduce((sum, it) => sum + (it.quantity || 0), 0)
+    : inventory.reduce((sum, it) => sum + (it.quantity || 0), 0);
+  const ownedDexCount = isGuest
+    ? (guestState.pokedex || []).length
+    : pokedex.length;
 
   const { prefs: soundPrefs, setBgmEnabled, setSfxEnabled, setBgmVolume, setSfxVolume } = useSoundPreferences();
   const [editingName, setEditingName] = useState(false);
@@ -275,9 +286,43 @@ export function MyPageView() {
         )}
       </div>
 
+      {/* Quick Cards: Items & Pokedex */}
+      <div className="grid grid-cols-2 gap-3">
+        <button
+          type="button"
+          onClick={() => navigate('items')}
+          className="bg-[#23232b] hover:bg-[#2a2a34] border border-white/10 rounded-2xl p-4 flex items-center gap-3 text-left transition-colors"
+        >
+          <div className="w-10 h-10 rounded-xl bg-violet-500/15 border border-violet-400/30 flex items-center justify-center shrink-0">
+            <Gift className="w-5 h-5 text-violet-300" />
+          </div>
+          <div className="min-w-0">
+            <p className="text-sm font-bold text-white truncate">アイテム</p>
+            <p className="text-[11px] text-zinc-400 tabular-nums">所持 {ownedItemCount} 個</p>
+          </div>
+        </button>
+        <button
+          type="button"
+          onClick={() => navigate('pokedex')}
+          className="bg-[#23232b] hover:bg-[#2a2a34] border border-white/10 rounded-2xl p-4 flex items-center gap-3 text-left transition-colors"
+        >
+          <div className="w-10 h-10 rounded-xl bg-amber-500/15 border border-amber-400/30 flex items-center justify-center shrink-0">
+            <BookOpen className="w-5 h-5 text-amber-300" />
+          </div>
+          <div className="min-w-0">
+            <p className="text-sm font-bold text-white truncate">図鑑</p>
+            <p className="text-[11px] text-zinc-400 tabular-nums">
+              {ownedDexCount} / {characters.length}
+            </p>
+          </div>
+        </button>
+      </div>
+
       {/* Menu rows inspired by reference screenshot */}
       <div className="bg-[#23232b] border border-white/10 rounded-2xl divide-y divide-white/10 overflow-hidden">
         {[
+          { label: '所持アイテム（チケット・効果）', icon: Gift, action: () => navigate('items') },
+          { label: 'キャラクター図鑑', icon: BookOpen, action: () => navigate('pokedex') },
           { label: 'ランキング（獲得数・獲得ポイント）', icon: Trophy, action: () => navigate('ranking') },
           { label: 'プレイ履歴', icon: Gamepad2, action: () => navigate('play_history') },
           { label: 'コイン履歴', icon: Coins, action: () => navigate('coin_history') },

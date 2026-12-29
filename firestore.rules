@@ -68,7 +68,7 @@ service cloud.firestore {
 
     function isValidUserProfile(data, uid) {
       return data.keys().hasAll(['uid', 'displayName', 'shortId', 'coins', 'freeCoins', 'paidCoins', 'tickets', 'totalPlays', 'totalWins', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['uid', 'displayName', 'email', 'shortId', 'coins', 'freeCoins', 'paidCoins', 'tickets', 'totalPlays', 'totalWins', 'rewardPoints', 'totalWonPoints', 'lastRefundedPlayId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'email', 'shortId', 'coins', 'freeCoins', 'paidCoins', 'tickets', 'totalPlays', 'totalWins', 'rewardPoints', 'totalWonPoints', 'lastRefundedPlayId', 'usedInventoryId', 'createdAt', 'updatedAt'])
         && data.uid is string && data.uid == uid && isValidId(data.uid)
         && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 64
         && isValidOptionalString(data, 'email', 200)
@@ -82,13 +82,14 @@ service cloud.firestore {
         && (!('rewardPoints' in data) || (data.rewardPoints is number && data.rewardPoints >= 0))
         && (!('totalWonPoints' in data) || (data.totalWonPoints is number && data.totalWonPoints >= 0))
         && isValidOptionalString(data, 'lastRefundedPlayId', 128)
+        && isValidOptionalString(data, 'usedInventoryId', 128)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
 
     function isValidBooth(data, boothId) {
       return data.keys().hasAll(['id', 'code', 'name', 'status', 'emergencyStopped', 'priceCoins', 'mqttTopicPrefix', 'maxMoveMs', 'turnTimeSec', 'queueCount', 'esp32Online', 'cameraOnline', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'code', 'name', 'category', 'status', 'emergencyStopped', 'priceCoins', 'prizeId', 'prizeName', 'prizeImageUrl', 'prizeDescription', 'mqttTopicPrefix', 'maxMoveMs', 'turnTimeSec', 'currentPlayerId', 'currentPlayerName', 'currentSessionId', 'turnExpiresAt', 'queueCount', 'esp32Online', 'esp32LastSeenAt', 'cameraOnline', 'cameraLastSeenAt', 'playRule', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'code', 'name', 'category', 'status', 'emergencyStopped', 'priceCoins', 'prizeId', 'prizeName', 'prizeImageUrl', 'prizeDescription', 'mqttTopicPrefix', 'maxMoveMs', 'turnTimeSec', 'maxConsecutivePlays', 'assistTargetCount', 'assistMode', 'currentPlayerId', 'currentPlayerName', 'currentSessionId', 'turnExpiresAt', 'queueCount', 'esp32Online', 'esp32LastSeenAt', 'cameraOnline', 'cameraLastSeenAt', 'playRule', 'createdAt', 'updatedAt'])
         && data.id is string && data.id == boothId && isValidId(data.id)
         && data.code is string && data.code.size() >= 1 && data.code.size() <= 24
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
@@ -103,6 +104,9 @@ service cloud.firestore {
         && data.mqttTopicPrefix is string && data.mqttTopicPrefix.size() >= 1 && data.mqttTopicPrefix.size() <= 120
         && data.maxMoveMs is number && data.maxMoveMs >= 500 && data.maxMoveMs <= 15000
         && data.turnTimeSec is number && data.turnTimeSec >= 15 && data.turnTimeSec <= 180
+        && (!('maxConsecutivePlays' in data) || data.maxConsecutivePlays == null || (data.maxConsecutivePlays is number && data.maxConsecutivePlays >= 1 && data.maxConsecutivePlays <= 10))
+        && (!('assistTargetCount' in data) || data.assistTargetCount == null || (data.assistTargetCount is number && data.assistTargetCount >= 0 && data.assistTargetCount <= 100))
+        && (!('assistMode' in data) || data.assistMode == null || (data.assistMode in ['guaranteed_win', 'staff_move']))
         && isValidOptionalString(data, 'currentPlayerId', 128)
         && isValidOptionalString(data, 'currentPlayerName', 64)
         && isValidOptionalString(data, 'currentSessionId', 128)
@@ -114,6 +118,17 @@ service cloud.firestore {
         && isValidOptionalNumber(data, 'cameraLastSeenAt')
         && isValidOptionalString(data, 'playRule', 600)
         && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAssistProgress(data, uid) {
+      return data.keys().hasAll(['uid', 'boothId', 'count', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'boothId', 'prizeId', 'count', 'lastHistoryId', 'updatedAt'])
+        && data.uid is string && data.uid == uid && isValidId(data.uid)
+        && data.boothId is string && isValidId(data.boothId)
+        && isValidOptionalString(data, 'prizeId', 64)
+        && data.count is number && data.count >= 0 && data.count <= 1000
+        && isValidOptionalString(data, 'lastHistoryId', 128)
         && data.updatedAt is timestamp;
     }
 
@@ -140,7 +155,7 @@ service cloud.firestore {
 
     function isValidPrize(data, prizeId) {
       return data.keys().hasAll(['id', 'title', 'category', 'stock', 'isNew', 'isFeatured', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'title', 'category', 'sizeText', 'imageUrl', 'stock', 'description', 'boothId', 'priceCoins', 'winRewardPoints', 'isNew', 'isFeatured', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'title', 'category', 'sizeText', 'imageUrl', 'stock', 'description', 'boothId', 'priceCoins', 'winRewardPoints', 'prizeType', 'rewardItemId', 'rewardCharacterId', 'isNew', 'isFeatured', 'createdAt', 'updatedAt'])
         && data.id is string && data.id == prizeId && isValidId(data.id)
         && data.title is string && data.title.size() >= 1 && data.title.size() <= 100
         && data.category is string && data.category.size() <= 40
@@ -151,9 +166,71 @@ service cloud.firestore {
         && isValidOptionalString(data, 'boothId', 64)
         && (!('priceCoins' in data) || data.priceCoins == null || (data.priceCoins is number && data.priceCoins >= 0 && data.priceCoins <= 100000))
         && (!('winRewardPoints' in data) || data.winRewardPoints == null || (data.winRewardPoints is number && data.winRewardPoints >= 0 && data.winRewardPoints <= 100000))
+        && (!('prizeType' in data) || data.prizeType == null || (data.prizeType in ['physical', 'item', 'character']))
+        && isValidOptionalString(data, 'rewardItemId', 64)
+        && isValidOptionalString(data, 'rewardCharacterId', 64)
         && data.isNew is bool
         && data.isFeatured is bool
         && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidItem(data, itemId) {
+      return data.keys().hasAll(['id', 'name', 'effectId', 'effectKind', 'effectValue', 'rarity', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'name', 'imageUrl', 'effectId', 'effectKind', 'effectValue', 'rarity', 'description', 'targetBoothIds', 'createdAt', 'updatedAt'])
+        && data.id is string && data.id == itemId && isValidId(data.id)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
+        && isValidOptionalString(data, 'imageUrl', 500)
+        && data.effectId is string && data.effectId.size() >= 1 && data.effectId.size() <= 64
+        && data.effectKind is string && data.effectKind.size() >= 1 && data.effectKind.size() <= 40
+        && data.effectValue is number && data.effectValue >= 0 && data.effectValue <= 100000
+        && data.rarity in ['common', 'rare', 'sr', 'ssr']
+        && isValidOptionalString(data, 'description', 400)
+        && (!('targetBoothIds' in data) || (data.targetBoothIds is list && data.targetBoothIds.size() <= 60))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCharacter(data, charId) {
+      return data.keys().hasAll(['id', 'name', 'rarity', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'name', 'series', 'imageUrl', 'rarity', 'description', 'createdAt', 'updatedAt'])
+        && data.id is string && data.id == charId && isValidId(data.id)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
+        && isValidOptionalString(data, 'series', 60)
+        && isValidOptionalString(data, 'imageUrl', 500)
+        && data.rarity in ['common', 'rare', 'sr', 'ssr']
+        && isValidOptionalString(data, 'description', 500)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidInventoryItem(data, itemId) {
+      return data.keys().hasAll(['itemId', 'name', 'effectId', 'effectKind', 'effectValue', 'rarity', 'quantity', 'updatedAt'])
+        && data.keys().hasOnly(['itemId', 'name', 'imageUrl', 'effectId', 'effectKind', 'effectValue', 'rarity', 'description', 'targetBoothIds', 'quantity', 'updatedAt'])
+        && data.itemId is string && data.itemId == itemId && isValidId(data.itemId)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
+        && isValidOptionalString(data, 'imageUrl', 500)
+        && data.effectId is string && data.effectId.size() >= 1 && data.effectId.size() <= 64
+        && data.effectKind is string && data.effectKind.size() >= 1 && data.effectKind.size() <= 40
+        && data.effectValue is number && data.effectValue >= 0 && data.effectValue <= 100000
+        && data.rarity in ['common', 'rare', 'sr', 'ssr']
+        && isValidOptionalString(data, 'description', 400)
+        && (!('targetBoothIds' in data) || (data.targetBoothIds is list && data.targetBoothIds.size() <= 60))
+        && data.quantity is number && data.quantity >= 1 && data.quantity <= 9999
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPokedexEntry(data, charId) {
+      return data.keys().hasAll(['characterId', 'name', 'rarity', 'obtainCount', 'updatedAt'])
+        && data.keys().hasOnly(['characterId', 'name', 'series', 'imageUrl', 'rarity', 'description', 'obtainCount', 'firstObtainedAt', 'updatedAt'])
+        && data.characterId is string && data.characterId == charId && isValidId(data.characterId)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
+        && isValidOptionalString(data, 'series', 60)
+        && isValidOptionalString(data, 'imageUrl', 500)
+        && data.rarity in ['common', 'rare', 'sr', 'ssr']
+        && isValidOptionalString(data, 'description', 500)
+        && data.obtainCount is number && data.obtainCount >= 1 && data.obtainCount <= 99999
+        && (!('firstObtainedAt' in data) || data.firstObtainedAt == null || data.firstObtainedAt is timestamp)
         && data.updatedAt is timestamp;
     }
 
@@ -211,13 +288,14 @@ service cloud.firestore {
 
     function isValidSupportRequest(data, requestId) {
       return data.keys().hasAll(['id', 'uid', 'displayName', 'boothId', 'boothName', 'type', 'status', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'uid', 'displayName', 'boothId', 'boothCode', 'boothName', 'prizeName', 'sessionId', 'historyId', 'type', 'note', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'uid', 'displayName', 'boothId', 'boothCode', 'boothName', 'prizeId', 'prizeName', 'sessionId', 'historyId', 'type', 'note', 'status', 'createdAt', 'updatedAt'])
         && data.id is string && data.id == requestId && isValidId(data.id)
         && data.uid is string && isValidId(data.uid)
         && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 64
         && data.boothId is string && data.boothId.size() >= 1 && data.boothId.size() <= 64
         && isValidOptionalString(data, 'boothCode', 24)
         && data.boothName is string && data.boothName.size() <= 80
+        && isValidOptionalString(data, 'prizeId', 64)
         && isValidOptionalString(data, 'prizeName', 100)
         && isValidOptionalString(data, 'sessionId', 128)
         && isValidOptionalString(data, 'historyId', 128)
@@ -230,7 +308,7 @@ service cloud.firestore {
 
     function isValidWinJudgment(data, judgmentId) {
       return data.keys().hasAll(['id', 'uid', 'displayName', 'boothId', 'boothName', 'sessionId', 'rewardPoints', 'status', 'createdAt'])
-        && data.keys().hasOnly(['id', 'uid', 'isGuest', 'displayName', 'boothId', 'boothCode', 'boothName', 'prizeId', 'prizeName', 'sessionId', 'historyId', 'costCoins', 'rewardPoints', 'status', 'judgedByUid', 'createdAt', 'judgedAt', 'expiresAt'])
+        && data.keys().hasOnly(['id', 'uid', 'isGuest', 'displayName', 'boothId', 'boothCode', 'boothName', 'prizeId', 'prizeName', 'sessionId', 'historyId', 'costCoins', 'rewardPoints', 'assistTriggered', 'assistMode', 'status', 'judgedByUid', 'createdAt', 'judgedAt', 'expiresAt'])
         && data.id is string && data.id == judgmentId && isValidId(data.id)
         && data.uid is string && isValidId(data.uid)
         && (!('isGuest' in data) || data.isGuest is bool)
@@ -244,6 +322,8 @@ service cloud.firestore {
         && isValidOptionalString(data, 'historyId', 128)
         && (!('costCoins' in data) || data.costCoins == null || (data.costCoins is number && data.costCoins >= 0 && data.costCoins <= 100000))
         && data.rewardPoints is number && data.rewardPoints >= 0 && data.rewardPoints <= 100000
+        && (!('assistTriggered' in data) || data.assistTriggered is bool)
+        && (!('assistMode' in data) || data.assistMode == null || (data.assistMode in ['guaranteed_win', 'staff_move']))
         && data.status in ['pending', 'won', 'lost', 'refunded']
         && isValidOptionalString(data, 'judgedByUid', 128)
         && data.createdAt is timestamp
@@ -408,9 +488,121 @@ service cloud.firestore {
             && incoming().paidCoins >= existing().paidCoins
             && incoming().coins == incoming().freeCoins + incoming().paidCoins
           )
+          || (
+            // Owner claiming exact effectValue LP by atomically consuming a grant_lp inventory item
+            isOwner(uid)
+            && isVerified()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['coins', 'freeCoins', 'usedInventoryId', 'updatedAt'])
+            && incoming().usedInventoryId is string
+            && isValidId(incoming().usedInventoryId)
+            && exists(/databases/$(database)/documents/users/$(uid)/inventory/$(incoming().usedInventoryId))
+            && get(/databases/$(database)/documents/users/$(uid)/inventory/$(incoming().usedInventoryId)).data.effectKind == 'grant_lp'
+            && get(/databases/$(database)/documents/users/$(uid)/inventory/$(incoming().usedInventoryId)).data.quantity >= 1
+            && (
+              (
+                get(/databases/$(database)/documents/users/$(uid)/inventory/$(incoming().usedInventoryId)).data.quantity == 1
+                && !existsAfter(/databases/$(database)/documents/users/$(uid)/inventory/$(incoming().usedInventoryId))
+              )
+              || (
+                get(/databases/$(database)/documents/users/$(uid)/inventory/$(incoming().usedInventoryId)).data.quantity > 1
+                && getAfter(/databases/$(database)/documents/users/$(uid)/inventory/$(incoming().usedInventoryId)).data.quantity
+                   == get(/databases/$(database)/documents/users/$(uid)/inventory/$(incoming().usedInventoryId)).data.quantity - 1
+              )
+            )
+            && incoming().freeCoins - existing().freeCoins == get(/databases/$(database)/documents/users/$(uid)/inventory/$(incoming().usedInventoryId)).data.effectValue
+            && incoming().coins == incoming().freeCoins + incoming().paidCoins
+          )
         );
 
       allow delete: if isValidId(uid) && isAdmin();
+
+      // Per-prize (or booth fallback) assist gauge progress (tamper-proof: owner increments by 1 only atomically with a new 'playing' playHistory)
+      match /assistProgress/{progressId} {
+        allow get: if isValidId(uid) && isValidId(progressId) && (isOwner(uid) || isBroadcaster());
+        allow list: if isValidId(uid) && (isOwner(uid) || isBroadcaster());
+        allow create: if isValidId(uid) && isValidId(progressId)
+          && isValidAssistProgress(incoming(), uid)
+          && incoming().updatedAt == request.time
+          && (
+            isBroadcaster()
+            || (
+              isOwner(uid)
+              && isVerified()
+              && exists(/databases/$(database)/documents/booths/$(incoming().boothId))
+              && incoming().count == 1
+              && ('lastHistoryId' in incoming())
+              && incoming().lastHistoryId is string
+              && incoming().lastHistoryId.size() >= 1
+              && !exists(/databases/$(database)/documents/playHistory/$(incoming().lastHistoryId))
+              && getAfter(/databases/$(database)/documents/playHistory/$(incoming().lastHistoryId)).data.uid == uid
+              && getAfter(/databases/$(database)/documents/playHistory/$(incoming().lastHistoryId)).data.boothId == incoming().boothId
+              && getAfter(/databases/$(database)/documents/playHistory/$(incoming().lastHistoryId)).data.result == 'playing'
+            )
+          );
+        allow update: if isValidId(uid) && isValidId(progressId)
+          && isValidAssistProgress(incoming(), uid)
+          && incoming().uid == existing().uid
+          && incoming().boothId == existing().boothId
+          && incoming().updatedAt == request.time
+          && (
+            isBroadcaster()
+            || (
+              isOwner(uid)
+              && isVerified()
+              && incoming().count == existing().count + 1
+              && ('lastHistoryId' in incoming())
+              && incoming().lastHistoryId is string
+              && incoming().lastHistoryId.size() >= 1
+              && incoming().lastHistoryId != existing().get('lastHistoryId', '')
+              && !exists(/databases/$(database)/documents/playHistory/$(incoming().lastHistoryId))
+              && getAfter(/databases/$(database)/documents/playHistory/$(incoming().lastHistoryId)).data.uid == uid
+              && getAfter(/databases/$(database)/documents/playHistory/$(incoming().lastHistoryId)).data.boothId == incoming().boothId
+              && getAfter(/databases/$(database)/documents/playHistory/$(incoming().lastHistoryId)).data.result == 'playing'
+            )
+          );
+        allow delete: if isValidId(uid) && isValidId(progressId) && isAdmin();
+      }
+
+      // Per-user owned item inventory (tamper-proof: only broadcasters/admins can grant; owners can only decrement/consume)
+      match /inventory/{itemId} {
+        allow get: if isValidId(uid) && isValidId(itemId) && (isOwner(uid) || isBroadcaster());
+        allow list: if isValidId(uid) && (isOwner(uid) || isBroadcaster());
+        allow create: if isValidId(uid) && isValidId(itemId)
+          && isBroadcaster()
+          && isValidInventoryItem(incoming(), itemId)
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(uid) && isValidId(itemId)
+          && isValidInventoryItem(incoming(), itemId)
+          && incoming().itemId == existing().itemId
+          && incoming().updatedAt == request.time
+          && (
+            isBroadcaster()
+            || (
+              isOwner(uid)
+              && incoming().diff(existing()).affectedKeys().hasOnly(['quantity', 'updatedAt'])
+              && incoming().quantity == existing().quantity - 1
+              && incoming().quantity >= 1
+            )
+          );
+        allow delete: if isValidId(uid) && isValidId(itemId)
+          && (isAdmin() || (isOwner(uid) && existing().quantity == 1));
+      }
+
+      // Per-user Pokedex unlocked character collection
+      match /pokedex/{charId} {
+        allow get: if isValidId(uid) && isValidId(charId) && (isOwner(uid) || isBroadcaster());
+        allow list: if isValidId(uid) && (isOwner(uid) || isBroadcaster());
+        allow create: if isValidId(uid) && isValidId(charId)
+          && isBroadcaster()
+          && isValidPokedexEntry(incoming(), charId)
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(uid) && isValidId(charId)
+          && isBroadcaster()
+          && isValidPokedexEntry(incoming(), charId)
+          && incoming().characterId == existing().characterId
+          && incoming().updatedAt == request.time;
+        allow delete: if isValidId(uid) && isValidId(charId) && isAdmin();
+      }
     }
 
     // ---------- /booths ----------
@@ -502,6 +694,30 @@ service cloud.firestore {
       allow delete: if isValidId(prizeId) && isAdmin();
     }
 
+    // ---------- /items ----------
+    match /items/{itemId} {
+      allow get: if isValidId(itemId);
+      allow list: if true;
+      allow create: if isValidId(itemId) && isAdmin() && isValidItem(incoming(), itemId)
+        && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isValidId(itemId) && isAdmin() && isValidItem(incoming(), itemId)
+        && incoming().id == existing().id && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if isValidId(itemId) && isAdmin();
+    }
+
+    // ---------- /characters ----------
+    match /characters/{charId} {
+      allow get: if isValidId(charId);
+      allow list: if true;
+      allow create: if isValidId(charId) && isAdmin() && isValidCharacter(incoming(), charId)
+        && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isValidId(charId) && isAdmin() && isValidCharacter(incoming(), charId)
+        && incoming().id == existing().id && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if isValidId(charId) && isAdmin();
+    }
+
     // ---------- /playHistory ----------
     match /playHistory/{historyId} {
       allow get: if isValidId(historyId) && isSignedIn() && (existing().uid == request.auth.uid || isBroadcaster());
@@ -580,6 +796,17 @@ service cloud.firestore {
             && incoming().amount <= 100000
             && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('rewardPoints', 0) == incoming().amount
             && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.rewardPoints == 0
+          )
+          || (
+            // Ledger entry matching an atomic grant_lp inventory item claim
+            incoming().uid == request.auth.uid
+            && incoming().createdByUid == request.auth.uid
+            && incoming().type == 'grant'
+            && incoming().amount > 0
+            && incoming().amount <= 100000
+            && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.freeCoins
+               - get(/databases/$(database)/documents/users/$(request.auth.uid)).data.freeCoins
+               == incoming().amount
           )
           || (
             isBroadcaster()

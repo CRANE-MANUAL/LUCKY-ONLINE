@@ -210,7 +210,7 @@ export class ServerMqttBridge {
     boothId: string,
     cmd: PlaintextCraneCommand,
     sessionId?: string,
-    proof?: { historyId?: string; txId?: string; prizeId?: string; tabId?: string }
+    proof?: { historyId?: string; txId?: string; prizeId?: string; tabId?: string; usedItemId?: string }
   ): Promise<{ ok: boolean; error?: string; status?: ServerMqttStatus }> {
     const authHeaders = await this.getAuthHeaders();
     try {
@@ -228,6 +228,7 @@ export class ServerMqttBridge {
           ...(proof?.historyId ? { historyId: proof.historyId } : {}),
           ...(proof?.txId ? { txId: proof.txId } : {}),
           ...(proof?.prizeId ? { prizeId: proof.prizeId } : {}),
+          ...(proof?.usedItemId ? { usedItemId: proof.usedItemId } : {}),
         }),
       });
       const json = (await res.json().catch(() => ({}))) as {

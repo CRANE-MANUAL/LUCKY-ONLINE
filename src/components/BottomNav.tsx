@@ -29,7 +29,7 @@ export function BottomNav() {
           const active =
             route === item.id ||
             (item.id === 'mypage' &&
-              (route === 'play_history' || route === 'coin_history' || route === 'terms' || route === 'privacy'));
+              (route === 'items' || route === 'pokedex' || route === 'play_history' || route === 'coin_history' || route === 'terms' || route === 'privacy'));
           return (
             <button
               key={item.id}
