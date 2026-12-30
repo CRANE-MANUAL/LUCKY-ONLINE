@@ -50,6 +50,7 @@ import {
 } from '../lib/webrtc';
 import { isWinJudgmentExpired } from '../lib/winJudgmentCleanup';
 import { getAssistKey } from '../lib/assistKey';
+import { formatRewardRange, getPrizeRewardRange, rollRewardPoints } from '../lib/rewardPoints';
 import { AssistAlert, AssistExclusiveLock, Booth, InventoryItem, PokedexEntry, QueueEntry, SupportRequest, SupportRequestStatus, UserProfile, WinJudgment } from '../types';
 import { BoothChat } from './BoothChat';
 
@@ -61,15 +62,10 @@ interface WakeLockSentinelLike {
 export function CameraPublisherView() {
   const { firebaseUser, isAdmin, isBroadcaster, booths, prizes, items, characters, settings, winRewardPoints, navigate, showToast } = useApp();
 
-  const getAuthoritativeRewardPoints = useCallback(
+  const getAuthoritativeRewardRange = useCallback(
     (prizeId?: string | null) => {
-      if (prizeId) {
-        const matched = prizes.find((p) => p.id === prizeId);
-        if (matched && typeof matched.winRewardPoints === 'number' && matched.winRewardPoints >= 0) {
-          return Math.max(0, Math.min(100_000, Math.round(matched.winRewardPoints)));
-        }
-      }
-      return Math.max(0, Math.min(100_000, Math.round(winRewardPoints)));
+      const matched = prizeId ? prizes.find((p) => p.id === prizeId) : undefined;
+      return getPrizeRewardRange(matched, winRewardPoints);
     },
     [prizes, winRewardPoints]
   );
@@ -561,7 +557,8 @@ export function CameraPublisherView() {
   ) => {
     if (!firebaseUser) return;
     setJudgingId(item.id);
-    const pts = getAuthoritativeRewardPoints(item.prizeId);
+    const rewardRange = getAuthoritativeRewardRange(item.prizeId);
+    const pts = outcome === 'won' ? rollRewardPoints(rewardRange) : rewardRange.min;
     try {
       if (outcome === 'refund') {
         let refundedCoins = 0;
@@ -809,7 +806,7 @@ export function CameraPublisherView() {
       }
       showToast(
         won
-          ? `${item.displayName} さんを獲得判定にしました（+${pts} LP 付与）。景品補充中（カメラOFF）に切り替えました。`
+          ? `${item.displayName} さんを獲得判定にしました（${rewardRange.isRange ? `ランダム +${pts} LP` : `+${pts} LP`} 付与）。景品補充中（カメラOFF）に切り替えました。`
           : `${item.displayName} さんを非獲得（ハズレ）にしました。`,
         won ? 'success' : 'info'
       );
@@ -827,7 +824,8 @@ export function CameraPublisherView() {
   ) => {
     if (!firebaseUser) return;
     setJudgingId(item.id);
-    const pts = getAuthoritativeRewardPoints(item.prizeId);
+    const rewardRange = getAuthoritativeRewardRange(item.prizeId);
+    const pts = outcome === 'won' ? rollRewardPoints(rewardRange) : rewardRange.min;
     const matchedPrize = item.prizeId ? prizes.find((p) => p.id === item.prizeId) : undefined;
     const rewardItemDef = outcome === 'won' && matchedPrize?.rewardItemId
       ? items.find((i) => i.id === matchedPrize.rewardItemId)
@@ -902,7 +900,7 @@ export function CameraPublisherView() {
       } else {
         showToast(
           outcome === 'won'
-            ? `ゲストを獲得判定にしました（+${json.rewardPoints ?? pts} LP 付与）。景品補充中（カメラOFF）に切り替えました。`
+            ? `ゲストを獲得判定にしました（${rewardRange.isRange ? `ランダム +${json.rewardPoints ?? pts} LP` : `+${json.rewardPoints ?? pts} LP`} 付与）。景品補充中（カメラOFF）に切り替えました。`
             : 'ゲストを非獲得（ハズレ）にしました。',
           outcome === 'won' ? 'success' : 'info'
         );
@@ -1396,7 +1394,7 @@ export function CameraPublisherView() {
           const remainSec = Math.max(0, Math.ceil((current.expiresMs - nowMs) / 1000));
           const rm = Math.floor(remainSec / 60);
           const rs = String(remainSec % 60).padStart(2, '0');
-          const awardPts = getAuthoritativeRewardPoints(current.item.prizeId);
+          const awardRange = getAuthoritativeRewardRange(current.item.prizeId);
           const isBusy = judgingId === current.id;
 
           return (
@@ -1446,7 +1444,7 @@ export function CameraPublisherView() {
                   className="min-h-[48px] px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-sm font-bold inline-flex items-center justify-center gap-1.5"
                 >
                   <CheckCircle2 className="w-4 h-4 shrink-0" />
-                  <span>獲得（+{awardPts}LP）</span>
+                  <span>獲得（+{formatRewardRange(awardRange)}LP）</span>
                 </button>
                 <button
                   type="button"

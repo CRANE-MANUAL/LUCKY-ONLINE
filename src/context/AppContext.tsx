@@ -149,6 +149,7 @@ interface AppContextValue {
   mqttCreds: MqttCredentials;
   setMqttCreds: (creds: MqttCredentials) => void;
   navigate: (nextRoute: RouteId, boothId?: string | null, prizeId?: string | null) => void;
+  setPlayLocked: (locked: boolean) => void;
   setLastWinInfo: (info: LastWinInfo | null) => void;
   loginWithGoogle: () => Promise<void>;
   logout: () => Promise<void>;
@@ -225,6 +226,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const lastPlayedRef = useRef<LastPlayedInfo | null>(loadLastPlayedInfo());
   const prevWinsStateRef = useRef<{ uid: string; totalWins: number; totalWonPoints: number } | null>(null);
   const routeRef = useRef<RouteId>(route);
+  const playLockedRef = useRef(false);
+  const selectedBoothIdRef = useRef<string | null>(selectedBoothId);
+  const selectedPrizeIdRef = useRef<string | null>(selectedPrizeId);
+
+  const setPlayLocked = useCallback((locked: boolean) => {
+    playLockedRef.current = locked;
+  }, []);
 
   const setLastPlayedInfo = useCallback((info: LastPlayedInfo | null) => {
     lastPlayedRef.current = info;
@@ -235,6 +243,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     routeRef.current = route;
     setBgmSuppressed(route !== 'play');
   }, [route]);
+
+  useEffect(() => {
+    selectedBoothIdRef.current = selectedBoothId;
+  }, [selectedBoothId]);
+
+  useEffect(() => {
+    selectedPrizeIdRef.current = selectedPrizeId;
+  }, [selectedPrizeId]);
 
   // Kept strictly in JS memory (never written to localStorage or source code)
   const [mqttCreds, setMqttCreds] = useState<MqttCredentials>(INITIAL_MQTT_CREDS);
@@ -254,23 +270,48 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
-  const navigate = useCallback((nextRoute: RouteId, boothId?: string | null, prizeId?: string | null) => {
-    setRoute(nextRoute);
-    if (boothId !== undefined) {
-      setSelectedBoothId(boothId);
-    }
-    if (prizeId !== undefined) {
-      setSelectedPrizeId(prizeId);
-    } else if (boothId === null || nextRoute !== 'play') {
-      setSelectedPrizeId(null);
-    }
-    const params = new URLSearchParams();
-    if (boothId) params.set('booth', boothId);
-    if (prizeId) params.set('prize', prizeId);
-    const qs = params.toString() ? `?${params.toString()}` : '';
-    window.location.hash = `#/${nextRoute}${qs}`;
-    window.scrollTo({ top: 0, behavior: 'auto' });
-  }, []);
+  const navigate = useCallback(
+    (nextRoute: RouteId, boothId?: string | null, prizeId?: string | null) => {
+      if (playLockedRef.current && nextRoute !== 'play') {
+        showToast('プレイ中は他の画面へ戻れません。プレイ終了までお待ちください。', 'info');
+        return;
+      }
+      setRoute(nextRoute);
+      if (boothId !== undefined) {
+        setSelectedBoothId(boothId);
+      }
+      if (prizeId !== undefined) {
+        setSelectedPrizeId(prizeId);
+      } else if (boothId === null || nextRoute !== 'play') {
+        setSelectedPrizeId(null);
+      }
+      const params = new URLSearchParams();
+      if (boothId) params.set('booth', boothId);
+      if (prizeId) params.set('prize', prizeId);
+      const qs = params.toString() ? `?${params.toString()}` : '';
+      window.location.hash = `#/${nextRoute}${qs}`;
+      window.scrollTo({ top: 0, behavior: 'auto' });
+    },
+    [showToast]
+  );
+
+  // Prevent browser back/forward hash navigation away from the play screen during an active play
+  useEffect(() => {
+    const onHashChange = () => {
+      if (!playLockedRef.current) return;
+      const hashRoute = window.location.hash.replace(/^#\/?/, '').split('?')[0];
+      if (hashRoute !== 'play') {
+        const params = new URLSearchParams();
+        if (selectedBoothIdRef.current) params.set('booth', selectedBoothIdRef.current);
+        if (selectedPrizeIdRef.current) params.set('prize', selectedPrizeIdRef.current);
+        const qs = params.toString() ? `?${params.toString()}` : '';
+        window.location.hash = `#/play${qs}`;
+        showToast('プレイ中はホーム画面などへ戻れません。プレイ終了までお待ちください。', 'info');
+      }
+    };
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
+  }, [showToast]);
 
   // Startup Firestore connectivity check
   useEffect(() => {
@@ -1053,6 +1094,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         mqttCreds,
         setMqttCreds,
         navigate,
+        setPlayLocked,
         setLastWinInfo,
         loginWithGoogle,
         logout,

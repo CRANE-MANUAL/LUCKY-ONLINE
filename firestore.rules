@@ -170,7 +170,7 @@ service cloud.firestore {
 
     function isValidPrize(data, prizeId) {
       return data.keys().hasAll(['id', 'title', 'category', 'stock', 'isNew', 'isFeatured', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'title', 'category', 'sizeText', 'imageUrl', 'stock', 'description', 'boothId', 'priceCoins', 'winRewardPoints', 'prizeType', 'rewardItemId', 'rewardCharacterId', 'isNew', 'isFeatured', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'title', 'category', 'sizeText', 'imageUrl', 'stock', 'description', 'boothId', 'priceCoins', 'winRewardPoints', 'winRewardPointsMax', 'prizeType', 'rewardItemId', 'rewardCharacterId', 'isNew', 'isFeatured', 'createdAt', 'updatedAt'])
         && data.id is string && data.id == prizeId && isValidId(data.id)
         && data.title is string && data.title.size() >= 1 && data.title.size() <= 100
         && data.category is string && data.category.size() <= 40
@@ -181,6 +181,7 @@ service cloud.firestore {
         && isValidOptionalString(data, 'boothId', 64)
         && (!('priceCoins' in data) || data.priceCoins == null || (data.priceCoins is number && data.priceCoins >= 0 && data.priceCoins <= 100000))
         && (!('winRewardPoints' in data) || data.winRewardPoints == null || (data.winRewardPoints is number && data.winRewardPoints >= 0 && data.winRewardPoints <= 100000))
+        && (!('winRewardPointsMax' in data) || data.winRewardPointsMax == null || (data.winRewardPointsMax is number && data.winRewardPointsMax >= 0 && data.winRewardPointsMax <= 100000))
         && (!('prizeType' in data) || data.prizeType == null || (data.prizeType in ['physical', 'item', 'character']))
         && isValidOptionalString(data, 'rewardItemId', 64)
         && isValidOptionalString(data, 'rewardCharacterId', 64)

@@ -108,7 +108,8 @@ export interface Prize {
   description?: string;
   boothId?: string;
   priceCoins?: number;
-  winRewardPoints?: number;
+  winRewardPoints?: number | null;
+  winRewardPointsMax?: number | null;
   prizeType?: PrizeType;
   rewardItemId?: string | null;
   rewardCharacterId?: string | null;

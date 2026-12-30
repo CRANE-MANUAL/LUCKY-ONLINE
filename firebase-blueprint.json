@@ -141,6 +141,7 @@
         "boothId": { "type": "string", "maxLength": 64 },
         "priceCoins": { "type": "number" },
         "winRewardPoints": { "type": "number" },
+        "winRewardPointsMax": { "type": "number" },
         "prizeType": { "type": "string", "enum": ["physical", "item", "character"] },
         "rewardItemId": { "type": "string", "maxLength": 64 },
         "rewardCharacterId": { "type": "string", "maxLength": 64 },

@@ -11,6 +11,7 @@ import {
 import { useApp } from '../context/AppContext';
 import { buildOwnedCharacterIdSet, getPrizeCharacterUnlockInfo } from '../lib/characterUnlock';
 import { isSafeHttpUrl } from '../lib/firebase';
+import { formatRewardRange, getPrizeRewardRange } from '../lib/rewardPoints';
 import { Booth, Prize } from '../types';
 
 interface PlayablePrizeItem {
@@ -23,6 +24,7 @@ interface PlayablePrizeItem {
   stock?: number;
   priceCoins: number;
   winRewardPoints?: number;
+  winRewardPointsMax?: number | null;
   boothId: string;
   boothCount: number;
   hasEmptyBooth: boolean;
@@ -144,7 +146,17 @@ function PrizePlayCard({
           ) : (
             typeof item.winRewardPoints === 'number' && (
               <p className="text-[9px] sm:text-[10px] text-amber-300/90 font-medium tabular-nums leading-none">
-                獲得 +{item.winRewardPoints} LP
+                獲得 +
+                {formatRewardRange(
+                  getPrizeRewardRange(
+                    {
+                      winRewardPoints: item.winRewardPoints,
+                      winRewardPointsMax: item.winRewardPointsMax,
+                    },
+                    item.winRewardPoints
+                  )
+                )}{' '}
+                LP
               </p>
             )
           )}
@@ -234,10 +246,7 @@ export function HomeAndBoothsView({ mode }: { mode: 'home' | 'booths' }) {
         typeof prize.priceCoins === 'number' && prize.priceCoins >= 0
           ? prize.priceCoins
           : booth.priceCoins;
-      const rewardPts =
-        typeof prize.winRewardPoints === 'number' && prize.winRewardPoints >= 0
-          ? prize.winRewardPoints
-          : winRewardPoints;
+      const rewardRange = getPrizeRewardRange(prize, winRewardPoints);
 
       const unlockInfo = getPrizeCharacterUnlockInfo(prize, characters, ownedCharIds);
 
@@ -250,7 +259,8 @@ export function HomeAndBoothsView({ mode }: { mode: 'home' | 'booths' }) {
         sizeText: prize.sizeText,
         stock: prize.stock,
         priceCoins,
-        winRewardPoints: rewardPts,
+        winRewardPoints: rewardRange.min,
+        winRewardPointsMax: rewardRange.isRange ? rewardRange.max : null,
         boothId: booth.id,
         boothCount: 1,
         hasEmptyBooth: !isBoothOccupied(booth),
@@ -279,6 +289,7 @@ export function HomeAndBoothsView({ mode }: { mode: 'home' | 'booths' }) {
         stock?: number;
         priceOverride?: number;
         rewardOverride?: number;
+        rewardMaxOverride?: number | null;
         booths: Booth[];
         extraTerms: string[];
       }
@@ -317,6 +328,11 @@ export function HomeAndBoothsView({ mode }: { mode: 'home' | 'booths' }) {
             typeof matchedPrize?.winRewardPoints === 'number' && matchedPrize.winRewardPoints >= 0
               ? matchedPrize.winRewardPoints
               : undefined,
+          rewardMaxOverride:
+            typeof matchedPrize?.winRewardPointsMax === 'number' &&
+            matchedPrize.winRewardPointsMax >= 0
+              ? matchedPrize.winRewardPointsMax
+              : null,
           booths: [booth],
           extraTerms: [booth.name, booth.code, matchedPrize?.description || booth.prizeDescription || ''],
         });
@@ -347,7 +363,19 @@ export function HomeAndBoothsView({ mode }: { mode: 'home' | 'booths' }) {
         sizeText: g.sizeText,
         stock: g.stock,
         priceCoins: minPrice,
-        winRewardPoints: g.rewardOverride ?? winRewardPoints,
+        ...(() => {
+          const r = getPrizeRewardRange(
+            {
+              winRewardPoints: g.rewardOverride,
+              winRewardPointsMax: g.rewardMaxOverride,
+            },
+            winRewardPoints
+          );
+          return {
+            winRewardPoints: r.min,
+            winRewardPointsMax: r.isRange ? r.max : null,
+          };
+        })(),
         boothId: primary.id,
         boothCount: g.booths.length,
         hasEmptyBooth,

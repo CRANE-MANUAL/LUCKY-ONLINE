@@ -70,6 +70,7 @@ import {
 } from '../lib/sound';
 import { BoothChat } from './BoothChat';
 import { getAssistKey } from '../lib/assistKey';
+import { formatRewardRange, getPrizeRewardRange } from '../lib/rewardPoints';
 import { createWinJudgmentExpiresAt } from '../lib/winJudgmentCleanup';
 import { startCameraViewer, WebRtcSessionHandle, WebRtcStats } from '../lib/webrtc';
 import { AssistExclusiveLock, AssistMode, AssistProgress, Booth, BoothSupportNotice, InventoryItem, QueueEntry, SupportRequestType, UserProfile } from '../types';
@@ -77,8 +78,8 @@ import { AssistExclusiveLock, AssistMode, AssistProgress, Booth, BoothSupportNot
 type ControlStage = 'idle' | 'right' | 'depth' | 'dropping' | 'locked';
 
 const MAX_MOVE_MS = 10_000;
-const DROP_AUTO_END_MS = 8_000;
-const UP_SFX_DELAY_MS = 3_800;
+const DROP_AUTO_END_MS = 10_000;
+const UP_SFX_DELAY_MS = 4_800;
 const VIDEO_RECONNECT_GRACE_MS = 5_000;
 const TURN_START_TIMEOUT_MS = 20_000;
 
@@ -107,6 +108,7 @@ export function PlayView() {
     settings,
     setLastPlayedInfo,
     navigate,
+    setPlayLocked,
     showToast,
   } = useApp();
   const { prefs: soundPrefs, toggleAllSound } = useSoundPreferences();
@@ -175,10 +177,8 @@ export function PlayView() {
     }
     return base;
   })();
-  const effectiveWinRewardPoints =
-    typeof selectedPrize?.winRewardPoints === 'number' && selectedPrize.winRewardPoints >= 0
-      ? selectedPrize.winRewardPoints
-      : winRewardPoints;
+  const effectiveWinRewardRange = getPrizeRewardRange(selectedPrize, winRewardPoints);
+  const effectiveWinRewardPoints = effectiveWinRewardRange.min;
   const maxConsecutivePlays = Math.max(
     1,
     Math.min(
@@ -260,7 +260,12 @@ export function PlayView() {
   const [supportNote, setSupportNote] = useState('');
   const [submittingSupport, setSubmittingSupport] = useState(false);
 
+  const [lockClockMs, setLockClockMs] = useState(() => Date.now());
   const activeUid = firebaseUser?.uid || guestState.uid;
+  const activeDisplayName = (
+    firebaseUser && profile ? profile.displayName : guestState.displayName || 'ゲスト'
+  ).slice(0, 64);
+  const isActivelyPlaying = stage !== 'idle';
   const isRestocking = Boolean(booth?.restocking);
   const isAssistLockedByOther = Boolean(liveExclusiveLock && liveExclusiveLock.uid !== activeUid);
   const isAssistLockedForMe = Boolean(liveExclusiveLock && liveExclusiveLock.uid === activeUid);
@@ -268,35 +273,35 @@ export function PlayView() {
   const isMyTurn = Boolean(
     booth &&
       stage !== 'idle' &&
-      (isGuestMode || booth.currentPlayerId === firebaseUser?.uid)
+      booth.currentPlayerId === activeUid
   );
-  const myQueueIndex = firebaseUser
-    ? queue.findIndex((q) => q.uid === firebaseUser.uid)
+  const myQueueIndex = activeUid
+    ? queue.findIndex((q) => q.uid === activeUid)
     : -1;
   const isOccupiedByOther = Boolean(
     booth &&
       booth.currentPlayerId &&
       booth.currentPlayerId !== activeUid &&
-      (!booth.turnExpiresAt || booth.turnExpiresAt > Date.now())
+      (!booth.turnExpiresAt || booth.turnExpiresAt > lockClockMs)
   );
   const isConsecutiveHold = Boolean(
     stage === 'idle' && consecutiveCompleted > 0 && consecutiveCompleted < maxConsecutivePlays
   );
   const isMySessionElsewhere = Boolean(
     booth &&
-      firebaseUser &&
-      booth.currentPlayerId === firebaseUser.uid &&
-      (!booth.turnExpiresAt || booth.turnExpiresAt > Date.now()) &&
+      activeUid &&
+      booth.currentPlayerId === activeUid &&
+      (!booth.turnExpiresAt || booth.turnExpiresAt > lockClockMs) &&
       stage === 'idle' &&
       !isConsecutiveHold
   );
   const isPlayingOtherBooth = Boolean(
-    firebaseUser &&
+    activeUid &&
       booths.some(
         (b) =>
           b.id !== booth?.id &&
-          b.currentPlayerId === firebaseUser.uid &&
-          (!b.turnExpiresAt || b.turnExpiresAt > Date.now())
+          b.currentPlayerId === activeUid &&
+          (!b.turnExpiresAt || b.turnExpiresAt > lockClockMs)
       )
   );
   const isBlockedByOtherTabOrDevice =
@@ -308,6 +313,38 @@ export function PlayView() {
         isConsecutiveHold ||
         (myQueueIndex === 0 && !isOccupiedByOther && !isBlockedByOtherTabOrDevice))
   );
+
+  // Refresh lockClockMs while any booth lock countdown is active so expired locks clear automatically in UI
+  useEffect(() => {
+    const hasActiveLock = booths.some(
+      (b) => Boolean(b.currentPlayerId) && typeof b.turnExpiresAt === 'number' && b.turnExpiresAt > Date.now()
+    );
+    if (!hasActiveLock) return;
+    setLockClockMs(Date.now());
+    const id = window.setInterval(() => {
+      setLockClockMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [booths]);
+
+  // Lock app navigation while actively playing (until play finishes)
+  useEffect(() => {
+    setPlayLocked(isActivelyPlaying);
+    return () => {
+      setPlayLocked(false);
+    };
+  }, [isActivelyPlaying, setPlayLocked]);
+
+  // Warn before accidental tab close/reload while actively playing
+  useEffect(() => {
+    if (!isActivelyPlaying) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [isActivelyPlaying]);
 
   const isEspOnline =
     mqttStatus.brokerState === 'connected' &&
@@ -463,12 +500,12 @@ export function PlayView() {
 
   // Same-browser multi-tab guard via BroadcastChannel
   useEffect(() => {
-    if (!firebaseUser || typeof BroadcastChannel === 'undefined') {
+    if (!activeUid || typeof BroadcastChannel === 'undefined') {
       setHasRemoteTabLock(false);
       return;
     }
     const channel = new BroadcastChannel('lucky_online_play_guard');
-    const uid = firebaseUser.uid;
+    const uid = activeUid;
     const currentBoothId = booth?.id || '';
     const myMode: 'playing' | 'queued' | 'idle' =
       stage !== 'idle' ? 'playing' : myQueueIndex >= 0 ? 'queued' : 'idle';
@@ -547,7 +584,7 @@ export function PlayView() {
       announce('idle');
       channel.close();
     };
-  }, [firebaseUser?.uid, booth?.id, stage, myQueueIndex]);
+  }, [activeUid, booth?.id, stage, myQueueIndex]);
 
   // Verify the same user isn't currently playing or queued on another booth/device
   const checkOtherBoothParticipation = useCallback(
@@ -815,8 +852,8 @@ export function PlayView() {
 
         if (
           finishedBooth &&
-          firebaseUser &&
-          finishedBooth.currentPlayerId === firebaseUser.uid &&
+          activeUid &&
+          finishedBooth.currentPlayerId === activeUid &&
           (!finishedSessionId || finishedBooth.currentSessionId === finishedSessionId)
         ) {
           try {
@@ -842,6 +879,7 @@ export function PlayView() {
 
         activeCostCoinsRef.current = 0;
         deductedSplitRef.current = { free: 0, paid: 0 };
+        setPlayLocked(false);
         setStage('idle');
         setActiveSessionId(null);
         setActiveHistoryId(null);
@@ -891,6 +929,8 @@ export function PlayView() {
       booth,
       firebaseUser,
       profile,
+      activeUid,
+      setPlayLocked,
       stage,
       activeSessionId,
       activeHistoryId,
@@ -908,7 +948,7 @@ export function PlayView() {
     ]
   );
 
-  // React to DROP_SENT_SIMULATION from crane/001/status (keep waiting for the 8-second auto-end!)
+  // React to DROP_SENT_SIMULATION from crane/001/status (keep waiting for the 10-second auto-end!)
   useEffect(() => {
     if (
       stage === 'dropping' &&
@@ -919,7 +959,7 @@ export function PlayView() {
     }
   }, [stage, mqttStatus.esp32Status, showToast]);
 
-  // Auto-end exactly 8 seconds after BACK_OFF (start of drop) and hand off to next player
+  // Auto-end exactly 10 seconds after BACK_OFF (start of drop) and hand off to next player
   useEffect(() => {
     if (stage !== 'dropping' && stage !== 'locked') return;
     if (!dropDeadlineRef.current) {
@@ -1010,12 +1050,12 @@ export function PlayView() {
 
   // Track active queue membership so unmount / booth change / tab close cancels reservation
   useEffect(() => {
-    if (booth && firebaseUser && myQueueIndex >= 0 && stage === 'idle') {
-      inQueueRef.current = { boothId: booth.id, uid: firebaseUser.uid };
+    if (booth && activeUid && myQueueIndex >= 0 && stage === 'idle') {
+      inQueueRef.current = { boothId: booth.id, uid: activeUid };
     } else if (myQueueIndex < 0) {
       inQueueRef.current = null;
     }
-  }, [booth?.id, firebaseUser?.uid, myQueueIndex, stage]);
+  }, [booth?.id, activeUid, myQueueIndex, stage]);
 
   // Notify if broadcaster skipped or removed our waiting queue entry
   useEffect(() => {
@@ -1033,19 +1073,19 @@ export function PlayView() {
   // Invalidate reservation immediately when leaving the booth screen or switching booths
   useEffect(() => {
     const activeBoothId = booth?.id;
-    const activeUserUid = firebaseUser?.uid;
+    const currentUid = activeUid;
     return () => {
       const queued = inQueueRef.current;
       if (
         queued &&
         (!activeBoothId || queued.boothId === activeBoothId) &&
-        (!activeUserUid || queued.uid === activeUserUid)
+        (!currentUid || queued.uid === currentUid)
       ) {
         inQueueRef.current = null;
         void leaveQueueOnExit(queued.boothId, queued.uid);
       }
     };
-  }, [booth?.id, firebaseUser?.uid, leaveQueueOnExit]);
+  }, [booth?.id, activeUid, leaveQueueOnExit]);
 
   // Best-effort cancellation when closing/reloading tab or leaving the app
   useEffect(() => {
@@ -1063,7 +1103,7 @@ export function PlayView() {
   // Auto-yield turn after 20s if it's my turn and another player is waiting behind me
   const shouldCountTurnStart = Boolean(
     booth &&
-      firebaseUser &&
+      activeUid &&
       stage === 'idle' &&
       myQueueIndex === 0 &&
       queue.length > 1 &&
@@ -1072,7 +1112,7 @@ export function PlayView() {
   );
 
   useEffect(() => {
-    if (!shouldCountTurnStart || !booth || !firebaseUser) {
+    if (!shouldCountTurnStart || !booth || !activeUid) {
       turnStartDeadlineRef.current = null;
       turnStartPausedRemainMsRef.current = null;
       setTurnStartLeftSec(null);
@@ -1105,7 +1145,7 @@ export function PlayView() {
       inQueueRef.current = null;
       try {
         const boothRef = doc(db, 'booths', booth.id);
-        const entryRef = doc(db, 'booths', booth.id, 'queue', firebaseUser.uid);
+        const entryRef = doc(db, 'booths', booth.id, 'queue', activeUid);
         await runTransaction(db, async (trx) => {
           const [boothSnap, entrySnap] = await Promise.all([
             trx.get(boothRef),
@@ -1113,7 +1153,7 @@ export function PlayView() {
           ]);
           if (!entrySnap.exists() || !boothSnap.exists()) return;
           const b = boothSnap.data() as Booth;
-          if (b.currentPlayerId === firebaseUser.uid) return;
+          if (b.currentPlayerId === activeUid) return;
           trx.delete(entryRef);
           if ((b.queueCount || 0) > 0) {
             trx.update(boothRef, {
@@ -1146,7 +1186,7 @@ export function PlayView() {
     tick();
     const id = window.setInterval(tick, 250);
     return () => window.clearInterval(id);
-  }, [shouldCountTurnStart, isRestocking, booth?.id, firebaseUser?.uid, showToast]);
+  }, [shouldCountTurnStart, isRestocking, booth?.id, activeUid, showToast]);
 
   // Helper: release consecutive-play booth hold atomically
   const releaseConsecutiveHold = useCallback(
@@ -1160,7 +1200,7 @@ export function PlayView() {
         consecutiveHoldPausedRemainMsRef.current = null;
         setConsecutiveCompleted(0);
         setConsecutiveHoldLeftSec(null);
-        if (targetBooth && firebaseUser && targetBooth.currentPlayerId === firebaseUser.uid) {
+        if (targetBooth && activeUid && targetBooth.currentPlayerId === activeUid) {
           await updateDoc(doc(db, 'booths', targetBooth.id), {
             currentPlayerId: null,
             currentPlayerName: null,
@@ -1171,6 +1211,7 @@ export function PlayView() {
         }
         if (toastText) showToast(toastText, 'info');
         if (goHomeAfter) {
+          setPlayLocked(false);
           webrtcRef.current?.stop();
           webrtcRef.current = null;
           navigate('home');
@@ -1179,7 +1220,7 @@ export function PlayView() {
         releasingHoldRef.current = false;
       }
     },
-    [booth, firebaseUser, navigate, showToast]
+    [booth, activeUid, setPlayLocked, navigate, showToast]
   );
 
   // Auto-release consecutive-play hold if the player stays idle for 20s (paused while restocking)
@@ -1265,7 +1306,7 @@ export function PlayView() {
       return;
     }
 
-    // During auto-drop after BACK_OFF, allow the 8s auto-end timer to finish cleanly despite transient video blips
+    // During auto-drop after BACK_OFF, allow the 10s auto-end timer to finish cleanly despite transient video blips
     if (stage === 'dropping' || stage === 'locked') {
       clearVideoAbortTimer();
       return;
@@ -1352,12 +1393,8 @@ export function PlayView() {
       return;
     }
 
-    // Login-free guest play (local storage balance/history + X-Guest-Id server command)
+    // Login-free guest play (atomic Firestore booth lock + local balance/history + X-Guest-Id server command)
     if (!firebaseUser || !profile) {
-      if (isOccupiedByOther || queue.length > 0) {
-        showToast('現在他のプレイヤーが利用中または予約待ちのため、空きが出るまでお待ちください。', 'info');
-        return;
-      }
       const currentGuest = loadGuestState();
       if (currentGuest.coins < effectivePriceCoins) {
         showToast(
@@ -1367,9 +1404,64 @@ export function PlayView() {
         return;
       }
       setBusyAction(true);
+      const conflictMsg = await checkOtherBoothParticipation(currentGuest.uid, booth.id);
+      if (conflictMsg) {
+        showToast(conflictMsg, 'error');
+        setBusyAction(false);
+        return;
+      }
       const sessionId = `sess_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`;
       const historyId = `gplay_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`;
+      const expiresAt = Date.now() + effectiveTurnTimeSec * 1000;
+      let lockedByGuest = false;
       try {
+        selfLeavingQueueRef.current = true;
+        await runTransaction(db, async (trx) => {
+          const boothRef = doc(db, 'booths', booth.id);
+          const queueRef = doc(db, 'booths', booth.id, 'queue', currentGuest.uid);
+          const [boothSnap, queueSnap] = await Promise.all([
+            trx.get(boothRef),
+            trx.get(queueRef),
+          ]);
+          if (!boothSnap.exists()) {
+            throw new Error('ブース情報が見つかりません。');
+          }
+          const b = boothSnap.data() as Booth;
+          if (b.status !== 'active' || b.emergencyStopped) {
+            throw new Error('このブースは稼働していません。');
+          }
+          if (b.restocking) {
+            throw new Error('ただいま景品補充中のためプレイできません。');
+          }
+          const stillLocked =
+            b.currentPlayerId && (!b.turnExpiresAt || b.turnExpiresAt > Date.now());
+          if (stillLocked && !(b.currentPlayerId === currentGuest.uid && isConsecutiveHold)) {
+            throw new Error(
+              b.currentPlayerId === currentGuest.uid
+                ? '別端末または別タブで既にプレイ中です。'
+                : '他のプレイヤーが操作中です。順番待ちをご利用ください。'
+            );
+          }
+          if (!isConsecutiveHold && queue.length > 0 && (!queueSnap.exists() || myQueueIndex !== 0)) {
+            throw new Error('予約順にご案内中です。先頭の方の順番です。');
+          }
+          const nextQueueCount = queueSnap.exists()
+            ? Math.max(0, (b.queueCount || 1) - 1)
+            : b.queueCount;
+          if (queueSnap.exists()) {
+            trx.delete(queueRef);
+          }
+          trx.update(boothRef, {
+            currentPlayerId: currentGuest.uid,
+            currentPlayerName: (currentGuest.displayName || 'ゲスト').slice(0, 64),
+            currentSessionId: sessionId,
+            turnExpiresAt: expiresAt,
+            queueCount: nextQueueCount,
+            updatedAt: serverTimestamp(),
+          });
+        });
+        lockedByGuest = true;
+
         const res = await bridgeRef.current?.sendCommand(booth.id, 'START', sessionId, {
           tabId: tabIdRef.current,
         });
@@ -1456,6 +1548,23 @@ export function PlayView() {
           'success'
         );
       } catch (err) {
+        if (lockedByGuest) {
+          await runTransaction(db, async (trx) => {
+            const boothRef = doc(db, 'booths', booth.id);
+            const snap = await trx.get(boothRef);
+            if (!snap.exists()) return;
+            const b = snap.data() as Booth;
+            if (b.currentPlayerId === currentGuest.uid && b.currentSessionId === sessionId) {
+              trx.update(boothRef, {
+                currentPlayerId: null,
+                currentPlayerName: null,
+                currentSessionId: null,
+                turnExpiresAt: null,
+                updatedAt: serverTimestamp(),
+              });
+            }
+          }).catch(() => {});
+        }
         showToast(err instanceof Error ? err.message : 'プレイ開始に失敗しました。', 'error');
       } finally {
         setBusyAction(false);
@@ -1639,13 +1748,21 @@ export function PlayView() {
         ...(usedItemSnapshot ? { usedItemId: usedItemSnapshot.itemId } : {}),
       });
       if (!res?.ok) {
-        // Release booth lock & automatically refund LP if START failed
-        await updateDoc(doc(db, 'booths', booth.id), {
-          currentPlayerId: null,
-          currentPlayerName: null,
-          currentSessionId: null,
-          turnExpiresAt: null,
-          updatedAt: serverTimestamp(),
+        // Release booth lock only if we still own it & automatically refund LP if START failed
+        await runTransaction(db, async (trx) => {
+          const boothRef = doc(db, 'booths', booth.id);
+          const snap = await trx.get(boothRef);
+          if (!snap.exists()) return;
+          const b = snap.data() as Booth;
+          if (b.currentPlayerId === firebaseUser.uid && b.currentSessionId === sessionId) {
+            trx.update(boothRef, {
+              currentPlayerId: null,
+              currentPlayerName: null,
+              currentSessionId: null,
+              turnExpiresAt: null,
+              updatedAt: serverTimestamp(),
+            });
+          }
         }).catch(() => {});
         const refunded = await refundPlayAtomic({
           boothId: booth.id,
@@ -1757,15 +1874,14 @@ export function PlayView() {
       );
       return;
     }
-    if (!firebaseUser || !profile) {
-      showToast('順番待ち予約はログインが必要です。空き台になるとログイン不要でプレイできます。', 'info');
-      navigate('login');
+    if (!activeUid) {
+      showToast('ユーザー識別情報の読み込み中です。少し待ってからお試しください。', 'info');
       return;
     }
     setBusyAction(true);
     try {
       const boothRef = doc(db, 'booths', booth.id);
-      const entryRef = doc(db, 'booths', booth.id, 'queue', firebaseUser.uid);
+      const entryRef = doc(db, 'booths', booth.id, 'queue', activeUid);
 
       if (myQueueIndex >= 0) {
         selfLeavingQueueRef.current = true;
@@ -1789,7 +1905,7 @@ export function PlayView() {
           showToast('別端末または別タブで既に予約・プレイ中のため同時に予約できません。', 'error');
           return;
         }
-        const conflictMsg = await checkOtherBoothParticipation(firebaseUser.uid, booth.id);
+        const conflictMsg = await checkOtherBoothParticipation(activeUid, booth.id);
         if (conflictMsg) {
           showToast(conflictMsg, 'error');
           return;
@@ -1804,7 +1920,7 @@ export function PlayView() {
           }
           const b = boothSnap.data() as Booth;
           if (
-            b.currentPlayerId === firebaseUser.uid &&
+            b.currentPlayerId === activeUid &&
             (!b.turnExpiresAt || b.turnExpiresAt > Date.now())
           ) {
             throw new Error('現在プレイ中のため予約できません。');
@@ -1813,8 +1929,8 @@ export function PlayView() {
             throw new Error('すでに予約済みです（別端末・別タブを確認してください）。');
           }
           trx.set(entryRef, {
-            uid: firebaseUser.uid,
-            displayName: profile.displayName,
+            uid: activeUid,
+            displayName: activeDisplayName,
             joinedAt: serverTimestamp(),
             joinedAtMs: Date.now(),
           });
@@ -1830,7 +1946,7 @@ export function PlayView() {
       if (msg && !msg.includes('permission') && !msg.includes('PERMISSION_DENIED')) {
         showToast(msg, 'error');
       } else {
-        handleFirestoreError(err, OperationType.WRITE, `booths/${booth.id}/queue/${firebaseUser.uid}`);
+        handleFirestoreError(err, OperationType.WRITE, `booths/${booth.id}/queue/${activeUid}`);
       }
     } finally {
       setBusyAction(false);
@@ -1876,7 +1992,7 @@ export function PlayView() {
     setStage('depth');
   };
 
-  // Step 4 & 5: BACK_ON (hold, max 10s) -> BACK_OFF (release -> ESP32 auto drop, 8s countdown to auto-end & handoff)
+  // Step 4 & 5: BACK_ON (hold, max 10s) -> BACK_OFF (release -> ESP32 auto drop, 10s countdown to auto-end & handoff)
   const handleDepthStart = async () => {
     if (stage !== 'depth' || !booth || !activeSessionId) return;
     if (activeChannelRef.current) return;
@@ -1910,7 +2026,7 @@ export function PlayView() {
       moveStartRef.current = null;
     }
 
-    // Play drop SFX immediately and schedule return/up SFX halfway through the 8s cycle
+    // Play drop SFX immediately and schedule return/up SFX halfway through the 10s cycle
     playDownSfx();
     if (upSfxTimerRef.current !== null) {
       window.clearTimeout(upSfxTimerRef.current);
@@ -1920,10 +2036,10 @@ export function PlayView() {
       playUpSfx();
     }, UP_SFX_DELAY_MS);
 
-    // Stop keepalive, start 8-second auto-end timer, and send BACK_OFF (no standalone DROP command)
+    // Stop keepalive, start 10-second auto-end timer, and send BACK_OFF (no standalone DROP command)
     bridgeRef.current?.stopKeepalive();
     dropDeadlineRef.current = Date.now() + DROP_AUTO_END_MS;
-    setTimeLeftSec(8);
+    setTimeLeftSec(10);
     setStage('dropping');
     await bridgeRef.current?.sendCommand(booth.id, 'BACK_OFF', activeSessionId, {
       tabId: tabIdRef.current,
@@ -2121,27 +2237,33 @@ export function PlayView() {
         <button
           type="button"
           onClick={() => {
-            if (isMyTurn) {
-              endPlaySession('cancelled', true, false);
-            } else if (isConsecutiveHold) {
+            if (isActivelyPlaying) {
+              showToast('プレイ中は他の画面へ戻れません。プレイ終了までお待ちください。', 'info');
+              return;
+            }
+            if (isConsecutiveHold) {
               void releaseConsecutiveHold(false);
-            } else if (booth && firebaseUser && myQueueIndex >= 0) {
+            } else if (booth && activeUid && myQueueIndex >= 0) {
               inQueueRef.current = null;
-              void leaveQueueOnExit(booth.id, firebaseUser.uid);
+              void leaveQueueOnExit(booth.id, activeUid);
             }
             navigate('booths', null, null);
           }}
-          className="inline-flex items-center gap-1 min-h-[40px] px-2 text-xs font-semibold text-zinc-200 hover:text-white whitespace-nowrap shrink-0"
+          className={`inline-flex items-center gap-1 min-h-[40px] px-2 text-xs font-semibold whitespace-nowrap shrink-0 ${
+            isActivelyPlaying
+              ? 'text-zinc-500 cursor-not-allowed'
+              : 'text-zinc-200 hover:text-white'
+          }`}
         >
-          <ChevronLeft className="w-5 h-5" />
-          戻る
+          {isActivelyPlaying ? <Lock className="w-4 h-4" /> : <ChevronLeft className="w-5 h-5" />}
+          {isActivelyPlaying ? 'プレイ中' : '戻る'}
         </button>
         <div className="text-center min-w-0 flex-1">
           <p className="text-sm font-bold truncate">
             {isCharacterPrizeLocked ? `???（No.${prizeUnlockInfo?.orderNumber} 未解放）` : effectivePrizeName || booth.name}
           </p>
           <p className="text-[10px] font-mono text-zinc-400 truncate">
-            {booth.code} · 獲得 +{effectiveWinRewardPoints} LP
+            {booth.code} · 獲得 +{formatRewardRange(effectiveWinRewardRange)} LP
           </p>
         </div>
         <div className="flex items-center gap-1 shrink-0">
@@ -2194,8 +2316,15 @@ export function PlayView() {
 
             <button
               type="button"
-              onClick={() => navigate('coin_history')}
-              className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-violet-600/25 border border-violet-500/40 text-violet-200 text-xs font-semibold hover:bg-violet-600/35 whitespace-nowrap shrink-0"
+              disabled={isActivelyPlaying}
+              onClick={() => {
+                if (isActivelyPlaying) {
+                  showToast('プレイ中は他の画面へ移動できません。', 'info');
+                  return;
+                }
+                navigate('coin_history');
+              }}
+              className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-violet-600/25 border border-violet-500/40 text-violet-200 text-xs font-semibold hover:bg-violet-600/35 disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap shrink-0"
             >
               コイン履歴
             </button>
@@ -2796,7 +2925,7 @@ export function PlayView() {
               <li>「PLAY」を押してスタートします。</li>
               <li>「→」ボタンを長押しして右へ移動し、離すと位置が決まります（最大10秒）。</li>
               <li>「↑」ボタンを長押しして奥へ移動し、離すと自動でアームが下降します（最大10秒）。</li>
-              <li>下降開始から8秒経過すると自動で終了し、次の予約者へ交代します（続けて遊ぶ場合は再度予約できます）。</li>
+              <li>下降開始から10秒経過すると自動で終了し、次の予約者へ交代します（続けて遊ぶ場合は再度予約できます）。</li>
               <li>同じアカウントで複数端末・複数タブ・複数ブースを同時に予約・プレイすることはできません。</li>
               <li>予約中にこのブース画面から離れると、予約は自動で無効（解除）になります。</li>
               <li>映像や通信が途切れた場合は、安全のため自動で停止します。</li>

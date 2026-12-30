@@ -63,6 +63,7 @@ import {
   SUPPORT_STATUS_OPTIONS,
 } from '../lib/supportStatus';
 import { getAssistKey } from '../lib/assistKey';
+import { formatRewardRange, getPrizeRewardRange } from '../lib/rewardPoints';
 import { AssistMode, Booth, BoothStatus, NoticeCategory, Prize, PrizeType, SupportRequest, SupportRequestStatus, UserProfile } from '../types';
 import { AdminCharactersTab, AdminItemsTab } from './AdminCatalogTabs';
 
@@ -118,6 +119,7 @@ export function AdminView() {
   const [pBoothId, setPBoothId] = useState('');
   const [pPriceCoins, setPPriceCoins] = useState('');
   const [pWinRewardPoints, setPWinRewardPoints] = useState('');
+  const [pWinRewardPointsMax, setPWinRewardPointsMax] = useState('');
   const [pType, setPType] = useState<PrizeType>('physical');
   const [pRewardItemId, setPRewardItemId] = useState('');
   const [pRewardCharacterId, setPRewardCharacterId] = useState('');
@@ -130,6 +132,7 @@ export function AdminView() {
   const [editPrizeBoothId, setEditPrizeBoothId] = useState('');
   const [editPrizePrice, setEditPrizePrice] = useState('');
   const [editPrizeReward, setEditPrizeReward] = useState('');
+  const [editPrizeRewardMax, setEditPrizeRewardMax] = useState('');
   const [editPrizeType, setEditPrizeType] = useState<PrizeType>('physical');
   const [editPrizeRewardItemId, setEditPrizeRewardItemId] = useState('');
   const [editPrizeRewardCharId, setEditPrizeRewardCharId] = useState('');
@@ -443,10 +446,32 @@ export function AdminView() {
       pPriceCoins.trim() === ''
         ? null
         : Math.max(0, Math.min(100000, Math.round(Number(pPriceCoins))));
-    const parsedReward =
-      pWinRewardPoints.trim() === ''
-        ? null
-        : Math.max(0, Math.min(100000, Math.round(Number(pWinRewardPoints))));
+    const parseOptReward = (raw: string): number | null => {
+      if (raw.trim() === '') return null;
+      const n = Number(raw);
+      if (!Number.isFinite(n)) return null;
+      return Math.max(0, Math.min(100000, Math.round(n)));
+    };
+    const normalizeRewardRange = (minRaw: string, maxRaw: string) => {
+      let minVal = parseOptReward(minRaw);
+      let maxVal = parseOptReward(maxRaw);
+      if (maxVal !== null) {
+        if (minVal === null) {
+          return { winRewardPoints: maxVal, winRewardPointsMax: null };
+        }
+        if (maxVal < minVal) {
+          const tmp = minVal;
+          minVal = maxVal;
+          maxVal = tmp;
+        }
+        if (maxVal === minVal) {
+          return { winRewardPoints: minVal, winRewardPointsMax: null };
+        }
+        return { winRewardPoints: minVal, winRewardPointsMax: maxVal };
+      }
+      return { winRewardPoints: minVal, winRewardPointsMax: null };
+    };
+    const rewardRange = normalizeRewardRange(pWinRewardPoints, pWinRewardPointsMax);
     try {
       await setDoc(doc(db, 'prizes', id), {
         id,
@@ -458,7 +483,8 @@ export function AdminView() {
         description: pDesc.trim().slice(0, 600),
         boothId: pBoothId || '',
         priceCoins: parsedPrice !== null && Number.isFinite(parsedPrice) ? parsedPrice : null,
-        winRewardPoints: parsedReward !== null && Number.isFinite(parsedReward) ? parsedReward : null,
+        winRewardPoints: rewardRange.winRewardPoints,
+        winRewardPointsMax: rewardRange.winRewardPointsMax,
         prizeType: pType,
         rewardItemId: pType === 'item' ? pRewardItemId || null : null,
         rewardCharacterId: pType === 'character' ? pRewardCharacterId || null : null,
@@ -473,6 +499,7 @@ export function AdminView() {
       setPBoothId('');
       setPPriceCoins('');
       setPWinRewardPoints('');
+      setPWinRewardPointsMax('');
       setPType('physical');
       setPRewardItemId('');
       setPRewardCharacterId('');
@@ -490,6 +517,7 @@ export function AdminView() {
     setEditPrizeBoothId(p.boothId || '');
     setEditPrizePrice(typeof p.priceCoins === 'number' ? String(p.priceCoins) : '');
     setEditPrizeReward(typeof p.winRewardPoints === 'number' ? String(p.winRewardPoints) : '');
+    setEditPrizeRewardMax(typeof p.winRewardPointsMax === 'number' ? String(p.winRewardPointsMax) : '');
     setEditPrizeType(p.prizeType || 'physical');
     setEditPrizeRewardItemId(p.rewardItemId || '');
     setEditPrizeRewardCharId(p.rewardCharacterId || '');
@@ -503,10 +531,26 @@ export function AdminView() {
       editPrizePrice.trim() === ''
         ? null
         : Math.max(0, Math.min(100000, Math.round(Number(editPrizePrice))));
-    const parsedReward =
-      editPrizeReward.trim() === ''
-        ? null
-        : Math.max(0, Math.min(100000, Math.round(Number(editPrizeReward))));
+    const parseOptReward = (raw: string): number | null => {
+      if (raw.trim() === '') return null;
+      const n = Number(raw);
+      if (!Number.isFinite(n)) return null;
+      return Math.max(0, Math.min(100000, Math.round(n)));
+    };
+    let minVal = parseOptReward(editPrizeReward);
+    let maxVal = parseOptReward(editPrizeRewardMax);
+    if (maxVal !== null) {
+      if (minVal === null) {
+        minVal = maxVal;
+        maxVal = null;
+      } else if (maxVal < minVal) {
+        const tmp = minVal;
+        minVal = maxVal;
+        maxVal = tmp;
+      } else if (maxVal === minVal) {
+        maxVal = null;
+      }
+    }
     try {
       await updateDoc(doc(db, 'prizes', editPrize.id), {
         title: editPrizeTitle.trim().slice(0, 100),
@@ -514,7 +558,8 @@ export function AdminView() {
         stock: Math.max(0, Math.round(editPrizeStock)),
         boothId: editPrizeBoothId || '',
         priceCoins: parsedPrice !== null && Number.isFinite(parsedPrice) ? parsedPrice : null,
-        winRewardPoints: parsedReward !== null && Number.isFinite(parsedReward) ? parsedReward : null,
+        winRewardPoints: minVal,
+        winRewardPointsMax: maxVal,
         prizeType: editPrizeType,
         rewardItemId: editPrizeType === 'item' ? editPrizeRewardItemId || null : null,
         rewardCharacterId: editPrizeType === 'character' ? editPrizeRewardCharId || null : null,
@@ -1198,31 +1243,48 @@ export function AdminView() {
                 ))}
               </select>
             </label>
-            <div className="grid grid-cols-2 gap-2.5">
-              <label className="space-y-1">
-                <span className="text-zinc-300">1プレイ料金（LP）</span>
-                <input
-                  type="number"
-                  min={0}
-                  max={100000}
-                  value={pPriceCoins}
-                  onChange={(e) => setPPriceCoins(e.target.value)}
-                  placeholder="空欄=ブース標準"
-                  className="w-full min-h-[40px] px-3 rounded-xl bg-[#18181f] border border-white/10 text-white tabular-nums placeholder:text-zinc-500"
-                />
-              </label>
-              <label className="space-y-1">
-                <span className="text-zinc-300">獲得時付与LP</span>
-                <input
-                  type="number"
-                  min={0}
-                  max={100000}
-                  value={pWinRewardPoints}
-                  onChange={(e) => setPWinRewardPoints(e.target.value)}
-                  placeholder="空欄=全体設定"
-                  className="w-full min-h-[40px] px-3 rounded-xl bg-[#18181f] border border-white/10 text-white tabular-nums placeholder:text-zinc-500"
-                />
-              </label>
+            <label className="block space-y-1">
+              <span className="text-zinc-300">1プレイ料金（LP）</span>
+              <input
+                type="number"
+                min={0}
+                max={100000}
+                value={pPriceCoins}
+                onChange={(e) => setPPriceCoins(e.target.value)}
+                placeholder="空欄=ブース標準"
+                className="w-full min-h-[40px] px-3 rounded-xl bg-[#18181f] border border-white/10 text-white tabular-nums placeholder:text-zinc-500"
+              />
+            </label>
+            <div className="space-y-1">
+              <div className="grid grid-cols-2 gap-2.5">
+                <label className="space-y-1">
+                  <span className="text-zinc-300">獲得時LP（固定 / 下限）</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={100000}
+                    value={pWinRewardPoints}
+                    onChange={(e) => setPWinRewardPoints(e.target.value)}
+                    placeholder="空欄=全体設定"
+                    className="w-full min-h-[40px] px-3 rounded-xl bg-[#18181f] border border-white/10 text-white tabular-nums placeholder:text-zinc-500"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="text-zinc-300">獲得時LP上限（任意）</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={100000}
+                    value={pWinRewardPointsMax}
+                    onChange={(e) => setPWinRewardPointsMax(e.target.value)}
+                    placeholder="例: 200"
+                    className="w-full min-h-[40px] px-3 rounded-xl bg-[#18181f] border border-white/10 text-white tabular-nums placeholder:text-zinc-500"
+                  />
+                </label>
+              </div>
+              <p className="text-[10px] text-zinc-400">
+                ※ 上限を下限より大きくすると「下限〜上限」の範囲でランダム付与されます（例: 100 と 200）。
+              </p>
             </div>
             <label className="block space-y-1">
               <span className="text-zinc-300">景品タイプ</span>
@@ -1325,7 +1387,15 @@ export function AdminView() {
                           料金: <strong>{typeof p.priceCoins === 'number' ? `${p.priceCoins} LP` : 'ブース標準'}</strong>
                         </span>
                         <span className="text-amber-300">
-                          獲得時: <strong>{typeof p.winRewardPoints === 'number' ? `+${p.winRewardPoints} LP` : '全体設定'}</strong>
+                          獲得時:{' '}
+                          <strong>
+                            {typeof p.winRewardPoints === 'number'
+                              ? (() => {
+                                  const r = getPrizeRewardRange(p, 0);
+                                  return `+${formatRewardRange(r)} LP${r.isRange ? '（ランダム）' : ''}`;
+                                })()
+                              : '全体設定'}
+                          </strong>
                         </span>
                         {p.prizeType === 'item' && p.rewardItemId && (
                           <span className="text-emerald-300">
@@ -2106,7 +2176,7 @@ export function AdminView() {
                 ))}
               </select>
             </label>
-            <div className="grid grid-cols-3 gap-2.5">
+            <div className="grid grid-cols-2 gap-2.5">
               <label className="space-y-1">
                 <span className="text-zinc-300">在庫数</span>
                 <input
@@ -2129,18 +2199,37 @@ export function AdminView() {
                   className="w-full min-h-[42px] px-2.5 rounded-xl bg-[#18181f] border border-white/10 text-white tabular-nums placeholder:text-zinc-500"
                 />
               </label>
-              <label className="space-y-1">
-                <span className="text-zinc-300">獲得時LP</span>
-                <input
-                  type="number"
-                  min={0}
-                  max={100000}
-                  value={editPrizeReward}
-                  onChange={(e) => setEditPrizeReward(e.target.value)}
-                  placeholder="全体設定"
-                  className="w-full min-h-[42px] px-2.5 rounded-xl bg-[#18181f] border border-white/10 text-white tabular-nums placeholder:text-zinc-500"
-                />
-              </label>
+            </div>
+            <div className="space-y-1">
+              <div className="grid grid-cols-2 gap-2.5">
+                <label className="space-y-1">
+                  <span className="text-zinc-300">獲得時LP（固定 / 下限）</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={100000}
+                    value={editPrizeReward}
+                    onChange={(e) => setEditPrizeReward(e.target.value)}
+                    placeholder="全体設定"
+                    className="w-full min-h-[42px] px-2.5 rounded-xl bg-[#18181f] border border-white/10 text-white tabular-nums placeholder:text-zinc-500"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="text-zinc-300">獲得時LP上限（任意）</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={100000}
+                    value={editPrizeRewardMax}
+                    onChange={(e) => setEditPrizeRewardMax(e.target.value)}
+                    placeholder="例: 200"
+                    className="w-full min-h-[42px] px-2.5 rounded-xl bg-[#18181f] border border-white/10 text-white tabular-nums placeholder:text-zinc-500"
+                  />
+                </label>
+              </div>
+              <p className="text-[10px] text-zinc-400">
+                ※ 上限を下限より大きくすると「下限〜上限」の範囲でランダム付与されます（例: 100 と 200）。
+              </p>
             </div>
             <label className="block space-y-1">
               <span className="text-zinc-300">景品画像URL（アイテム・キャラ画像とは別）</span>

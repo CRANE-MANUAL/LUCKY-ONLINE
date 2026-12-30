@@ -547,7 +547,7 @@ setInterval(() => {
 const HEARTBEAT_INTERVAL_MS = 100;
 const BROWSER_KEEPALIVE_TIMEOUT_MS = 450;
 const MAX_MOVE_DURATION_MS = 10_000;
-const DROP_AUTO_END_MS = 8_000;
+const DROP_AUTO_END_MS = 10_000;
 
 type BrokerState = 'unconfigured' | 'disconnected' | 'connecting' | 'connected' | 'error';
 type Esp32Status = 'ONLINE' | 'OFFLINE' | 'DROP_SENT_SIMULATION' | 'UNKNOWN';
@@ -1458,13 +1458,22 @@ async function startServer() {
       }
       const boothStatus = getStringField(fields, 'status');
       const emergencyStopped = getBoolField(fields, 'emergencyStopped') === true;
+      const restocking = getBoolField(fields, 'restocking') === true;
       const currentPlayerId = getStringField(fields, 'currentPlayerId');
       const turnExpiresAt = getNumberField(fields, 'turnExpiresAt');
       if (boothStatus !== 'active' || emergencyStopped) {
         res.status(403).json({ error: 'ブースが停止中または緊急停止中です。' });
         return;
       }
-      if (currentPlayerId && (turnExpiresAt === null || turnExpiresAt > Date.now())) {
+      if (restocking) {
+        res.status(409).json({ error: 'ただいま景品補充中のためプレイできません。' });
+        return;
+      }
+      if (
+        currentPlayerId &&
+        currentPlayerId !== caller.uid &&
+        (turnExpiresAt === null || turnExpiresAt > Date.now())
+      ) {
         res.status(409).json({ error: '他のプレイヤーが操作中です。' });
         return;
       }
