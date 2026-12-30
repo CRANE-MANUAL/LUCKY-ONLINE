@@ -3,7 +3,7 @@ import { ChevronLeft, FileText, ShieldCheck } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 
 const EFFECTIVE_DATE = '2026年12月28日';
-const CONTACT_EMAIL = 'kkurengemu9@gmail.com';
+const CONTACT_EMAIL = 'luckyonlinecrane@gmail.com';
 
 interface LegalSection {
   id: string;
