@@ -41,6 +41,7 @@ import {
 } from '../lib/transferCode';
 import { CoinHistory, PlayHistory, SupportRequest } from '../types';
 import { Logo } from './Logo';
+import { PWAInstallButton } from './PWAInstallButton';
 
 function formatDate(ts?: { toDate?: () => Date } | null): string {
   if (!ts?.toDate) return '--';
@@ -404,6 +405,10 @@ export function MyPageView() {
           </div>
         )}
       </div>
+
+      <PWAInstallButton
+        onInstalled={() => showToast('LUCKY ONLINEをホーム画面に追加しました。', 'success')}
+      />
 
       {/* Data Transfer Card: Logged-in user -> unauthenticated user migration (10-minute one-time DB code) */}
       <div className="bg-[#23232b] border border-white/10 rounded-2xl p-5 space-y-4">
