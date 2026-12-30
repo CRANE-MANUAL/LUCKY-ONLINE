@@ -13,6 +13,14 @@ service cloud.firestore {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
+    function isGuestId(id) {
+      return id is string && id.matches('^guest_[a-zA-Z0-9_\\-]{8,64}$');
+    }
+
+    function isValidTransferCode(code) {
+      return code is string && code.size() == 10 && code.matches('^[A-HJ-NP-Z2-9]{10}$');
+    }
+
     function incoming() {
       return request.resource.data;
     }
@@ -47,6 +55,11 @@ service cloud.firestore {
       return isAdmin() || (
         isVerified() && exists(/databases/$(database)/documents/broadcasters/$(request.auth.uid))
       );
+    }
+
+    function isRegistrationOpen() {
+      return exists(/databases/$(database)/documents/settings/global)
+        && get(/databases/$(database)/documents/settings/global).data.get('registrationClosed', true) == false;
     }
 
     function isValidOptionalString(data, field, maxLen) {
@@ -89,13 +102,15 @@ service cloud.firestore {
 
     function isValidBooth(data, boothId) {
       return data.keys().hasAll(['id', 'code', 'name', 'status', 'emergencyStopped', 'priceCoins', 'mqttTopicPrefix', 'maxMoveMs', 'turnTimeSec', 'queueCount', 'esp32Online', 'cameraOnline', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'code', 'name', 'category', 'status', 'emergencyStopped', 'priceCoins', 'prizeId', 'prizeName', 'prizeImageUrl', 'prizeDescription', 'mqttTopicPrefix', 'maxMoveMs', 'turnTimeSec', 'maxConsecutivePlays', 'assistTargetCount', 'assistMode', 'currentPlayerId', 'currentPlayerName', 'currentSessionId', 'turnExpiresAt', 'queueCount', 'esp32Online', 'esp32LastSeenAt', 'cameraOnline', 'cameraLastSeenAt', 'playRule', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'code', 'name', 'category', 'status', 'emergencyStopped', 'restocking', 'restockingAt', 'priceCoins', 'prizeId', 'prizeName', 'prizeImageUrl', 'prizeDescription', 'mqttTopicPrefix', 'maxMoveMs', 'turnTimeSec', 'maxConsecutivePlays', 'assistTargetCount', 'assistMode', 'currentPlayerId', 'currentPlayerName', 'currentSessionId', 'turnExpiresAt', 'queueCount', 'esp32Online', 'esp32LastSeenAt', 'cameraOnline', 'cameraLastSeenAt', 'playRule', 'createdAt', 'updatedAt'])
         && data.id is string && data.id == boothId && isValidId(data.id)
         && data.code is string && data.code.size() >= 1 && data.code.size() <= 24
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
         && isValidOptionalString(data, 'category', 40)
         && data.status in ['active', 'stopped', 'maintenance']
         && data.emergencyStopped is bool
+        && (!('restocking' in data) || data.restocking is bool)
+        && isValidOptionalNumber(data, 'restockingAt')
         && data.priceCoins is number && data.priceCoins >= 0 && data.priceCoins <= 100000
         && isValidOptionalString(data, 'prizeId', 64)
         && isValidOptionalString(data, 'prizeName', 100)
@@ -337,9 +352,10 @@ service cloud.firestore {
 
     function isValidSettings(data) {
       return data.keys().hasAll(['maintenanceMode', 'defaultTurnTimeSec', 'defaultMaxMoveMs', 'updatedAt'])
-        && data.keys().hasOnly(['maintenanceMode', 'maintenanceMessage', 'mqttBrokerWssUrl', 'mqttTopicRoot', 'stunUrls', 'defaultTurnTimeSec', 'defaultMaxMoveMs', 'winRewardPoints', 'updatedAt'])
+        && data.keys().hasOnly(['maintenanceMode', 'maintenanceMessage', 'registrationClosed', 'mqttBrokerWssUrl', 'mqttTopicRoot', 'stunUrls', 'defaultTurnTimeSec', 'defaultMaxMoveMs', 'winRewardPoints', 'updatedAt'])
         && data.maintenanceMode is bool
         && isValidOptionalString(data, 'maintenanceMessage', 400)
+        && (!('registrationClosed' in data) || data.registrationClosed is bool)
         && isValidOptionalString(data, 'mqttBrokerWssUrl', 300)
         && isValidOptionalString(data, 'mqttTopicRoot', 100)
         && isValidOptionalString(data, 'stunUrls', 500)
@@ -368,6 +384,19 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidTransferCodeDoc(data, code) {
+      return data.keys().hasAll(['code', 'sourceUid', 'status', 'payload', 'createdAt', 'expiresAtMs'])
+        && data.keys().hasOnly(['code', 'sourceUid', 'sourceType', 'status', 'payload', 'createdAt', 'expiresAtMs', 'usedAt'])
+        && data.code is string && data.code == code && isValidTransferCode(data.code)
+        && data.sourceUid is string && isValidId(data.sourceUid)
+        && (!('sourceType' in data) || data.sourceType in ['member', 'guest'])
+        && data.status in ['active', 'used']
+        && data.payload is string && data.payload.size() <= 200000
+        && data.createdAt is timestamp
+        && data.expiresAtMs is number
+        && (!('usedAt' in data) || data.usedAt == null || data.usedAt is timestamp);
+    }
+
     // ---------- /admins ----------
     match /admins/{uid} {
       allow get: if isValidId(uid) && (isOwner(uid) || isAdmin());
@@ -391,9 +420,10 @@ service cloud.firestore {
       allow get: if isValidId(uid) && (isOwner(uid) || isBroadcaster());
       allow list: if isAdmin();
 
-      // Users register with exact initial 2000 free coins and zero paid/reward balances
+      // Users register with exact initial 2000 free coins and zero paid/reward balances (only when registration is open)
       allow create: if isValidId(uid)
         && isOwner(uid)
+        && (isAdmin() || isRegistrationOpen())
         && isValidUserProfile(incoming(), uid)
         && incoming().coins == 2000
         && incoming().freeCoins == 2000
@@ -514,7 +544,7 @@ service cloud.firestore {
           )
         );
 
-      allow delete: if isValidId(uid) && isAdmin();
+      allow delete: if isValidId(uid) && (isAdmin() || isOwner(uid));
 
       // Per-prize (or booth fallback) assist gauge progress (tamper-proof: owner increments by 1 only atomically with a new 'playing' playHistory)
       match /assistProgress/{progressId} {
@@ -560,7 +590,7 @@ service cloud.firestore {
               && getAfter(/databases/$(database)/documents/playHistory/$(incoming().lastHistoryId)).data.result == 'playing'
             )
           );
-        allow delete: if isValidId(uid) && isValidId(progressId) && isAdmin();
+        allow delete: if isValidId(uid) && isValidId(progressId) && (isAdmin() || isOwner(uid));
       }
 
       // Per-user owned item inventory (tamper-proof: only broadcasters/admins can grant; owners can only decrement/consume)
@@ -585,7 +615,7 @@ service cloud.firestore {
             )
           );
         allow delete: if isValidId(uid) && isValidId(itemId)
-          && (isAdmin() || (isOwner(uid) && existing().quantity == 1));
+          && (isAdmin() || isOwner(uid));
       }
 
       // Per-user Pokedex unlocked character collection
@@ -601,7 +631,7 @@ service cloud.firestore {
           && isValidPokedexEntry(incoming(), charId)
           && incoming().characterId == existing().characterId
           && incoming().updatedAt == request.time;
-        allow delete: if isValidId(uid) && isValidId(charId) && isAdmin();
+        allow delete: if isValidId(uid) && isValidId(charId) && (isAdmin() || isOwner(uid));
       }
     }
 
@@ -628,6 +658,7 @@ service cloud.firestore {
             isVerified()
             && existing().status == 'active'
             && existing().emergencyStopped == false
+            && (!('restocking' in existing()) || existing().restocking == false)
             && (existing().currentPlayerId == null || existing().currentPlayerId == '' || existing().currentPlayerId == request.auth.uid || (existing().turnExpiresAt is number && existing().turnExpiresAt < request.time.toMillis()))
             && incoming().currentPlayerId == request.auth.uid
             && incoming().diff(existing()).affectedKeys().hasOnly(['currentPlayerId', 'currentPlayerName', 'currentSessionId', 'turnExpiresAt', 'queueCount', 'updatedAt'])
@@ -639,30 +670,49 @@ service cloud.firestore {
             && incoming().diff(existing()).affectedKeys().hasOnly(['currentPlayerId', 'currentPlayerName', 'currentSessionId', 'turnExpiresAt', 'updatedAt'])
           )
           || (
-            // Authenticated user updating queue count atomically with queue join/leave
-            isVerified()
+            // Login-free guest claiming an unlocked active booth
+            !isSignedIn()
+            && existing().status == 'active'
+            && existing().emergencyStopped == false
+            && (!('restocking' in existing()) || existing().restocking == false)
+            && (existing().currentPlayerId == null || existing().currentPlayerId == '' || (isGuestId(existing().currentPlayerId) && incoming().currentPlayerId == existing().currentPlayerId) || (existing().turnExpiresAt is number && existing().turnExpiresAt < request.time.toMillis()))
+            && isGuestId(incoming().currentPlayerId)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['currentPlayerId', 'currentPlayerName', 'currentSessionId', 'turnExpiresAt', 'queueCount', 'updatedAt'])
+          )
+          || (
+            // Login-free guest releasing or updating consecutive hold on their own booth lock
+            !isSignedIn()
+            && isGuestId(existing().currentPlayerId)
+            && (incoming().currentPlayerId == null || incoming().currentPlayerId == '' || incoming().currentPlayerId == existing().currentPlayerId)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['currentPlayerId', 'currentPlayerName', 'currentSessionId', 'turnExpiresAt', 'updatedAt'])
+          )
+          || (
+            // User or login-free guest updating queue count atomically with queue join/leave
+            (isVerified() || !isSignedIn())
             && incoming().diff(existing()).affectedKeys().hasOnly(['queueCount', 'updatedAt'])
             && (incoming().queueCount == existing().queueCount + 1 || incoming().queueCount == existing().queueCount - 1)
           )
           || (
-            // Broadcaster updating camera online heartbeat only
+            // Broadcaster updating camera online heartbeat and/or restocking state
             isBroadcaster()
-            && incoming().diff(existing()).affectedKeys().hasOnly(['cameraOnline', 'cameraLastSeenAt', 'updatedAt'])
+            && incoming().diff(existing()).affectedKeys().hasOnly(['cameraOnline', 'cameraLastSeenAt', 'restocking', 'restockingAt', 'updatedAt'])
           )
         );
 
       allow delete: if isValidId(boothId) && isAdmin();
 
-      // Waiting Queue Subcollection
+      // Waiting Queue Subcollection (supports signed-in users and login-free guests)
       match /queue/{uid} {
         allow get: if isValidId(boothId) && isValidId(uid);
         allow list: if isValidId(boothId);
-        allow create: if isValidId(boothId) && isValidId(uid) && isOwner(uid) && isVerified()
+        allow create: if isValidId(boothId) && isValidId(uid)
           && exists(/databases/$(database)/documents/booths/$(boothId))
           && isValidQueueEntry(incoming(), uid)
-          && incoming().joinedAt == request.time;
+          && incoming().joinedAt == request.time
+          && ((isOwner(uid) && isVerified()) || (!isSignedIn() && isGuestId(uid)));
         allow update: if false;
-        allow delete: if isValidId(boothId) && isValidId(uid) && (isOwner(uid) || isBroadcaster());
+        allow delete: if isValidId(boothId) && isValidId(uid)
+          && (isOwner(uid) || isBroadcaster() || (!isSignedIn() && isGuestId(uid)));
       }
 
       // WebRTC Signaling Subcollection (used when server SSE signaling is unavailable, e.g. static deployments)
@@ -832,13 +882,15 @@ service cloud.firestore {
       allow delete: if isValidId(noticeId) && isAdmin();
     }
 
-    // ---------- /supportRequests ----------
+    // ---------- /supportRequests (supports signed-in users and login-free guests) ----------
     match /supportRequests/{requestId} {
-      allow get: if isValidId(requestId) && isSignedIn() && (existing().uid == request.auth.uid || isBroadcaster());
-      allow list: if isSignedIn() && (resource.data.uid == request.auth.uid || isBroadcaster());
-      allow create: if isValidId(requestId) && isVerified()
+      allow get: if isValidId(requestId)
+        && ((isSignedIn() && (existing().uid == request.auth.uid || isBroadcaster())) || (!isSignedIn() && isGuestId(existing().uid)));
+      allow list: if (isSignedIn() && (resource.data.uid == request.auth.uid || isBroadcaster()))
+        || (!isSignedIn() && isGuestId(resource.data.uid));
+      allow create: if isValidId(requestId)
         && isValidSupportRequest(incoming(), requestId)
-        && incoming().uid == request.auth.uid
+        && ((isVerified() && incoming().uid == request.auth.uid) || (!isSignedIn() && isGuestId(incoming().uid)))
         && incoming().status in ['unread', 'open']
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
@@ -922,6 +974,12 @@ service cloud.firestore {
             && incoming().totalWonPoints == get(/databases/$(database)/documents/users/$(uid)).data.get('totalWonPoints', 0)
             && incoming().displayName == get(/databases/$(database)/documents/users/$(uid)).data.displayName
           )
+          || (
+            !isSignedIn()
+            && isGuestId(uid)
+            && incoming().totalWins <= 1000000
+            && incoming().totalWonPoints <= 100000000
+          )
         );
 
       allow update: if isValidId(uid)
@@ -940,9 +998,52 @@ service cloud.firestore {
             && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt'])
             && incoming().displayName == getAfter(/databases/$(database)/documents/users/$(uid)).data.displayName
           )
+          || (
+            !isSignedIn()
+            && isGuestId(uid)
+            && incoming().totalWins >= existing().totalWins
+            && incoming().totalWins <= 1000000
+            && incoming().totalWonPoints >= existing().totalWonPoints
+            && incoming().totalWonPoints <= 100000000
+          )
         );
 
-      allow delete: if isValidId(uid) && isAdmin();
+      allow delete: if isValidId(uid) && (isAdmin() || isOwner(uid));
+    }
+
+    // ---------- /transferCodes (10-minute one-time member->guest / guest transfer) ----------
+    match /transferCodes/{code} {
+      allow get: if isValidTransferCode(code);
+      allow list: if false;
+      allow create: if isValidTransferCode(code)
+        && isValidTransferCodeDoc(incoming(), code)
+        && (
+          (incoming().get('sourceType', 'guest') == 'member' && isSignedIn() && incoming().sourceUid == request.auth.uid)
+          || (incoming().get('sourceType', 'guest') == 'guest' && !isSignedIn() && isGuestId(incoming().sourceUid))
+        )
+        && incoming().status == 'active'
+        && incoming().createdAt == request.time
+        && incoming().expiresAtMs > request.time.toMillis()
+        && incoming().expiresAtMs <= request.time.toMillis() + 660000;
+      allow update: if isValidTransferCode(code)
+        && existing().status == 'active'
+        && existing().expiresAtMs > request.time.toMillis()
+        && !isSignedIn()
+        && incoming().status == 'used'
+        && incoming().code == existing().code
+        && incoming().sourceUid == existing().sourceUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().expiresAtMs == existing().expiresAtMs
+        && incoming().payload == ''
+        && incoming().usedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'payload', 'usedAt']);
+      allow delete: if isValidTransferCode(code)
+        && (
+          isAdmin()
+          || (isSignedIn() && existing().sourceUid == request.auth.uid)
+          || existing().status == 'used'
+          || existing().expiresAtMs <= request.time.toMillis()
+        );
     }
   }
 }

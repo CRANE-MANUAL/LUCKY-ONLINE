@@ -10,6 +10,7 @@ import {
   MessageSquareWarning,
   Minimize2,
   OctagonAlert,
+  Package,
   RefreshCw,
   Settings,
   Video,
@@ -210,6 +211,7 @@ export function PlayView() {
   const upSfxTimerRef = useRef<number | null>(null);
   const videoAbortTimerRef = useRef<number | null>(null);
   const turnStartDeadlineRef = useRef<number | null>(null);
+  const turnStartPausedRemainMsRef = useRef<number | null>(null);
   const autoYieldingRef = useRef(false);
   const inQueueRef = useRef<{ boothId: string; uid: string } | null>(null);
   const selfLeavingQueueRef = useRef(false);
@@ -224,6 +226,7 @@ export function PlayView() {
   const deductedSplitRef = useRef<{ free: number; paid: number }>({ free: 0, paid: 0 });
   const consecutiveCompletedRef = useRef(0);
   const consecutiveHoldDeadlineRef = useRef<number | null>(null);
+  const consecutiveHoldPausedRemainMsRef = useRef<number | null>(null);
   const activeAssistCountRef = useRef(0);
   const releasingHoldRef = useRef(false);
 
@@ -258,6 +261,7 @@ export function PlayView() {
   const [submittingSupport, setSubmittingSupport] = useState(false);
 
   const activeUid = firebaseUser?.uid || guestState.uid;
+  const isRestocking = Boolean(booth?.restocking);
   const isAssistLockedByOther = Boolean(liveExclusiveLock && liveExclusiveLock.uid !== activeUid);
   const isAssistLockedForMe = Boolean(liveExclusiveLock && liveExclusiveLock.uid === activeUid);
   const isGuestMode = !firebaseUser || !profile;
@@ -365,14 +369,20 @@ export function PlayView() {
     setConsecutiveHoldLeftSec(null);
   }, [booth?.id]);
 
-  const isVideoLive = webrtcStats.status === 'connected';
+  const isVideoLive = !isRestocking && webrtcStats.status === 'connected';
   const isRelayVideoLive = isVideoLive && webrtcStats.mode === 'relay';
   const isWebRtcVideoLive = isVideoLive && !isRelayVideoLive;
-  const canOperate = isEspOnline && isVideoLive;
+  const canOperate = !isRestocking && isEspOnline && isVideoLive;
 
   // Connect server-signaled WebRTC viewer automatically (works for both signed-in users & guests up to 15 viewers)
   const startViewer = useCallback(() => {
     if (!booth || !videoRef.current) return;
+    if (booth.restocking) {
+      webrtcRef.current?.stop();
+      webrtcRef.current = null;
+      setWebrtcStats({ status: 'offline', rttMs: null, fps: null, cameraOnline: false });
+      return;
+    }
     webrtcRef.current?.stop();
     webrtcRef.current = startCameraViewer({
       boothId: booth.id,
@@ -388,12 +398,18 @@ export function PlayView() {
       setWebrtcStats({ status: 'idle', rttMs: null, fps: null });
       return;
     }
+    if (isRestocking) {
+      webrtcRef.current?.stop();
+      webrtcRef.current = null;
+      setWebrtcStats({ status: 'offline', rttMs: null, fps: null, cameraOnline: false });
+      return;
+    }
     startViewer();
     return () => {
       webrtcRef.current?.stop();
       webrtcRef.current = null;
     };
-  }, [booth?.id, firebaseUser?.uid]);
+  }, [booth?.id, firebaseUser?.uid, isRestocking]);
 
   // Fullscreen listener & toggle (supports older mobile WebKit browsers)
   useEffect(() => {
@@ -1058,12 +1074,28 @@ export function PlayView() {
   useEffect(() => {
     if (!shouldCountTurnStart || !booth || !firebaseUser) {
       turnStartDeadlineRef.current = null;
+      turnStartPausedRemainMsRef.current = null;
       setTurnStartLeftSec(null);
       return;
     }
 
+    if (isRestocking) {
+      if (turnStartDeadlineRef.current !== null) {
+        const remainMs = Math.max(1000, turnStartDeadlineRef.current - Date.now());
+        turnStartPausedRemainMsRef.current = remainMs;
+        turnStartDeadlineRef.current = null;
+        setTurnStartLeftSec(Math.ceil(remainMs / 1000));
+      } else if (turnStartPausedRemainMsRef.current === null) {
+        turnStartPausedRemainMsRef.current = TURN_START_TIMEOUT_MS;
+        setTurnStartLeftSec(Math.ceil(TURN_START_TIMEOUT_MS / 1000));
+      }
+      return;
+    }
+
     if (!turnStartDeadlineRef.current) {
-      turnStartDeadlineRef.current = Date.now() + TURN_START_TIMEOUT_MS;
+      const resumeMs = turnStartPausedRemainMsRef.current ?? TURN_START_TIMEOUT_MS;
+      turnStartPausedRemainMsRef.current = null;
+      turnStartDeadlineRef.current = Date.now() + resumeMs;
     }
 
     const yieldTurn = async () => {
@@ -1095,6 +1127,7 @@ export function PlayView() {
         console.warn('Auto-yield queue failed:', err);
       } finally {
         turnStartDeadlineRef.current = null;
+        turnStartPausedRemainMsRef.current = null;
         setTurnStartLeftSec(null);
         autoYieldingRef.current = false;
       }
@@ -1113,7 +1146,7 @@ export function PlayView() {
     tick();
     const id = window.setInterval(tick, 250);
     return () => window.clearInterval(id);
-  }, [shouldCountTurnStart, booth?.id, firebaseUser?.uid, showToast]);
+  }, [shouldCountTurnStart, isRestocking, booth?.id, firebaseUser?.uid, showToast]);
 
   // Helper: release consecutive-play booth hold atomically
   const releaseConsecutiveHold = useCallback(
@@ -1124,6 +1157,7 @@ export function PlayView() {
       try {
         consecutiveCompletedRef.current = 0;
         consecutiveHoldDeadlineRef.current = null;
+        consecutiveHoldPausedRemainMsRef.current = null;
         setConsecutiveCompleted(0);
         setConsecutiveHoldLeftSec(null);
         if (targetBooth && firebaseUser && targetBooth.currentPlayerId === firebaseUser.uid) {
@@ -1148,15 +1182,30 @@ export function PlayView() {
     [booth, firebaseUser, navigate, showToast]
   );
 
-  // Auto-release consecutive-play hold if the player stays idle for 20s
+  // Auto-release consecutive-play hold if the player stays idle for 20s (paused while restocking)
   useEffect(() => {
     if (!isConsecutiveHold) {
       consecutiveHoldDeadlineRef.current = null;
+      consecutiveHoldPausedRemainMsRef.current = null;
       setConsecutiveHoldLeftSec(null);
       return;
     }
+    if (isRestocking) {
+      if (consecutiveHoldDeadlineRef.current !== null) {
+        const remainMs = Math.max(1000, consecutiveHoldDeadlineRef.current - Date.now());
+        consecutiveHoldPausedRemainMsRef.current = remainMs;
+        consecutiveHoldDeadlineRef.current = null;
+        setConsecutiveHoldLeftSec(Math.ceil(remainMs / 1000));
+      } else if (consecutiveHoldPausedRemainMsRef.current === null) {
+        consecutiveHoldPausedRemainMsRef.current = TURN_START_TIMEOUT_MS;
+        setConsecutiveHoldLeftSec(Math.ceil(TURN_START_TIMEOUT_MS / 1000));
+      }
+      return;
+    }
     if (!consecutiveHoldDeadlineRef.current) {
-      consecutiveHoldDeadlineRef.current = Date.now() + TURN_START_TIMEOUT_MS;
+      const resumeMs = consecutiveHoldPausedRemainMsRef.current ?? TURN_START_TIMEOUT_MS;
+      consecutiveHoldPausedRemainMsRef.current = null;
+      consecutiveHoldDeadlineRef.current = Date.now() + resumeMs;
     }
     const tick = () => {
       const deadline = consecutiveHoldDeadlineRef.current;
@@ -1170,7 +1219,7 @@ export function PlayView() {
     tick();
     const id = window.setInterval(tick, 250);
     return () => window.clearInterval(id);
-  }, [isConsecutiveHold, releaseConsecutiveHold]);
+  }, [isConsecutiveHold, isRestocking, releaseConsecutiveHold]);
 
   // Abort play immediately on broker disconnect, ESP32 OFFLINE, explicit camera offline, or emergency stop.
   // For transient video reconnect blips, disable controls immediately and allow a 5s grace period to recover.
@@ -1264,6 +1313,10 @@ export function PlayView() {
     }
     if (booth.status !== 'active' || booth.emergencyStopped) {
       showToast('このブースは現在停止中またはメンテナンス中です。', 'error');
+      return;
+    }
+    if (booth.restocking) {
+      showToast('ただいま景品補充中のためプレイできません。補充完了までお待ちください。', 'info');
       return;
     }
     if (isCharacterPrizeLocked) {
@@ -1457,6 +1510,9 @@ export function PlayView() {
 
         if (b.status !== 'active' || b.emergencyStopped) {
           throw new Error('このブースは稼働していません。');
+        }
+        if (b.restocking) {
+          throw new Error('ただいま景品補充中のためプレイできません。');
         }
         const stillLocked =
           b.currentPlayerId && (!b.turnExpiresAt || b.turnExpiresAt > Date.now());
@@ -2259,6 +2315,25 @@ export function PlayView() {
               </div>
             )}
 
+            {isRestocking && !booth.emergencyStopped && (
+              <div className="absolute inset-0 z-20 bg-[#15141d]/95 flex flex-col items-center justify-center gap-3 p-6 text-center">
+                <div className="w-16 h-16 rounded-2xl bg-amber-500/20 border border-amber-400/50 flex items-center justify-center text-amber-300 shadow-lg shadow-amber-950/40">
+                  <Package className="w-8 h-8" />
+                </div>
+                <div className="space-y-1">
+                  <p className="text-lg font-extrabold text-amber-200 tracking-wide">景品補充中</p>
+                  <p className="text-xs text-zinc-300 max-w-xs leading-relaxed">
+                    ただいまスタッフが景品を補充しています（カメラOFF）。補充が完了すると自動で映像が再開し、プレイできます。
+                  </p>
+                </div>
+                {(myQueueIndex >= 0 || isConsecutiveHold) && (
+                  <p className="text-[11px] font-bold text-amber-300 bg-amber-500/15 border border-amber-400/35 px-3 py-1.5 rounded-lg">
+                    予約・連続プレイのタイマーは一時停止中です
+                  </p>
+                )}
+              </div>
+            )}
+
             {booth.emergencyStopped && (
               <div className="absolute inset-0 bg-red-950/75 flex flex-col items-center justify-center gap-2 p-4 text-center">
                 <OctagonAlert className="w-10 h-10 text-red-400" />
@@ -2318,21 +2393,23 @@ export function PlayView() {
                   ? '現在一時停止中です'
                   : booth.status !== 'active'
                     ? '現在メンテナンス中です'
-                    : isBlockedByOtherTabOrDevice
-                      ? '別端末または別タブで利用中です'
-                      : isConsecutiveHold
-                        ? `連続プレイ中（${consecutiveCompleted}/${maxConsecutivePlays} 回終了）· あと ${consecutiveHoldLeftSec ?? 0} 秒以内にPLAYできます`
-                        : isOccupiedByOther
-                          ? `${booth.currentPlayerName || '他のプレイヤー'} がプレイ中`
-                          : isQueueAheadOfMe
-                            ? '次の順番の方を案内中（予約優先）'
-                            : myQueueIndex === 0 && turnStartLeftSec !== null
-                              ? `順番が来ました！あと ${turnStartLeftSec} 秒以内に開始しない場合は交代します`
-                              : myQueueIndex === 0 && canOperate
-                                ? '順番が来ました！PLAYを押してください。'
-                                : canOperate
-                                  ? 'PLAYを押してスタート！'
-                                  : 'ただいま準備中です'}
+                    : isRestocking
+                      ? '景品補充中のため一時停止しています（タイマー停止中）'
+                      : isBlockedByOtherTabOrDevice
+                        ? '別端末または別タブで利用中です'
+                        : isConsecutiveHold
+                          ? `連続プレイ中（${consecutiveCompleted}/${maxConsecutivePlays} 回終了）· あと ${consecutiveHoldLeftSec ?? 0} 秒以内にPLAYできます`
+                          : isOccupiedByOther
+                            ? `${booth.currentPlayerName || '他のプレイヤー'} がプレイ中`
+                            : isQueueAheadOfMe
+                              ? '次の順番の方を案内中（予約優先）'
+                              : myQueueIndex === 0 && turnStartLeftSec !== null
+                                ? `順番が来ました！あと ${turnStartLeftSec} 秒以内に開始しない場合は交代します`
+                                : myQueueIndex === 0 && canOperate
+                                  ? '順番が来ました！PLAYを押してください。'
+                                  : canOperate
+                                    ? 'PLAYを押してスタート！'
+                                    : 'ただいま準備中です'}
               </span>
             )}
             {stage === 'right' && <span className="text-violet-300">1/2：→ボタンを長押しして離すと次へ進みます</span>}
@@ -2411,6 +2488,39 @@ export function PlayView() {
                   <span>未解放</span>
                   <span className="text-[10px] font-normal text-zinc-400">プレイ不可</span>
                 </button>
+              ) : isRestocking ? (
+                <div className="flex flex-col items-center gap-2">
+                  <button
+                    type="button"
+                    disabled
+                    className="w-32 h-32 rounded-full border-4 bg-amber-950/75 border-amber-400/60 text-amber-200 flex flex-col items-center justify-center gap-1 font-bold text-xs text-center leading-tight cursor-not-allowed opacity-95 px-2"
+                  >
+                    <Package className="w-6 h-6 text-amber-300" />
+                    <span>景品補充中</span>
+                    <span className="text-[10px] font-normal text-amber-100/80">カメラOFF</span>
+                    {isConsecutiveHold && consecutiveHoldLeftSec !== null ? (
+                      <span className="text-[10px] font-mono font-bold text-amber-300 tabular-nums">
+                        {consecutiveHoldLeftSec}秒 停止中
+                      </span>
+                    ) : (
+                      turnStartLeftSec !== null && (
+                        <span className="text-[10px] font-mono font-bold text-amber-300 tabular-nums">
+                          {turnStartLeftSec}秒 停止中
+                        </span>
+                      )
+                    )}
+                  </button>
+                  {myQueueIndex >= 0 && (
+                    <button
+                      type="button"
+                      disabled={busyAction}
+                      onClick={handleToggleQueue}
+                      className="min-h-[36px] px-4 rounded-xl bg-zinc-800 hover:bg-zinc-700 border border-white/15 text-xs font-semibold text-zinc-200"
+                    >
+                      予約解除（{myQueueIndex + 1}番目）
+                    </button>
+                  )}
+                </div>
               ) : isAssistLockedByOther ? (
                 <button
                   type="button"
@@ -2520,7 +2630,7 @@ export function PlayView() {
 
               {isGuestMode && (
                 <p className="text-[11px] text-zinc-400 text-center">
-                  ログイン不要でゲストプレイ中（残高・履歴はこの端末に保存）
+                  ログイン不要で全機能を利用できます（残高・予約・ランキング・履歴はこの端末で管理）
                 </p>
               )}
             </div>

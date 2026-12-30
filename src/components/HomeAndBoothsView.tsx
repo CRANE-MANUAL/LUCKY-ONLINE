@@ -31,6 +31,7 @@ interface PlayablePrizeItem {
   charLocked?: boolean;
   charOrderNumber?: number;
   charPrevName?: string;
+  isRestocking?: boolean;
 }
 
 function isBoothOccupied(booth: Booth): boolean {
@@ -95,6 +96,15 @@ function PrizePlayCard({
             {item.sizeText}
           </span>
         )}
+
+        {!locked && item.isRestocking && (
+          <div className="absolute inset-0 bg-black/55 flex flex-col items-center justify-center gap-1 px-2 text-center">
+            <Package className="w-5 h-5 text-amber-300" />
+            <span className="text-[10px] sm:text-[11px] font-bold text-amber-200 leading-tight">
+              景品補充中
+            </span>
+          </div>
+        )}
       </div>
 
       <div className="p-2 sm:p-2.5 flex flex-col gap-1.5 flex-1 w-full">
@@ -111,12 +121,20 @@ function PrizePlayCard({
               className={`font-semibold truncate ${
                 locked
                   ? 'text-zinc-500'
-                  : item.hasEmptyBooth
-                    ? 'text-emerald-400'
-                    : 'text-violet-300'
+                  : item.isRestocking
+                    ? 'text-amber-300'
+                    : item.hasEmptyBooth
+                      ? 'text-emerald-400'
+                      : 'text-violet-300'
               }`}
             >
-              {locked ? 'ロック中' : item.hasEmptyBooth ? '空台' : `待機 ${item.totalQueueCount}`}
+              {locked
+                ? 'ロック中'
+                : item.isRestocking
+                  ? '補充中'
+                  : item.hasEmptyBooth
+                    ? '空台'
+                    : `待機 ${item.totalQueueCount}`}
             </span>
           </div>
           {locked && item.charOrderNumber && item.charOrderNumber > 1 ? (
@@ -135,7 +153,9 @@ function PrizePlayCard({
             className={`w-full min-h-[30px] sm:min-h-[34px] px-2 py-1 rounded-lg text-[11px] sm:text-xs font-semibold flex items-center justify-center gap-1 whitespace-nowrap ${
               locked
                 ? 'bg-zinc-700/80 text-zinc-300'
-                : 'bg-violet-600 group-hover:bg-violet-500 text-white'
+                : item.isRestocking
+                  ? 'bg-amber-600/80 group-hover:bg-amber-600 text-white'
+                  : 'bg-violet-600 group-hover:bg-violet-500 text-white'
             }`}
           >
             {locked ? (
@@ -143,6 +163,8 @@ function PrizePlayCard({
                 <Lock className="w-3 h-3" />
                 未解放
               </>
+            ) : item.isRestocking ? (
+              '景品補充中'
             ) : item.hasEmptyBooth ? (
               'プレイ'
             ) : (
@@ -233,6 +255,7 @@ export function HomeAndBoothsView({ mode }: { mode: 'home' | 'booths' }) {
         boothCount: 1,
         hasEmptyBooth: !isBoothOccupied(booth),
         totalQueueCount: booth.queueCount || 0,
+        isRestocking: Boolean(booth.restocking),
         charLocked: unlockInfo?.locked ?? false,
         charOrderNumber: unlockInfo?.orderNumber || undefined,
         charPrevName: unlockInfo?.prevCharacter?.name || undefined,
@@ -329,6 +352,7 @@ export function HomeAndBoothsView({ mode }: { mode: 'home' | 'booths' }) {
         boothCount: g.booths.length,
         hasEmptyBooth,
         totalQueueCount,
+        isRestocking: g.booths.length > 0 && g.booths.every((b) => Boolean(b.restocking)),
         charLocked: unlockInfo?.locked ?? false,
         charOrderNumber: unlockInfo?.orderNumber || undefined,
         charPrevName: unlockInfo?.prevCharacter?.name || undefined,

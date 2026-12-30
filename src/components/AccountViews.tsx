@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
+  ArrowRightLeft,
   Bell,
   BookOpen,
   Camera,
@@ -7,6 +8,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Coins,
+  Copy,
   FileText,
   Gamepad2,
   Gift,
@@ -29,6 +31,14 @@ import { updateGuestDisplayName } from '../lib/guestStore';
 import { cleanupExpiredHistory, isRecordExpired } from '../lib/historyCleanup';
 import { playStartSfx, useSoundPreferences } from '../lib/sound';
 import { getSupportStatusMeta, getSupportTypeLabel } from '../lib/supportStatus';
+import {
+  cancelGuestTransferCode,
+  formatTransferCode,
+  issueGuestTransferCode,
+  issueMemberTransferCode,
+  redeemGuestTransferCode,
+  syncGuestRanking,
+} from '../lib/transferCode';
 import { CoinHistory, PlayHistory, SupportRequest } from '../types';
 import { Logo } from './Logo';
 
@@ -44,27 +54,38 @@ function formatMsDate(ms: number): string {
 }
 
 export function LoginView() {
-  const { firebaseUser, loginWithGoogle, navigate } = useApp();
+  const { firebaseUser, profile, registrationClosed, loginWithGoogle, navigate } = useApp();
 
   useEffect(() => {
-    if (firebaseUser) navigate('mypage');
-  }, [firebaseUser, navigate]);
+    if (firebaseUser && profile) navigate('mypage');
+  }, [firebaseUser, profile, navigate]);
 
   return (
     <div className="max-w-md mx-auto py-8 space-y-6">
       <div className="text-center space-y-3">
         <Logo size="lg" className="mx-auto" />
         <h1 className="font-display text-2xl font-extrabold text-white">ログイン</h1>
-        <p className="text-sm text-zinc-400">プレイやコイン管理を行うにはGoogleアカウントでログインしてください。</p>
+        <p className="text-sm text-zinc-400">
+          {registrationClosed
+            ? '登録済みのGoogleアカウントでログインできます。'
+            : 'プレイやコイン管理を行うにはGoogleアカウントでログインしてください。'}
+        </p>
       </div>
 
       <div className="bg-[#23232b] border border-white/10 rounded-2xl p-6 space-y-5">
+        {registrationClosed && (
+          <div className="bg-amber-500/10 border border-amber-500/30 rounded-xl px-3.5 py-2.5 text-xs text-amber-200 leading-relaxed space-y-0.5">
+            <p className="font-bold text-amber-100">現在、新規会員登録を停止しています</p>
+            <p>すでに登録済みのアカウントのみログイン可能です。</p>
+          </div>
+        )}
+
         <button
           type="button"
           onClick={loginWithGoogle}
           className="w-full min-h-[48px] px-5 py-3 rounded-xl bg-violet-600 hover:bg-violet-500 text-white text-sm font-bold transition-colors"
         >
-          Googleでログイン / 新規登録
+          {registrationClosed ? 'Googleでログイン' : 'Googleでログイン / 新規登録'}
         </button>
 
         <div className="border-t border-white/10 pt-4 text-xs text-zinc-400 leading-relaxed space-y-2">
@@ -101,11 +122,14 @@ export function MyPageView() {
     profile,
     guestState,
     refreshGuestState,
+    activeTransfer,
+    setActiveTransfer,
     inventory,
     pokedex,
     characters,
     isAdmin,
     isBroadcaster,
+    registrationClosed,
     loginWithGoogle,
     navigate,
     logout,
@@ -130,10 +154,97 @@ export function MyPageView() {
   const [editingName, setEditingName] = useState(false);
   const [nameInput, setNameInput] = useState(displayName);
   const [savingName, setSavingName] = useState(false);
+  const [issuingTransfer, setIssuingTransfer] = useState(false);
+  const [transferCodeInput, setTransferCodeInput] = useState('');
+  const [redeemingTransfer, setRedeemingTransfer] = useState(false);
+  const [transferRemainSec, setTransferRemainSec] = useState(0);
+  const [copiedCode, setCopiedCode] = useState(false);
 
   useEffect(() => {
     if (!editingName) setNameInput(displayName);
   }, [displayName, editingName]);
+
+  useEffect(() => {
+    if (!activeTransfer) {
+      setTransferRemainSec(0);
+      return;
+    }
+    const update = () => {
+      const left = Math.max(0, Math.ceil((activeTransfer.expiresAtMs - Date.now()) / 1000));
+      setTransferRemainSec(left);
+    };
+    update();
+    const timer = window.setInterval(update, 1000);
+    return () => window.clearInterval(timer);
+  }, [activeTransfer]);
+
+  const handleIssueTransfer = async () => {
+    setIssuingTransfer(true);
+    try {
+      const entry =
+        !isGuest && firebaseUser && profile
+          ? await issueMemberTransferCode({
+              uid: firebaseUser.uid,
+              profile,
+              inventory,
+              pokedex,
+            })
+          : await issueGuestTransferCode();
+      setActiveTransfer(entry);
+      setCopiedCode(false);
+      showToast('引き継ぎコードを発行しました（10分間有効）。', 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '引き継ぎコードの発行に失敗しました。', 'error');
+    } finally {
+      setIssuingTransfer(false);
+    }
+  };
+
+  const handleCancelTransfer = async () => {
+    if (!activeTransfer) return;
+    await cancelGuestTransferCode(activeTransfer.code);
+    setActiveTransfer(null);
+    showToast('引き継ぎコードを取り消しました。', 'info');
+  };
+
+  const handleCopyTransfer = async () => {
+    if (!activeTransfer) return;
+    const text = formatTransferCode(activeTransfer.code);
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedCode(true);
+      showToast('引き継ぎコードをコピーしました。', 'success');
+      window.setTimeout(() => setCopiedCode(false), 2000);
+    } catch {
+      showToast(`コード: ${text}`, 'info');
+    }
+  };
+
+  const handleRedeemTransfer = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!transferCodeInput.trim()) {
+      showToast('引き継ぎコードを入力してください。', 'error');
+      return;
+    }
+    setRedeemingTransfer(true);
+    try {
+      const res = await redeemGuestTransferCode(transferCodeInput);
+      if (res.ok) {
+        setTransferCodeInput('');
+        setActiveTransfer(null);
+        refreshGuestState();
+        void syncGuestRanking(res.state);
+        showToast(
+          `データを引き継ぎました（${res.state.displayName} / ${res.state.coins.toLocaleString('ja-JP')} LP）。元の端末のデータは削除されます。`,
+          'success'
+        );
+      } else {
+        showToast(res.error, 'error');
+      }
+    } finally {
+      setRedeemingTransfer(false);
+    }
+  };
 
   const handleSaveName = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -145,8 +256,11 @@ export function MyPageView() {
     setSavingName(true);
     try {
       if (isGuest) {
-        updateGuestDisplayName(next);
+        const updated = updateGuestDisplayName(next);
         refreshGuestState();
+        if ((updated.totalWins || 0) > 0 || (updated.totalWonPoints || 0) > 0) {
+          void syncGuestRanking(updated);
+        }
       } else if (firebaseUser) {
         await updateDoc(doc(db, 'users', firebaseUser.uid), {
           displayName: next,
@@ -274,7 +388,7 @@ export function MyPageView() {
         </div>
 
         {isGuest && (
-          <div className="pt-1">
+          <div className="pt-1 space-y-1.5">
             <button
               type="button"
               onClick={loginWithGoogle}
@@ -282,8 +396,146 @@ export function MyPageView() {
             >
               Googleでログイン
             </button>
+            {registrationClosed && (
+              <p className="text-[11px] text-amber-300/90 text-center">
+                ※ 現在、新規会員登録を停止中です（既存アカウントのみログイン可能）
+              </p>
+            )}
           </div>
         )}
+      </div>
+
+      {/* Data Transfer Card: Logged-in user -> unauthenticated user migration (10-minute one-time DB code) */}
+      <div className="bg-[#23232b] border border-white/10 rounded-2xl p-5 space-y-4">
+        <div className="flex items-start gap-2.5">
+          <div className="w-9 h-9 rounded-xl bg-sky-500/15 border border-sky-400/30 flex items-center justify-center shrink-0">
+            <ArrowRightLeft className="w-4 h-4 text-sky-300" />
+          </div>
+          <div className="min-w-0">
+            <h2 className="text-sm font-bold text-white">
+              {isGuest
+                ? 'データ引き継ぎ（アカウント → 未ログイン利用）'
+                : '未ログイン利用へ移行（引き継ぎコード発行）'}
+            </h2>
+            <p className="text-[11px] text-zinc-400 leading-relaxed mt-0.5">
+              {isGuest
+                ? 'ログインアカウントで発行した10分限りの引き継ぎコードを入力すると、LP・アイテム・図鑑・アシスト・ランキング記録をこの端末（ログインなし）へ移行できます。'
+                : 'このログインアカウントのLP・アイテム・図鑑・アシスト・ランキング記録を、未ログイン利用（端末ローカル）へ移行するための10分限りコードを発行します。'}
+            </p>
+          </div>
+        </div>
+
+        {isGuest && guestState.transferredOut && (
+          <div className="bg-amber-500/10 border border-amber-500/30 rounded-xl px-3.5 py-2.5 text-xs text-amber-200 leading-relaxed">
+            この端末のデータは引き継ぎ済みのため削除されました。
+          </div>
+        )}
+
+        {!isGuest && isAdmin && (
+          <div className="bg-amber-500/10 border border-amber-500/30 rounded-xl px-3.5 py-2 text-[11px] text-amber-200 leading-relaxed">
+            ※ 管理者アカウントで移行を実行すると、プロフィール等のユーザーデータは削除されログアウトされます（管理権限自体は保持されます）。
+          </div>
+        )}
+
+        {/* Redeem Code (shown to unauthenticated users only) */}
+        {isGuest && (
+          <form onSubmit={handleRedeemTransfer} className="bg-[#18181f] border border-white/10 rounded-xl p-3.5 space-y-2.5">
+            <p className="text-xs font-semibold text-zinc-200">
+              引き継ぎコードを入力（未ログイン状態で受け取り）
+            </p>
+            <div className="flex flex-col sm:flex-row gap-2">
+              <input
+                type="text"
+                value={transferCodeInput}
+                onChange={(e) => setTransferCodeInput(e.target.value.toUpperCase())}
+                placeholder="例: ABCDE-23456"
+                maxLength={12}
+                className="flex-1 min-w-0 min-h-[42px] px-3 rounded-xl bg-[#23232b] border border-white/15 text-sm font-mono text-white placeholder:text-zinc-500 focus:outline-none focus:border-violet-400"
+              />
+              <button
+                type="submit"
+                disabled={redeemingTransfer || !transferCodeInput.trim()}
+                className="min-h-[42px] px-4 rounded-xl bg-violet-600 hover:bg-violet-500 disabled:opacity-50 text-white text-xs font-bold whitespace-nowrap shrink-0"
+              >
+                {redeemingTransfer ? '引き継ぎ中...' : '引き継ぎ実行'}
+              </button>
+            </div>
+            <p className="text-[11px] text-zinc-400 leading-relaxed">
+              ※ 実行すると現在のこの端末のローカルデータは上書きされ、元のログインアカウント（または元の端末）のデータは削除されます。
+            </p>
+          </form>
+        )}
+
+        {/* Issue Code (primary for logged-in users migrating to unauthenticated, secondary for guest device move) */}
+        <div className="bg-[#18181f] border border-white/10 rounded-xl p-3.5 space-y-2.5">
+          <p className="text-xs font-semibold text-zinc-200">
+            {isGuest
+              ? '現在のローカルデータの引き継ぎコードを発行（別端末へ移動）'
+              : '引き継ぎコードを発行（このアカウント → 未ログイン利用）'}
+          </p>
+          {activeTransfer &&
+          transferRemainSec > 0 &&
+          ((!isGuest && activeTransfer.sourceType === 'member' && activeTransfer.sourceUid === firebaseUser?.uid) ||
+            (isGuest && activeTransfer.sourceType === 'guest' && activeTransfer.sourceUid === guestState.uid)) ? (
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between gap-2 bg-[#23232b] border border-sky-400/40 rounded-xl px-3.5 py-2.5">
+                <span className="font-mono text-lg sm:text-xl font-extrabold tracking-wider text-sky-200 select-all">
+                  {formatTransferCode(activeTransfer.code)}
+                </span>
+                <button
+                  type="button"
+                  onClick={handleCopyTransfer}
+                  className="min-h-[34px] px-3 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold inline-flex items-center gap-1 shrink-0"
+                >
+                  {copiedCode ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                  {copiedCode ? 'コピー済' : 'コピー'}
+                </button>
+              </div>
+              <div className="flex items-center justify-between gap-2 text-[11px]">
+                <span className="text-amber-300 font-mono tabular-nums">
+                  残り有効時間: {Math.floor(transferRemainSec / 60)}:
+                  {String(transferRemainSec % 60).padStart(2, '0')}
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={issuingTransfer}
+                    onClick={handleIssueTransfer}
+                    className="text-zinc-300 hover:text-white underline"
+                  >
+                    再発行
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleCancelTransfer}
+                    className="text-red-300 hover:text-red-200 underline"
+                  >
+                    取消
+                  </button>
+                </div>
+              </div>
+              <p className="text-[11px] text-zinc-400 leading-relaxed">
+                {isGuest
+                  ? '別の未ログイン端末でコードを入力して引き継ぎを完了すると、この端末のデータは即座に削除されます（1回限り・10分で失効）。'
+                  : '未ログイン状態の端末（または別タブ・ログアウト後）のマイページでコードを入力してください。完了すると、このログインアカウントのデータは自動で削除されログアウトされます（1回限り・10分で失効）。'}
+              </p>
+            </div>
+          ) : (
+            <button
+              type="button"
+              disabled={issuingTransfer}
+              onClick={handleIssueTransfer}
+              className="w-full min-h-[42px] px-4 rounded-xl bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5"
+            >
+              <ArrowRightLeft className="w-3.5 h-3.5" />
+              {issuingTransfer
+                ? '発行中...'
+                : isGuest
+                  ? '別端末用の引き継ぎコードを発行（10分間有効）'
+                  : '未ログイン移行用の引き継ぎコードを発行（10分間有効）'}
+            </button>
+          )}
+        </div>
       </div>
 
       {/* Quick Cards: Items & Pokedex */}
@@ -703,17 +955,18 @@ export function NoticesView() {
 }
 
 export function SupportView() {
-  const { firebaseUser, navigate } = useApp();
+  const { firebaseUser, guestState, navigate } = useApp();
   const [myRequests, setMyRequests] = useState<SupportRequest[]>([]);
+  const activeUid = firebaseUser?.uid || guestState.uid;
 
   useEffect(() => {
-    if (!firebaseUser) {
+    if (!activeUid) {
       setMyRequests([]);
       return;
     }
     const q = query(
       collection(db, 'supportRequests'),
-      where('uid', '==', firebaseUser.uid),
+      where('uid', '==', activeUid),
       limit(20)
     );
     const unsub = onSnapshot(
@@ -728,7 +981,7 @@ export function SupportView() {
       }
     );
     return unsub;
-  }, [firebaseUser?.uid]);
+  }, [activeUid]);
 
   return (
     <div className="max-w-3xl mx-auto space-y-5">
@@ -737,7 +990,7 @@ export function SupportView() {
         サポート・遊び方
       </h1>
 
-      {firebaseUser && myRequests.length > 0 && (
+      {myRequests.length > 0 && (
         <div className="bg-[#23232b] border border-white/10 rounded-2xl p-5 space-y-3 text-xs">
           <h2 className="text-sm font-bold text-white">送信したサポート依頼の対応状況</h2>
           <div className="space-y-2">
@@ -773,7 +1026,7 @@ export function SupportView() {
       <div className="bg-[#23232b] border border-white/10 rounded-2xl p-5 space-y-3 text-sm text-zinc-300 leading-relaxed">
         <h2 className="font-bold text-white">遊び方</h2>
         <ol className="list-decimal list-inside text-xs space-y-1.5 text-zinc-300">
-          <li>ログインして、景品一覧から遊びたい景品を選びます。</li>
+          <li>景品一覧から遊びたい景品を選びます（ログイン不要で全機能を利用できます）。</li>
           <li>「PLAY」を押してスタートします（プレイ中の方がいる場合は「PLAY予約」で順番待ちできます）。</li>
           <li>「→」ボタンを長押しして右へ移動し、離すと位置が決まります。</li>
           <li>「↑」ボタンを長押しして奥へ移動し、離すと自動でアームが下降します。</li>
@@ -785,9 +1038,10 @@ export function SupportView() {
         <h2 className="text-sm font-bold text-white">ご利用にあたって</h2>
         <ul className="list-disc list-inside space-y-1.5">
           <li>安定した通信環境でのプレイをおすすめします。</li>
-          <li>同じアカウントで複数端末・複数タブ・複数ブースを同時に予約・プレイすることはできません。</li>
+          <li>同じアカウント・端末で複数タブ・複数ブースを同時に予約・プレイすることはできません。</li>
           <li>映像や通信が途切れた場合は、安全のため操作が自動で停止します。</li>
-          <li>プレイ履歴・コイン履歴は30分経過するとデータベースから自動削除されます。</li>
+          <li>プレイ履歴・コイン履歴は30分経過すると自動削除されます。</li>
+          <li>機種変更時はマイページの「引き継ぎコード（10分限り）」でデータを移行できます。</li>
         </ul>
       </div>
 

@@ -149,6 +149,9 @@ export function AdminView() {
   // Global settings form
   const [sMaintenance, setSMaintenance] = useState(settings?.maintenanceMode ?? false);
   const [sMaintMsg, setSMaintMsg] = useState(settings?.maintenanceMessage ?? '');
+  const [sRegistrationClosed, setSRegistrationClosed] = useState(
+    settings ? settings.registrationClosed !== false : true
+  );
   const [sWssUrl, setSWssUrl] = useState(settings?.mqttBrokerWssUrl ?? '');
   const [sTopicRoot, setSTopicRoot] = useState(settings?.mqttTopicRoot ?? 'lucky-online');
   const [sStunUrls, setSStunUrls] = useState(settings?.stunUrls ?? 'stun:stun.l.google.com:19302');
@@ -170,6 +173,7 @@ export function AdminView() {
     if (settings) {
       setSMaintenance(settings.maintenanceMode);
       setSMaintMsg(settings.maintenanceMessage || '');
+      setSRegistrationClosed(settings.registrationClosed !== false);
       setSWssUrl(settings.mqttBrokerWssUrl || '');
       setSTopicRoot(settings.mqttTopicRoot || 'lucky-online');
       setSStunUrls(settings.stunUrls || 'stun:stun.l.google.com:19302');
@@ -625,6 +629,7 @@ export function AdminView() {
       await setDoc(doc(db, 'settings', 'global'), {
         maintenanceMode: sMaintenance,
         maintenanceMessage: sMaintMsg.trim().slice(0, 400),
+        registrationClosed: sRegistrationClosed,
         mqttBrokerWssUrl: sWssUrl.trim().slice(0, 300),
         mqttTopicRoot: sTopicRoot.trim().slice(0, 100),
         stunUrls: sStunUrls.trim().slice(0, 500),
@@ -672,6 +677,49 @@ export function AdminView() {
 
   const handleConfirmWin = async (req: SupportRequest) => {
     try {
+      const isGuestReq = req.uid.startsWith('guest_');
+      if (isGuestReq) {
+        await updateDoc(doc(db, 'supportRequests', req.id), {
+          status: 'resolved',
+          updatedAt: serverTimestamp(),
+        });
+        if (firebaseUser && req.boothId) {
+          await updateDoc(doc(db, 'booths', req.boothId), {
+            restocking: true,
+            restockingAt: Date.now(),
+            cameraOnline: false,
+            cameraLastSeenAt: null,
+            updatedAt: serverTimestamp(),
+          }).catch(() => {});
+          const token = await firebaseUser.getIdToken();
+          await Promise.all([
+            fetch(apiUrl('/api/guest/manual-win-award'), {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${token}`,
+              },
+              body: JSON.stringify({
+                uid: req.uid,
+                boothId: req.boothId,
+                prizeId: req.prizeId || undefined,
+                sessionId: req.sessionId || undefined,
+                points: 0,
+              }),
+            }),
+            fetch(apiUrl(`/api/booths/${encodeURIComponent(req.boothId)}/support-notice/resolve`), {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${token}`,
+              },
+              body: JSON.stringify({ uid: req.uid, type: req.type }),
+            }),
+          ]).catch(() => {});
+        }
+        showToast(`${req.displayName}（ゲスト）の獲得を確定しました。`, 'success');
+        return;
+      }
       await runTransaction(db, async (trx) => {
         const userRef = doc(db, 'users', req.uid);
         const rankRef = doc(db, 'rankings', req.uid);
@@ -725,6 +773,13 @@ export function AdminView() {
         });
       });
       if (firebaseUser && req.boothId) {
+        await updateDoc(doc(db, 'booths', req.boothId), {
+          restocking: true,
+          restockingAt: Date.now(),
+          cameraOnline: false,
+          cameraLastSeenAt: null,
+          updatedAt: serverTimestamp(),
+        }).catch(() => {});
         try {
           const token = await firebaseUser.getIdToken();
           await Promise.all([
@@ -994,7 +1049,7 @@ export function AdminView() {
                     </div>
 
                     <div className="flex flex-wrap items-center gap-3 text-zinc-300 tabular-nums">
-                      <span>状態: <strong className={b.emergencyStopped ? 'text-red-400' : b.status === 'active' ? 'text-emerald-400' : 'text-amber-300'}>{b.emergencyStopped ? '緊急停止' : b.status === 'active' ? '稼働中' : b.status === 'maintenance' ? 'メンテ' : '停止中'}</strong></span>
+                      <span>状態: <strong className={b.emergencyStopped ? 'text-red-400' : b.restocking ? 'text-amber-300' : b.status === 'active' ? 'text-emerald-400' : 'text-amber-300'}>{b.emergencyStopped ? '緊急停止' : b.restocking ? '景品補充中' : b.status === 'active' ? '稼働中' : b.status === 'maintenance' ? 'メンテ' : '停止中'}</strong></span>
                       <span>料金: <strong>{b.priceCoins} LP</strong></span>
                       <span>連続: <strong>{b.maxConsecutivePlays ?? 1}回</strong></span>
                       <span>
@@ -1012,11 +1067,37 @@ export function AdminView() {
                     <div className="flex flex-wrap gap-2 pt-1">
                       <button
                         type="button"
-                        onClick={() => updateBoothField(b.id, { status: 'active', emergencyStopped: false }, '稼働中に切り替えました。')}
+                        onClick={() =>
+                          updateBoothField(
+                            b.id,
+                            { status: 'active', emergencyStopped: false, restocking: false, restockingAt: null },
+                            '稼働中に切り替えました。'
+                          )
+                        }
                         className="min-h-[36px] px-3 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/40 text-emerald-300 font-semibold inline-flex items-center gap-1"
                       >
                         <Power className="w-3.5 h-3.5" />
                         稼働
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          updateBoothField(
+                            b.id,
+                            b.restocking
+                              ? { restocking: false, restockingAt: null }
+                              : { restocking: true, restockingAt: Date.now(), cameraOnline: false, cameraLastSeenAt: null },
+                            b.restocking ? '景品補充中を解除しました。' : '景品補充中（カメラOFF）に切り替えました。'
+                          )
+                        }
+                        className={`min-h-[36px] px-3 rounded-lg border font-semibold inline-flex items-center gap-1 ${
+                          b.restocking
+                            ? 'bg-emerald-600 hover:bg-emerald-500 border-emerald-400 text-white'
+                            : 'bg-amber-600/20 hover:bg-amber-600/30 border-amber-400/40 text-amber-200'
+                        }`}
+                      >
+                        <Package className="w-3.5 h-3.5" />
+                        {b.restocking ? '補充完了（解除）' : '補充中'}
                       </button>
                       <button
                         type="button"
@@ -1849,6 +1930,17 @@ export function AdminView() {
           <label className="block space-y-1">
             <span className="text-zinc-300">メンテナンスメッセージ</span>
             <input value={sMaintMsg} onChange={(e) => setSMaintMsg(e.target.value)} className="w-full min-h-[40px] px-3 rounded-xl bg-[#18181f] border border-white/10 text-white" />
+          </label>
+          <label className="flex items-center gap-2.5 cursor-pointer pt-1">
+            <input
+              type="checkbox"
+              checked={sRegistrationClosed}
+              onChange={(e) => setSRegistrationClosed(e.target.checked)}
+              className="w-4 h-4 accent-amber-500"
+            />
+            <span className="font-semibold text-zinc-200">
+              新規会員登録を停止する（既存アカウントのログインは可能）
+            </span>
           </label>
           <label className="block space-y-1">
             <span className="text-zinc-300">既定MQTT Broker WebSocket URL（パスワードは入れないこと）</span>

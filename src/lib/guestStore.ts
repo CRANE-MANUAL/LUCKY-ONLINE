@@ -67,6 +67,7 @@ export interface GuestState {
   totalPlays: number;
   totalWins: number;
   initialBonusGranted?: boolean;
+  transferredOut?: boolean;
   assistCounts?: Record<string, number>;
   inventory?: GuestInventoryItem[];
   pokedex?: GuestPokedexEntry[];
@@ -198,6 +199,7 @@ export function loadGuestState(): GuestState {
       totalWins:
         typeof parsed.totalWins === 'number' && parsed.totalWins >= 0 ? parsed.totalWins : 0,
       initialBonusGranted,
+      ...(parsed.transferredOut ? { transferredOut: true } : {}),
       assistCounts:
         parsed.assistCounts && typeof parsed.assistCounts === 'object'
           ? Object.fromEntries(
@@ -630,4 +632,112 @@ export function unlockGuestCharacter(character: {
     });
   }
   return saveGuestState({ ...current, pokedex: list });
+}
+
+export function clearGuestDataAfterTransfer(): GuestState {
+  const wiped: GuestState = {
+    uid: generateGuestUid(),
+    displayName: generateDefaultUserName(),
+    coins: 0,
+    freeCoins: 0,
+    paidCoins: 0,
+    rewardPoints: 0,
+    totalWonPoints: 0,
+    totalPlays: 0,
+    totalWins: 0,
+    initialBonusGranted: true,
+    transferredOut: true,
+    assistCounts: {},
+    inventory: [],
+    pokedex: [],
+    playHistory: [],
+    coinHistory: [],
+  };
+  memoryGuestState = wiped;
+  if (typeof window !== 'undefined' && window.localStorage) {
+    try {
+      window.localStorage.removeItem(GUEST_STORAGE_KEY);
+      window.localStorage.setItem(GUEST_STORAGE_KEY, JSON.stringify(wiped));
+    } catch {
+      // ignore storage quota errors
+    }
+  }
+  return wiped;
+}
+
+export function restoreGuestStateFromTransfer(raw: unknown): GuestState | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const parsed = raw as Partial<GuestState>;
+  if (!parsed.uid || !/^guest_[a-zA-Z0-9_-]{8,64}$/.test(parsed.uid)) {
+    return null;
+  }
+  const freeCoins =
+    typeof parsed.freeCoins === 'number' && Number.isFinite(parsed.freeCoins) && parsed.freeCoins >= 0
+      ? Math.round(parsed.freeCoins)
+      : 0;
+  const paidCoins =
+    typeof parsed.paidCoins === 'number' && Number.isFinite(parsed.paidCoins) && parsed.paidCoins >= 0
+      ? Math.round(parsed.paidCoins)
+      : 0;
+  const displayName =
+    typeof parsed.displayName === 'string' && parsed.displayName.trim()
+      ? parsed.displayName.trim().slice(0, 32)
+      : generateDefaultUserName();
+  const next: GuestState = {
+    uid: parsed.uid,
+    displayName,
+    coins: freeCoins + paidCoins,
+    freeCoins,
+    paidCoins,
+    rewardPoints: 0,
+    totalWonPoints:
+      typeof parsed.totalWonPoints === 'number' && Number.isFinite(parsed.totalWonPoints) && parsed.totalWonPoints >= 0
+        ? Math.round(parsed.totalWonPoints)
+        : 0,
+    totalPlays:
+      typeof parsed.totalPlays === 'number' && Number.isFinite(parsed.totalPlays) && parsed.totalPlays >= 0
+        ? Math.round(parsed.totalPlays)
+        : 0,
+    totalWins:
+      typeof parsed.totalWins === 'number' && Number.isFinite(parsed.totalWins) && parsed.totalWins >= 0
+        ? Math.round(parsed.totalWins)
+        : 0,
+    initialBonusGranted: true,
+    transferredOut: false,
+    assistCounts:
+      parsed.assistCounts && typeof parsed.assistCounts === 'object'
+        ? Object.fromEntries(
+            Object.entries(parsed.assistCounts).filter(
+              ([k, v]) => typeof k === 'string' && typeof v === 'number' && Number.isFinite(v) && v >= 0
+            )
+          )
+        : {},
+    inventory: Array.isArray(parsed.inventory)
+      ? parsed.inventory.filter(
+          (x): x is GuestInventoryItem =>
+            Boolean(
+              x &&
+                typeof x.itemId === 'string' &&
+                typeof x.name === 'string' &&
+                typeof x.quantity === 'number' &&
+                x.quantity > 0
+            )
+        )
+      : [],
+    pokedex: Array.isArray(parsed.pokedex)
+      ? parsed.pokedex.filter(
+          (x): x is GuestPokedexEntry =>
+            Boolean(
+              x &&
+                typeof x.characterId === 'string' &&
+                typeof x.name === 'string' &&
+                typeof x.obtainCount === 'number' &&
+                x.obtainCount > 0
+            )
+        )
+      : [],
+    playHistory: Array.isArray(parsed.playHistory) ? parsed.playHistory : [],
+    coinHistory: Array.isArray(parsed.coinHistory) ? parsed.coinHistory : [],
+  };
+  return saveGuestState(next);
 }

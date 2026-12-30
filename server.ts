@@ -232,7 +232,7 @@ interface GuestJudgmentRecord {
 interface GuestPendingAward {
   id: string;
   type: 'win' | 'refund' | 'assist_reset';
-  sessionId: string;
+  sessionId?: string;
   boothId?: string;
   prizeId?: string;
   points?: number;
@@ -2463,6 +2463,51 @@ async function startServer() {
     res.json({ ok: true, outcome: 'lost' });
   });
 
+  // Broadcaster/Admin manual win award endpoint for guest support requests
+  app.post('/api/guest/manual-win-award', async (req: Request, res: Response) => {
+    const authResult = await verifyCaller(req);
+    if (!authResult) {
+      res.status(401).json({ error: 'ログインが必要です。' });
+      return;
+    }
+    const pubAuth = await checkIsBroadcaster(authResult.decoded, authResult.idToken);
+    if (!pubAuth.allowed) {
+      res.status(403).json({ error: '獲得確定の権限がありません。' });
+      return;
+    }
+    const body = (req.body || {}) as {
+      uid?: unknown;
+      boothId?: unknown;
+      prizeId?: unknown;
+      sessionId?: unknown;
+      points?: unknown;
+    };
+    const guestId = sanitizeGuestId(body.uid);
+    const boothId = sanitizeBoothId(body.boothId);
+    if (!guestId || !boothId) {
+      res.status(400).json({ error: 'uid または boothId が無効です。' });
+      return;
+    }
+    const now = Date.now();
+    pruneGuestJudgments(now);
+    const pts = Math.max(0, Math.min(100_000, Math.round(Number(body.points) || 0)));
+    const prizeId = typeof body.prizeId === 'string' && body.prizeId.trim() ? body.prizeId.trim().slice(0, 64) : undefined;
+    const sessionId = typeof body.sessionId === 'string' && body.sessionId.trim() ? body.sessionId.trim().slice(0, 128) : undefined;
+    const list = guestPendingAwards.get(guestId) || [];
+    list.push({
+      id: `mawd_${now}_${crypto.randomBytes(4).toString('hex')}`,
+      type: 'win',
+      ...(sessionId ? { sessionId } : {}),
+      boothId,
+      ...(prizeId ? { prizeId } : {}),
+      points: pts,
+      expiresAtMs: now + GUEST_JUDGMENT_TTL_MS,
+    });
+    guestPendingAwards.set(guestId, list);
+    releaseAssistLock(boothId, guestId);
+    res.json({ ok: true });
+  });
+
   // ============================================================
   // BOOTH REAL-TIME CHAT (SSE room stream + signed-in/guest POST)
   // ============================================================
@@ -2821,7 +2866,7 @@ async function startServer() {
     res.json({ ok: true, released });
   });
 
-  // Broadcast live staff-call notice to everyone viewing the booth
+  // Broadcast live staff-call notice to everyone viewing the booth (signed-in or guest)
   app.post('/api/booths/:boothId/support-notice', async (req: Request, res: Response) => {
     const boothId = sanitizeBoothId(req.params.boothId);
     if (!boothId) {
@@ -2829,10 +2874,12 @@ async function startServer() {
       return;
     }
     const authResult = await verifyCaller(req);
-    if (!authResult) {
-      res.status(401).json({ error: 'ログインが必要です。' });
+    const guestId = authResult ? null : sanitizeGuestId(req.headers['x-guest-id']);
+    if (!authResult && !guestId) {
+      res.status(401).json({ error: 'ログインまたはゲストIDが必要です。' });
       return;
     }
+    const callerUid = authResult ? authResult.decoded.uid : (guestId as string);
     const body = (req.body || {}) as { type?: unknown; displayName?: unknown };
     const rawType = typeof body.type === 'string' ? body.type.trim() : '';
     if (rawType !== 'reset_position' && rawType !== 'malfunction' && rawType !== 'win_judgment') {
@@ -2846,12 +2893,12 @@ async function startServer() {
     const displayName = rawName || 'プレイヤー';
     const now = Date.now();
     const current = getActiveSupportNotices(boothId, now).filter(
-      (n) => !(n.uid === authResult.decoded.uid && n.type === rawType)
+      (n) => !(n.uid === callerUid && n.type === rawType)
     );
     const notice: BoothSupportNoticeRecord = {
       id: `supn_${now}_${crypto.randomBytes(3).toString('hex')}`,
       boothId,
-      uid: authResult.decoded.uid,
+      uid: callerUid,
       displayName,
       type: rawType,
       createdAtMs: now,

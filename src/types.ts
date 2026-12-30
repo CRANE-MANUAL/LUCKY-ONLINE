@@ -64,6 +64,8 @@ export interface Booth {
   category?: string;
   status: BoothStatus;
   emergencyStopped: boolean;
+  restocking?: boolean;
+  restockingAt?: number | null;
   priceCoins: number;
   prizeId?: string;
   prizeName?: string;
@@ -312,6 +314,7 @@ export interface BoothChatMessage {
 export interface GlobalSettings {
   maintenanceMode: boolean;
   maintenanceMessage?: string;
+  registrationClosed?: boolean;
   mqttBrokerWssUrl?: string;
   mqttTopicRoot?: string;
   stunUrls?: string;

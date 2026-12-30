@@ -77,6 +77,8 @@
         "esp32LastSeenAt": { "type": "number" },
         "cameraOnline": { "type": "boolean" },
         "cameraLastSeenAt": { "type": "number" },
+        "restocking": { "type": "boolean" },
+        "restockingAt": { "type": "number" },
         "playRule": { "type": "string", "maxLength": 600 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -264,6 +266,7 @@
       "properties": {
         "maintenanceMode": { "type": "boolean" },
         "maintenanceMessage": { "type": "string", "maxLength": 400 },
+        "registrationClosed": { "type": "boolean", "description": "When true, blocks new user profile creation while allowing existing users to log in." },
         "mqttBrokerWssUrl": { "type": "string", "maxLength": 300 },
         "mqttTopicRoot": { "type": "string", "maxLength": 100 },
         "stunUrls": { "type": "string", "maxLength": 500 },
@@ -298,6 +301,22 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "displayName", "totalWins", "totalWonPoints", "updatedAt"]
+    },
+    "TransferCode": {
+      "title": "TransferCode",
+      "description": "10-minute one-time transfer code for migrating a signed-in user account to local unauthenticated guest storage (or moving guest data).",
+      "type": "object",
+      "properties": {
+        "code": { "type": "string", "minLength": 10, "maxLength": 10, "pattern": "^[A-HJ-NP-Z2-9]{10}$" },
+        "sourceUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "sourceType": { "type": "string", "enum": ["member", "guest"] },
+        "status": { "type": "string", "enum": ["active", "used"] },
+        "payload": { "type": "string", "maxLength": 200000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "expiresAtMs": { "type": "number" },
+        "usedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["code", "sourceUid", "status", "payload", "createdAt", "expiresAtMs"]
     },
     "ItemDefinition": {
       "title": "ItemDefinition",
@@ -451,6 +470,10 @@
     "/users/{uid}/pokedex/{characterId}": {
       "schema": { "$ref": "#/entities/PokedexEntry" },
       "description": "Per-user unlocked character collection."
+    },
+    "/transferCodes/{code}": {
+      "schema": { "$ref": "#/entities/TransferCode" },
+      "description": "10-minute one-time transfer codes for moving local guest data between devices."
     }
   }
 }

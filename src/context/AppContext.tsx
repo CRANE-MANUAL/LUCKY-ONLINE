@@ -2,6 +2,7 @@ import React, { createContext, useCallback, useContext, useEffect, useRef, useSt
 import { onAuthStateChanged, signInWithPopup, signOut, User } from 'firebase/auth';
 import {
   collection,
+  deleteDoc,
   doc,
   getDoc,
   limit,
@@ -30,6 +31,7 @@ import {
   addGuestInventoryItem,
   applyGuestRefund,
   applyGuestWinReward,
+  clearGuestDataAfterTransfer,
   generateDefaultUserName,
   GuestState,
   loadGuestState,
@@ -38,6 +40,13 @@ import {
 } from '../lib/guestStore';
 import { cleanupExpiredHistory, createHistoryExpiresAt } from '../lib/historyCleanup';
 import { playGetSfx, setBgmSuppressed } from '../lib/sound';
+import {
+  ActiveTransferCode,
+  deleteMigratedMemberData,
+  loadActiveTransfer,
+  saveActiveTransfer,
+  syncGuestRanking,
+} from '../lib/transferCode';
 import { cleanupExpiredWinJudgments } from '../lib/winJudgmentCleanup';
 import {
   Booth,
@@ -116,6 +125,8 @@ interface AppContextValue {
   profile: UserProfile | null;
   guestState: GuestState;
   refreshGuestState: () => void;
+  activeTransfer: ActiveTransferCode | null;
+  setActiveTransfer: (entry: ActiveTransferCode | null) => void;
   winRewardPoints: number;
   isAdmin: boolean;
   isBroadcaster: boolean;
@@ -129,6 +140,7 @@ interface AppContextValue {
   pokedex: PokedexEntry[];
   notices: Notice[];
   settings: GlobalSettings | null;
+  registrationClosed: boolean;
   route: RouteId;
   selectedBoothId: string | null;
   selectedPrizeId: string | null;
@@ -158,12 +170,20 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [guestState, setGuestState] = useState<GuestState>(() => loadGuestState());
+  const [activeTransfer, setActiveTransferState] = useState<ActiveTransferCode | null>(() =>
+    loadActiveTransfer()
+  );
   const [isAdmin, setIsAdmin] = useState(false);
   const [isBroadcasterDoc, setIsBroadcasterDoc] = useState(false);
   const [dbConnected, setDbConnected] = useState(false);
 
   const refreshGuestState = useCallback(() => {
     setGuestState(loadGuestState());
+  }, []);
+
+  const setActiveTransfer = useCallback((entry: ActiveTransferCode | null) => {
+    saveActiveTransfer(entry);
+    setActiveTransferState(entry);
   }, []);
 
   const [booths, setBooths] = useState<Booth[]>([]);
@@ -302,6 +322,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, [authReady, firebaseUser?.uid]);
 
   // Sync / ensure signed-in user profile in Firestore
+  const registrationBlockedToastRef = useRef<string | null>(null);
   useEffect(() => {
     if (!authReady || !firebaseUser) return;
     const uid = firebaseUser.uid;
@@ -311,6 +332,35 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       try {
         const snap = await getDoc(userRef);
         if (!snap.exists()) {
+          const settingsSnap = await getDoc(doc(db, 'settings', 'global')).catch(() => null);
+          const isClosed = settingsSnap?.exists()
+            ? settingsSnap.data()?.registrationClosed !== false
+            : true;
+          if (isClosed) {
+            let adminFlag =
+              isAdmin ||
+              (firebaseUser.email === BOOTSTRAP_ADMIN_EMAIL &&
+                firebaseUser.emailVerified === true);
+            if (!adminFlag) {
+              try {
+                const adminDoc = await getDoc(doc(db, 'admins', uid));
+                if (adminDoc.exists()) adminFlag = true;
+              } catch {
+                // non-admin read denial expected
+              }
+            }
+            if (!adminFlag) {
+              if (registrationBlockedToastRef.current !== uid) {
+                registrationBlockedToastRef.current = uid;
+                showToast(
+                  '現在、新規会員登録を停止しています。登録済みのアカウントのみログインできます。',
+                  'error'
+                );
+              }
+              await signOut(auth).catch(() => {});
+              return;
+            }
+          }
           await setDoc(userRef, {
             uid,
             displayName: generateDefaultUserName(),
@@ -329,6 +379,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           });
         }
       } catch (err) {
+        const code = (err as { code?: string })?.code;
+        if (code === 'permission-denied') {
+          if (registrationBlockedToastRef.current !== uid) {
+            registrationBlockedToastRef.current = uid;
+            showToast(
+              '現在、新規会員登録を停止しています。登録済みのアカウントのみログインできます。',
+              'error'
+            );
+          }
+          await signOut(auth).catch(() => {});
+          return;
+        }
         handleFirestoreError(err, OperationType.WRITE, `users/${uid}`);
       }
     };
@@ -376,7 +438,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       }
     );
     return unsub;
-  }, [authReady, firebaseUser, navigate, showToast]);
+  }, [authReady, firebaseUser, isAdmin, navigate, showToast]);
 
   // One-time migration moving any legacy rewardPoints into playable freeCoins (LP)
   useEffect(() => {
@@ -466,6 +528,110 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     };
     ensureRanking().catch(() => {});
   }, [authReady, firebaseUser, profile?.totalWins, profile?.totalWonPoints, profile?.rewardPoints, profile?.displayName]);
+
+  // Sync login-free guest record into global /rankings/{guestUid} when they have wins/points
+  const syncedGuestRankRef = useRef<string>('');
+  useEffect(() => {
+    if (!authReady || firebaseUser) return;
+    const wins = guestState.totalWins || 0;
+    const wonPts = guestState.totalWonPoints || 0;
+    if (wins <= 0 && wonPts <= 0) return;
+    const sig = `${guestState.uid}:${guestState.displayName}:${wins}:${wonPts}`;
+    if (syncedGuestRankRef.current === sig) return;
+    syncedGuestRankRef.current = sig;
+    void syncGuestRanking(guestState);
+  }, [authReady, firebaseUser, guestState.uid, guestState.displayName, guestState.totalWins, guestState.totalWonPoints]);
+
+  // Watch active transfer code in Firestore so redeeming on an unauthenticated device wipes the source account/data immediately
+  const wipingTransferRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!activeTransfer) return;
+    const { code, sourceUid, sourceType, expiresAtMs } = activeTransfer;
+    const codeRef = doc(db, 'transferCodes', code);
+
+    const handleWipe = async () => {
+      if (wipingTransferRef.current === code) return;
+      wipingTransferRef.current = code;
+      try {
+        if (sourceType === 'member') {
+          if (firebaseUser && firebaseUser.uid === sourceUid) {
+            await deleteMigratedMemberData(sourceUid);
+            setActiveTransfer(null);
+            await deleteDoc(codeRef).catch(() => {});
+            await signOut(auth).catch(() => {});
+            showToast(
+              '未ログイン利用への引き継ぎが完了したため、元のアカウントのデータを削除しログアウトしました。',
+              'info'
+            );
+          } else {
+            // Already signed out (or migrated in the same browser after logout)
+            setActiveTransfer(null);
+            await deleteDoc(codeRef).catch(() => {});
+          }
+          return;
+        }
+        const current = loadGuestState();
+        if (current.uid === sourceUid) {
+          const wiped = clearGuestDataAfterTransfer();
+          setGuestState(wiped);
+          showToast(
+            '別端末でデータの引き継ぎが完了したため、この端末のデータを削除しました。',
+            'info'
+          );
+        }
+        setActiveTransfer(null);
+        await deleteDoc(codeRef).catch(() => {});
+      } finally {
+        wipingTransferRef.current = null;
+      }
+    };
+
+    const unsub = onSnapshot(
+      codeRef,
+      (snap) => {
+        if (!snap.exists()) {
+          if (expiresAtMs <= Date.now()) {
+            setActiveTransfer(null);
+          }
+          return;
+        }
+        const data = snap.data() as { status?: string; expiresAtMs?: number };
+        if (data.status === 'used') {
+          void handleWipe();
+        } else if (data.expiresAtMs && data.expiresAtMs <= Date.now()) {
+          setActiveTransfer(null);
+          void deleteDoc(codeRef).catch(() => {});
+        }
+      },
+      () => {
+        // ignore transient read errors
+      }
+    );
+
+    const remainMs = expiresAtMs - Date.now();
+    const expiryTimer =
+      remainMs > 0
+        ? window.setTimeout(() => {
+            void getDoc(codeRef)
+              .then((snap) => {
+                if (snap.exists() && (snap.data() as { status?: string }).status === 'used') {
+                  void handleWipe();
+                } else {
+                  setActiveTransfer(null);
+                  void deleteDoc(codeRef).catch(() => {});
+                }
+              })
+              .catch(() => {
+                setActiveTransfer(null);
+              });
+          }, remainMs + 1000)
+        : null;
+
+    return () => {
+      unsub();
+      if (expiryTimer !== null) window.clearTimeout(expiryTimer);
+    };
+  }, [activeTransfer, firebaseUser, setActiveTransfer, showToast]);
 
   // Periodically auto-delete playHistory & coinHistory records older than 30 minutes
   useEffect(() => {
@@ -588,6 +754,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           }
           if (!cancelled) {
             setGuestState(latest);
+            if (hasWinAward) {
+              void syncGuestRanking(latest);
+            }
             if (grantedNames.length > 0) {
               showToast(`${grantedNames.join('・')}を獲得しました！`, 'success');
             }
@@ -798,9 +967,39 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     return unsub;
   }, []);
 
+  const registrationClosed = settings ? settings.registrationClosed !== false : true;
+
   const loginWithGoogle = useCallback(async () => {
     try {
-      await signInWithPopup(auth, googleProvider);
+      const cred = await signInWithPopup(auth, googleProvider);
+      const user = cred.user;
+      let adminFlag =
+        user.email === BOOTSTRAP_ADMIN_EMAIL && user.emailVerified === true;
+      if (!adminFlag) {
+        try {
+          const adminDoc = await getDoc(doc(db, 'admins', user.uid));
+          if (adminDoc.exists()) adminFlag = true;
+        } catch {
+          // non-admin read denial expected
+        }
+      }
+      const userSnap = await getDoc(doc(db, 'users', user.uid)).catch(() => null);
+      if (userSnap && !userSnap.exists() && !adminFlag) {
+        const settingsSnap = await getDoc(doc(db, 'settings', 'global')).catch(() => null);
+        const isClosed = settingsSnap?.exists()
+          ? settingsSnap.data()?.registrationClosed !== false
+          : true;
+        if (isClosed) {
+          registrationBlockedToastRef.current = user.uid;
+          await signOut(auth).catch(() => {});
+          showToast(
+            '現在、新規会員登録を停止しています。登録済みのアカウントのみログインできます。',
+            'error'
+          );
+          return;
+        }
+      }
+      registrationBlockedToastRef.current = null;
       showToast('Googleアカウントでログインしました。', 'success');
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'ログインに失敗しました。';
@@ -827,6 +1026,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         profile,
         guestState,
         refreshGuestState,
+        activeTransfer,
+        setActiveTransfer,
         winRewardPoints:
           typeof settings?.winRewardPoints === 'number' && settings.winRewardPoints >= 0
             ? settings.winRewardPoints
@@ -843,6 +1044,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         pokedex,
         notices,
         settings,
+        registrationClosed,
         route,
         selectedBoothId,
         selectedPrizeId,

@@ -5,6 +5,7 @@ import {
   ChevronLeft,
   Hand,
   MessageSquareWarning,
+  Package,
   RefreshCw,
   RotateCcw,
   ShieldAlert,
@@ -94,6 +95,7 @@ export function CameraPublisherView() {
   const [assistAlerts, setAssistAlerts] = useState<AssistAlert[]>([]);
   const [exclusiveLock, setExclusiveLock] = useState<AssistExclusiveLock | null>(null);
   const [releasingLock, setReleasingLock] = useState(false);
+  const [togglingRestock, setTogglingRestock] = useState(false);
   const [resolvingAssistId, setResolvingAssistId] = useState<string | null>(null);
   const [judgingId, setJudgingId] = useState<string | null>(null);
   const [supportRequests, setSupportRequests] = useState<SupportRequest[]>([]);
@@ -111,6 +113,9 @@ export function CameraPublisherView() {
   useEffect(() => {
     if (!boothId && booths.length > 0) setBoothId(booths[0].id);
   }, [booths, boothId]);
+
+  const selectedBooth = booths.find((b) => b.id === boothId) || null;
+  const isRestocking = Boolean(selectedBooth?.restocking);
 
   // Tick every second to update remaining TTL countdown & auto-hide expired prompts
   useEffect(() => {
@@ -360,7 +365,37 @@ export function CameraPublisherView() {
     };
   }, [stopPublishing]);
 
-  const handleStart = async () => {
+  // Immediately turn off camera if restocking is triggered remotely (e.g., from AdminView or another broadcaster device)
+  useEffect(() => {
+    if (isRestocking && publishingRef.current) {
+      void stopPublishing();
+      showToast('景品補充中に切り替わったため、カメラをOFFにしました。', 'info');
+    }
+  }, [isRestocking, stopPublishing, showToast]);
+
+  const enterRestockingMode = useCallback(
+    async (targetBoothId: string) => {
+      if (!targetBoothId) return;
+      if (publishingRef.current || activeBoothIdRef.current === targetBoothId) {
+        await stopPublishing();
+      }
+      if (!isBroadcaster) return;
+      try {
+        await updateDoc(doc(db, 'booths', targetBoothId), {
+          restocking: true,
+          restockingAt: Date.now(),
+          cameraOnline: false,
+          cameraLastSeenAt: null,
+          updatedAt: serverTimestamp(),
+        });
+      } catch (err) {
+        handleFirestoreError(err, OperationType.UPDATE, `booths/${targetBoothId}`);
+      }
+    },
+    [isBroadcaster, stopPublishing]
+  );
+
+  const handleStart = async (bypassRestockCheck = false) => {
     if (!firebaseUser) {
       navigate('login');
       return;
@@ -371,6 +406,10 @@ export function CameraPublisherView() {
     }
     if (!boothId) {
       showToast('配信対象の筐体（ブース）を選択してください。', 'error');
+      return;
+    }
+    if (!bypassRestockCheck && selectedBooth?.restocking) {
+      showToast('景品補充中のためカメラはOFFです。「補充完了・解除してカメラ再開」を押してください。', 'info');
       return;
     }
     setErrorText('');
@@ -444,6 +483,40 @@ export function CameraPublisherView() {
       const msg = err instanceof Error ? err.message : 'カメラの起動に失敗しました。';
       setErrorText(msg);
       showToast(`カメラ起動エラー: ${msg}`, 'error');
+    }
+  };
+
+  const handleReleaseRestocking = async (restartCamera: boolean) => {
+    if (!boothId || !isBroadcaster) return;
+    setTogglingRestock(true);
+    try {
+      await updateDoc(doc(db, 'booths', boothId), {
+        restocking: false,
+        restockingAt: null,
+        updatedAt: serverTimestamp(),
+      });
+      if (restartCamera) {
+        showToast('景品補充中を解除し、カメラ配信を再開します。', 'success');
+        await handleStart(true);
+      } else {
+        showToast('景品補充中を解除しました（プレイ可能状態）。', 'success');
+      }
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `booths/${boothId}`);
+      showToast('景品補充中の解除に失敗しました。', 'error');
+    } finally {
+      setTogglingRestock(false);
+    }
+  };
+
+  const handleManualRestockToggle = async () => {
+    if (!boothId || !isBroadcaster) return;
+    setTogglingRestock(true);
+    try {
+      await enterRestockingMode(boothId);
+      showToast('景品補充中（カメラOFF）に切り替えました。', 'info');
+    } finally {
+      setTogglingRestock(false);
     }
   };
 
@@ -716,7 +789,7 @@ export function CameraPublisherView() {
       }
       // Immediately clean up resolved judgment record
       await deleteDoc(doc(db, 'winJudgments', item.id)).catch(() => {});
-      // Release assist exclusive lock once the prize is actually won
+      // Release assist exclusive lock and enter restocking mode (camera OFF) once the prize is actually won
       if (won) {
         try {
           const token = await firebaseUser.getIdToken();
@@ -732,10 +805,11 @@ export function CameraPublisherView() {
         } catch {
           // ignore non-critical lock release error
         }
+        await enterRestockingMode(item.boothId);
       }
       showToast(
         won
-          ? `${item.displayName} さんを獲得判定にしました（+${pts} LP 付与）。`
+          ? `${item.displayName} さんを獲得判定にしました（+${pts} LP 付与）。景品補充中（カメラOFF）に切り替えました。`
           : `${item.displayName} さんを非獲得（ハズレ）にしました。`,
         won ? 'success' : 'info'
       );
@@ -815,6 +889,7 @@ export function CameraPublisherView() {
       setGuestJudgments((prev) => prev.filter((j) => j.id !== item.id));
       if (outcome === 'won') {
         setExclusiveLock((prev) => (prev && prev.uid === item.uid ? null : prev));
+        await enterRestockingMode(item.boothId);
       }
       if (outcome === 'refund') {
         const rCoins = json.refundCoins ?? item.costCoins ?? 0;
@@ -827,7 +902,7 @@ export function CameraPublisherView() {
       } else {
         showToast(
           outcome === 'won'
-            ? `ゲストを獲得判定にしました（+${json.rewardPoints ?? pts} LP 付与）。`
+            ? `ゲストを獲得判定にしました（+${json.rewardPoints ?? pts} LP 付与）。景品補充中（カメラOFF）に切り替えました。`
             : 'ゲストを非獲得（ハズレ）にしました。',
           outcome === 'won' ? 'success' : 'info'
         );
@@ -1099,8 +1174,8 @@ export function CameraPublisherView() {
           <Camera className="w-4 h-4 text-violet-400" />
           カメラ配信
         </h1>
-        <span className={`text-[11px] font-semibold ${publishing ? 'text-emerald-400' : 'text-zinc-500'}`}>
-          {publishing ? 'LIVE' : '停止中'}
+        <span className={`text-[11px] font-semibold ${isRestocking ? 'text-amber-300' : publishing ? 'text-emerald-400' : 'text-zinc-500'}`}>
+          {isRestocking ? '景品補充中' : publishing ? 'LIVE' : '停止中'}
         </span>
       </header>
 
@@ -1130,9 +1205,21 @@ export function CameraPublisherView() {
             className={`w-full h-full object-cover transition-opacity duration-150 ${publishing ? 'opacity-100' : 'opacity-0 pointer-events-none'}`}
           />
           {!publishing && (
-            <div className="absolute inset-0 flex flex-col items-center justify-center text-center text-zinc-500 space-y-2 p-4">
-              <VideoOff className="w-10 h-10 mx-auto" />
-              <p className="text-xs">カメラ配信停止中（未配信）</p>
+            <div className="absolute inset-0 flex flex-col items-center justify-center text-center space-y-2 p-4">
+              {isRestocking ? (
+                <>
+                  <div className="w-12 h-12 rounded-2xl bg-amber-500/20 border border-amber-400/50 flex items-center justify-center text-amber-300">
+                    <Package className="w-6 h-6" />
+                  </div>
+                  <p className="text-sm font-bold text-amber-200">景品補充中（カメラOFF）</p>
+                  <p className="text-[11px] text-zinc-400">補充が完了したら下のボタンで解除してください</p>
+                </>
+              ) : (
+                <>
+                  <VideoOff className="w-10 h-10 mx-auto text-zinc-500" />
+                  <p className="text-xs text-zinc-500">カメラ配信停止中（未配信）</p>
+                </>
+              )}
             </div>
           )}
           {publishing && (
@@ -1160,6 +1247,41 @@ export function CameraPublisherView() {
           <p className="text-xs text-red-300 bg-red-500/10 border border-red-500/30 rounded-xl p-3">
             {errorText || stats.error}
           </p>
+        )}
+
+        {/* Restocking Control Banner */}
+        {isRestocking && (
+          <div className="bg-amber-950/75 border-2 border-amber-400/70 rounded-2xl p-4 space-y-3 shadow-lg shadow-amber-950/40">
+            <div className="space-y-1">
+              <p className="text-sm font-extrabold text-amber-100 flex items-center gap-2">
+                <Package className="w-4 h-4 text-amber-300 shrink-0" />
+                景品補充中（カメラOFF・プレイ／タイマー停止中）
+              </p>
+              <p className="text-xs text-amber-100/85 leading-relaxed">
+                プレイヤー画面には「景品補充中」が表示され、予約・連続プレイのタイマーは一時停止しています。補充が完了したら解除してください。
+              </p>
+            </div>
+            <div className="flex flex-col sm:flex-row gap-2">
+              <button
+                type="button"
+                disabled={togglingRestock}
+                onClick={() => void handleReleaseRestocking(true)}
+                className="flex-1 min-h-[46px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-sm font-bold inline-flex items-center justify-center gap-2"
+              >
+                <Video className="w-4 h-4 shrink-0" />
+                <span>{togglingRestock ? '解除中...' : '補充完了・解除してカメラ再開'}</span>
+              </button>
+              <button
+                type="button"
+                disabled={togglingRestock}
+                onClick={() => void handleReleaseRestocking(false)}
+                className="min-h-[46px] px-4 rounded-xl bg-[#2f2f3b] hover:bg-[#3a3a48] border border-white/15 disabled:opacity-50 text-zinc-100 text-xs font-bold inline-flex items-center justify-center gap-1.5"
+              >
+                <CheckCircle2 className="w-4 h-4 shrink-0" />
+                <span>解除のみ</span>
+              </button>
+            </div>
+          </div>
         )}
 
         {/* Active Assist Alert Card (staff_move & guaranteed_win) */}
@@ -1381,9 +1503,11 @@ export function CameraPublisherView() {
                   </span>
                 </h2>
                 <span className="text-[11px] text-zinc-400">
-                  {isBoothPlaying
-                    ? `プレイ中: ${selectedBooth?.currentPlayerName || 'プレイヤー'}`
-                    : '空台（先頭の順番）'}
+                  {selectedBooth?.restocking
+                    ? '景品補充中（タイマー停止中）'
+                    : isBoothPlaying
+                      ? `プレイ中: ${selectedBooth?.currentPlayerName || 'プレイヤー'}`
+                      : '空台（先頭の順番）'}
                 </span>
               </div>
 
@@ -1629,16 +1753,16 @@ export function CameraPublisherView() {
             </span>
           </div>
 
-          <div className="pt-2 flex gap-2.5">
+          <div className="pt-2 flex flex-wrap gap-2.5">
             {!publishing ? (
               <button
                 type="button"
-                disabled={booths.length === 0}
-                onClick={handleStart}
+                disabled={booths.length === 0 || isRestocking}
+                onClick={() => void handleStart()}
                 className="flex-1 min-h-[48px] rounded-xl bg-violet-600 hover:bg-violet-500 disabled:opacity-50 text-white text-sm font-bold inline-flex items-center justify-center gap-2"
               >
                 <Video className="w-4 h-4" />
-                配信を開始
+                {isRestocking ? '補充中（カメラOFF）' : '配信を開始'}
               </button>
             ) : (
               <button
@@ -1650,10 +1774,21 @@ export function CameraPublisherView() {
                 配信を停止
               </button>
             )}
+            {!isRestocking && (
+              <button
+                type="button"
+                disabled={booths.length === 0 || togglingRestock}
+                onClick={() => void handleManualRestockToggle()}
+                className="min-h-[48px] px-3.5 rounded-xl bg-amber-600/20 hover:bg-amber-600/30 border border-amber-400/40 disabled:opacity-50 text-amber-200 inline-flex items-center justify-center gap-1.5 text-xs font-semibold"
+              >
+                <Package className="w-4 h-4" />
+                補充中
+              </button>
+            )}
             <button
               type="button"
               onClick={handleSwitchCamera}
-              disabled={switchingCamera}
+              disabled={switchingCamera || isRestocking}
               className="min-h-[48px] px-4 rounded-xl bg-[#2f2f3b] hover:bg-[#3a3a48] disabled:opacity-50 text-zinc-200 inline-flex items-center justify-center gap-1.5 text-xs font-semibold"
               aria-label="前面・背面カメラ切替"
             >

@@ -41,7 +41,7 @@ function getRankStyle(rank: number): {
 }
 
 export function RankingView() {
-  const { firebaseUser, profile, guestState, loginWithGoogle } = useApp();
+  const { firebaseUser, profile, guestState } = useApp();
   const [tab, setTab] = useState<RankingTab>('wins');
   const [entries, setEntries] = useState<LeaderboardEntry[]>([]);
   const [loading, setLoading] = useState(true);
@@ -75,8 +75,8 @@ export function RankingView() {
   }, [tab, loadRankings]);
 
   const isGuest = !firebaseUser || !profile;
-  const myUid = firebaseUser?.uid || null;
-  const myRankIndex = myUid ? entries.findIndex((e) => e.uid === myUid) : -1;
+  const myUid = firebaseUser?.uid || guestState.uid;
+  const myRankIndex = entries.findIndex((e) => e.uid === myUid);
   const myWins = isGuest ? guestState.totalWins : profile.totalWins || 0;
   const myPoints = isGuest ? guestState.totalWonPoints || 0 : profile.totalWonPoints || 0;
   const myMetricValue = tab === 'wins' ? myWins : myPoints;
@@ -143,7 +143,7 @@ export function RankingView() {
           </div>
           <div className="min-w-0">
             <p className="text-[11px] text-zinc-400">
-              {isGuest ? 'あなたの記録（ログインなし）' : 'あなたの順位・記録'}
+              {isGuest ? 'あなたの順位・記録（ローカル）' : 'あなたの順位・記録'}
             </p>
             <p className="text-sm font-bold text-white truncate">
               {isGuest ? guestState.displayName : profile.displayName}
@@ -151,14 +151,12 @@ export function RankingView() {
           </div>
         </div>
         <div className="flex items-center justify-between sm:justify-end gap-4">
-          {!isGuest && (
-            <div className="text-left sm:text-right">
-              <p className="text-[10px] text-zinc-400">順位</p>
-              <p className="font-mono text-base font-bold text-violet-300 tabular-nums">
-                {myRankIndex >= 0 ? `${myRankIndex + 1}位` : '圏外'}
-              </p>
-            </div>
-          )}
+          <div className="text-left sm:text-right">
+            <p className="text-[10px] text-zinc-400">順位</p>
+            <p className="font-mono text-base font-bold text-violet-300 tabular-nums">
+              {myRankIndex >= 0 ? `${myRankIndex + 1}位` : '圏外'}
+            </p>
+          </div>
           <div className="text-right">
             <p className="text-[10px] text-zinc-400">
               {tab === 'wins' ? '累計獲得数' : '累計獲得LP'}
@@ -171,17 +169,8 @@ export function RankingView() {
       </div>
 
       {isGuest && (
-        <div className="bg-[#1f1e27] border border-white/10 rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs">
-          <p className="text-zinc-300">
-            Googleアカウントでログインすると、全体ランキングに掲載されます。
-          </p>
-          <button
-            type="button"
-            onClick={loginWithGoogle}
-            className="min-h-[38px] px-4 rounded-xl bg-violet-600 hover:bg-violet-500 text-white font-semibold whitespace-nowrap shrink-0"
-          >
-            Googleでログイン
-          </button>
+        <div className="bg-[#1f1e27] border border-white/10 rounded-xl px-4 py-2.5 text-xs text-zinc-300">
+          ログインなしでも、獲得した記録は自動で全体ランキングに参加・反映されます（端末変更時はマイページの「引き継ぎコード」をご利用ください）。
         </div>
       )}
 
