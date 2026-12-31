@@ -31,6 +31,7 @@ import {
   addGuestInventoryItem,
   applyGuestRefund,
   applyGuestWinReward,
+  claimGuestLoginBonus,
   clearGuestDataAfterTransfer,
   generateDefaultUserName,
   GuestState,
@@ -39,7 +40,9 @@ import {
   unlockGuestCharacter,
 } from '../lib/guestStore';
 import { cleanupExpiredHistory, createHistoryExpiresAt } from '../lib/historyCleanup';
+import { getTodayJstKey } from '../lib/loginBonus';
 import { playGetSfx, setBgmSuppressed } from '../lib/sound';
+import { applySiteThemeToDocument, getSiteTheme, SiteThemeId } from '../lib/siteThemes';
 import {
   ActiveTransferCode,
   deleteMigratedMemberData,
@@ -51,6 +54,7 @@ import { cleanupExpiredWinJudgments } from '../lib/winJudgmentCleanup';
 import {
   Booth,
   CharacterDefinition,
+  CoinHistory,
   GlobalSettings,
   InventoryItem,
   ItemDefinition,
@@ -69,14 +73,25 @@ export interface LastWinInfo {
   sessionId: string;
   rewardPoints?: number;
   awardedAt?: number;
+  isOtoshidama?: boolean;
 }
 
 export interface LastPlayedInfo {
   boothId: string;
   boothName: string;
+  prizeId?: string;
   prizeName: string;
   sessionId: string;
   rewardPoints: number;
+  isOtoshidama?: boolean;
+}
+
+export interface RewardNotification {
+  id: string;
+  kind: 'ticket' | 'refund' | 'lp_grant';
+  title: string;
+  subtitle?: string;
+  amountText: string;
 }
 
 const LAST_PLAYED_STORAGE_KEY = 'lucky_online_last_played_v1';
@@ -91,9 +106,11 @@ function loadLastPlayedInfo(): LastPlayedInfo | null {
     return {
       boothId: typeof parsed.boothId === 'string' ? parsed.boothId : '',
       boothName: typeof parsed.boothName === 'string' ? parsed.boothName : '',
+      prizeId: typeof parsed.prizeId === 'string' ? parsed.prizeId : undefined,
       prizeName: typeof parsed.prizeName === 'string' ? parsed.prizeName : '',
       sessionId: parsed.sessionId,
       rewardPoints: typeof parsed.rewardPoints === 'number' ? parsed.rewardPoints : 0,
+      isOtoshidama: Boolean(parsed.isOtoshidama),
     };
   } catch {
     return null;
@@ -140,6 +157,9 @@ interface AppContextValue {
   pokedex: PokedexEntry[];
   notices: Notice[];
   settings: GlobalSettings | null;
+  activeSiteTheme: SiteThemeId;
+  previewSiteTheme: SiteThemeId | null;
+  setPreviewSiteTheme: (theme: SiteThemeId | null) => void;
   registrationClosed: boolean;
   route: RouteId;
   selectedBoothId: string | null;
@@ -156,6 +176,12 @@ interface AppContextValue {
   toasts: ToastMessage[];
   showToast: (text: string, type?: 'info' | 'success' | 'error') => void;
   dismissToast: (id: string) => void;
+  rewardNotifications: RewardNotification[];
+  dismissRewardNotification: () => void;
+  loginBonusClaimedToday: boolean;
+  loginBonusModalOpen: boolean;
+  setLoginBonusModalOpen: (open: boolean) => void;
+  claimLoginBonus: (amount: number) => Promise<boolean>;
 }
 
 const AppContext = createContext<AppContextValue | null>(null);
@@ -196,6 +222,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [pokedex, setPokedex] = useState<PokedexEntry[]>([]);
   const [notices, setNotices] = useState<Notice[]>([]);
   const [settings, setSettings] = useState<GlobalSettings | null>(null);
+  const [previewSiteTheme, setPreviewSiteTheme] = useState<SiteThemeId | null>(null);
+  const activeSiteTheme: SiteThemeId = getSiteTheme(previewSiteTheme || settings?.siteTheme).id;
+
+  useEffect(() => {
+    applySiteThemeToDocument(activeSiteTheme);
+  }, [activeSiteTheme]);
 
   const [route, setRoute] = useState<RouteId>(() => {
     const hash = window.location.hash.replace(/^#\/?/, '').split('?')[0];
@@ -223,12 +255,49 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     return params.get('prize');
   });
   const [lastWinInfo, setLastWinInfo] = useState<LastWinInfo | null>(null);
+  const [rewardNotifications, setRewardNotifications] = useState<RewardNotification[]>([]);
+  const [loginBonusModalOpen, setLoginBonusModalOpen] = useState(false);
   const lastPlayedRef = useRef<LastPlayedInfo | null>(loadLastPlayedInfo());
   const prevWinsStateRef = useRef<{ uid: string; totalWins: number; totalWonPoints: number } | null>(null);
+  const lastWinAtRef = useRef<number>(0);
+  const prizesRef = useRef<Prize[]>([]);
+  const invInitializedRef = useRef<string | null>(null);
+  const prevInvMapRef = useRef<Map<string, number>>(new Map());
+  const coinTxInitializedRef = useRef<string | null>(null);
+  const seenCoinTxRef = useRef<Set<string>>(new Set());
+  const autoOpenedBonusRef = useRef(false);
   const routeRef = useRef<RouteId>(route);
   const playLockedRef = useRef(false);
   const selectedBoothIdRef = useRef<string | null>(selectedBoothId);
   const selectedPrizeIdRef = useRef<string | null>(selectedPrizeId);
+
+  const pushRewardNotification = useCallback((note: Omit<RewardNotification, 'id'>) => {
+    const id = `${Date.now()}_${Math.random().toString(16).slice(2, 6)}`;
+    setRewardNotifications((prev) => [...prev, { ...note, id }]);
+    playGetSfx();
+  }, []);
+
+  const dismissRewardNotification = useCallback(() => {
+    setRewardNotifications((prev) => prev.slice(1));
+  }, []);
+
+  const resolveIsOtoshidama = useCallback(
+    (prizeId?: string | null, prizeName?: string | null, fallback?: boolean): boolean => {
+      if (fallback) return true;
+      const list = prizesRef.current;
+      if (prizeId) {
+        const hit = list.find((p) => p.id === prizeId);
+        if (hit?.isOtoshidama) return true;
+      }
+      if (prizeName) {
+        const normalized = prizeName.trim().toLowerCase();
+        const hit = list.find((p) => p.title.trim().toLowerCase() === normalized);
+        if (hit?.isOtoshidama) return true;
+      }
+      return false;
+    },
+    []
+  );
 
   const setPlayLocked = useCallback((locked: boolean) => {
     playLockedRef.current = locked;
@@ -450,12 +519,19 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           if (prev && prev.uid === uid && nextWins > prev.totalWins) {
             const played = lastPlayedRef.current;
             const deltaPts = Math.max(0, nextWonPoints - prev.totalWonPoints);
+            lastWinAtRef.current = Date.now();
+            const isOtoshi = resolveIsOtoshidama(
+              played?.prizeId,
+              played?.prizeName,
+              played?.isOtoshidama
+            );
             const winPayload: LastWinInfo = {
               boothName: played?.boothName || '',
               prizeName: played?.prizeName || '獲得した景品',
               sessionId: played?.sessionId || '',
               rewardPoints: deltaPts > 0 ? deltaPts : played?.rewardPoints || 0,
               awardedAt: Date.now(),
+              isOtoshidama: isOtoshi,
             };
             setLastWinInfo(winPayload);
             if (routeRef.current === 'camera') {
@@ -809,6 +885,21 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
               const matchedHistory = winSessionId
                 ? latest.playHistory.find((h) => h.sessionId === winSessionId)
                 : latest.playHistory[0];
+              const resolvedPrizeName =
+                (played && (!winSessionId || played.sessionId === winSessionId)
+                  ? played.prizeName
+                  : '') ||
+                matchedHistory?.prizeName ||
+                matchedHistory?.boothName ||
+                '獲得した景品';
+              lastWinAtRef.current = Date.now();
+              const isOtoshi = resolveIsOtoshidama(
+                json.awards.find((a) => a.prizeId)?.prizeId || played?.prizeId,
+                resolvedPrizeName,
+                played && (!winSessionId || played.sessionId === winSessionId)
+                  ? played.isOtoshidama
+                  : false
+              );
               setLastWinInfo({
                 boothName:
                   (played && (!winSessionId || played.sessionId === winSessionId)
@@ -816,15 +907,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
                     : '') ||
                   matchedHistory?.boothName ||
                   '',
-                prizeName:
-                  (played && (!winSessionId || played.sessionId === winSessionId)
-                    ? played.prizeName
-                    : '') ||
-                  matchedHistory?.boothName ||
-                  '獲得した景品',
+                prizeName: resolvedPrizeName,
                 sessionId: winSessionId || played?.sessionId || '',
                 rewardPoints: totalPts,
                 awardedAt: Date.now(),
+                isOtoshidama: isOtoshi,
               });
               if (routeRef.current === 'camera') {
                 playGetSfx();
@@ -840,6 +927,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             }
             if (totalRefund > 0) {
               showToast(`返金対応で ${totalRefund} LPが戻りました。`, 'info');
+              pushRewardNotification({
+                kind: 'refund',
+                title: '返金が行われました',
+                subtitle: '運営・配信者からの返金対応によりLPが残高に戻りました。',
+                amountText: `+${totalRefund.toLocaleString()} LP`,
+              });
             }
           }
         }
@@ -881,6 +974,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       q,
       (snap) => {
         const rows = snap.docs.map((d) => ({ ...(d.data() as Prize), id: d.id }));
+        prizesRef.current = rows;
         setPrizes(rows);
       },
       (err) => {
@@ -923,11 +1017,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     return unsub;
   }, []);
 
-  // Live listeners for signed-in user's inventory & pokedex
+  // Live listeners for signed-in user's inventory, pokedex, and admin grants/refunds
   useEffect(() => {
     if (!authReady || !firebaseUser) {
       setInventory([]);
       setPokedex([]);
+      invInitializedRef.current = null;
+      prevInvMapRef.current = new Map();
+      coinTxInitializedRef.current = null;
+      seenCoinTxRef.current = new Set();
       return;
     }
     const uid = firebaseUser.uid;
@@ -938,10 +1036,84 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           .map((d) => ({ ...(d.data() as InventoryItem), itemId: d.id }))
           .filter((x) => (x.quantity || 0) > 0);
         rows.sort((a, b) => (b.updatedAt?.toMillis?.() || 0) - (a.updatedAt?.toMillis?.() || 0));
+
+        const nextMap = new Map<string, number>();
+        rows.forEach((it) => nextMap.set(it.itemId, it.quantity || 0));
+
+        if (invInitializedRef.current === uid) {
+          const isFreshWin =
+            routeRef.current === 'win' || Date.now() - lastWinAtRef.current < 4000;
+          if (!isFreshWin) {
+            for (const it of rows) {
+              const prevQty = prevInvMapRef.current.get(it.itemId) || 0;
+              const delta = (it.quantity || 0) - prevQty;
+              if (delta > 0) {
+                pushRewardNotification({
+                  kind: 'ticket',
+                  title: 'チケット・アイテムが付与されました！',
+                  subtitle: '運営からプレゼントが届きました。マイページの持ち物から確認できます。',
+                  amountText: `${it.name} ×${delta}`,
+                });
+              }
+            }
+          }
+        } else {
+          invInitializedRef.current = uid;
+        }
+        prevInvMapRef.current = nextMap;
         setInventory(rows);
       },
       (err) => {
         console.warn('Inventory listener error:', err.message);
+      }
+    );
+    const unsubCoinTx = onSnapshot(
+      query(collection(db, 'coinHistory'), where('uid', '==', uid), limit(30)),
+      (snap) => {
+        if (coinTxInitializedRef.current !== uid) {
+          const seen = new Set<string>();
+          snap.docs.forEach((d) => seen.add(d.id));
+          seenCoinTxRef.current = seen;
+          coinTxInitializedRef.current = uid;
+          return;
+        }
+        for (const change of snap.docChanges()) {
+          if (change.type !== 'added') continue;
+          const id = change.doc.id;
+          if (seenCoinTxRef.current.has(id)) continue;
+          seenCoinTxRef.current.add(id);
+          const tx = change.doc.data() as CoinHistory;
+          const amount = Math.round(Number(tx.amount) || 0);
+          if (tx.type === 'refund' && amount > 0) {
+            pushRewardNotification({
+              kind: 'refund',
+              title: '返金が行われました',
+              subtitle: tx.reason || '運営・配信者からの返金対応によりLPが戻りました。',
+              amountText: `+${amount.toLocaleString()} LP`,
+            });
+          } else if (
+            tx.createdByUid &&
+            tx.createdByUid !== uid &&
+            (tx.type === 'grant' || tx.type === 'adjust') &&
+            amount !== 0
+          ) {
+            // Skip win reward notification popup if already transitioning to WinView
+            const isWinGrant =
+              tx.reason?.includes('獲得') &&
+              (routeRef.current === 'win' || Date.now() - lastWinAtRef.current < 4000);
+            if (!isWinGrant) {
+              pushRewardNotification({
+                kind: 'lp_grant',
+                title: amount > 0 ? 'LPが付与されました！' : 'LP残高が調整されました',
+                subtitle: tx.reason || '管理者により残高が更新されました。',
+                amountText: `${amount > 0 ? '+' : ''}${amount.toLocaleString()} LP`,
+              });
+            }
+          }
+        }
+      },
+      (err) => {
+        console.warn('Coin history listener error:', err.message);
       }
     );
     const unsubDex = onSnapshot(
@@ -956,9 +1128,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     );
     return () => {
       unsubInv();
+      unsubCoinTx();
       unsubDex();
     };
-  }, [authReady, firebaseUser?.uid]);
+  }, [authReady, firebaseUser?.uid, pushRewardNotification]);
 
   // Live listener for published notices (admin sees drafts too)
   useEffect(() => {
@@ -1059,6 +1232,77 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
   }, [navigate, showToast]);
 
+  const todayJstKey = getTodayJstKey();
+  const loginBonusClaimedToday = firebaseUser
+    ? profile
+      ? profile.lastLoginBonusDate === todayJstKey
+      : true
+    : guestState.lastLoginBonusDate === todayJstKey;
+
+  useEffect(() => {
+    if (!authReady || autoOpenedBonusRef.current) return;
+    if (firebaseUser && !profile) return;
+    if (route === 'play' || route === 'camera') return;
+    if (!loginBonusClaimedToday) {
+      autoOpenedBonusRef.current = true;
+      setLoginBonusModalOpen(true);
+    }
+  }, [authReady, firebaseUser, profile, loginBonusClaimedToday, route]);
+
+  const claimLoginBonus = useCallback(
+    async (rawAmount: number): Promise<boolean> => {
+      const amount = Math.max(1, Math.min(500, Math.round(rawAmount)));
+      const dateKey = getTodayJstKey();
+      if (firebaseUser && profile) {
+        const uid = firebaseUser.uid;
+        try {
+          let granted = false;
+          await runTransaction(db, async (trx) => {
+            const userRef = doc(db, 'users', uid);
+            const snap = await trx.get(userRef);
+            if (!snap.exists()) return;
+            const u = snap.data() as UserProfile;
+            if (u.lastLoginBonusDate === dateKey) {
+              granted = true;
+              return;
+            }
+            const nextFree = (u.freeCoins || 0) + amount;
+            const nextPaid = u.paidCoins || 0;
+            const nextCoins = nextFree + nextPaid;
+            trx.update(userRef, {
+              freeCoins: nextFree,
+              coins: nextCoins,
+              lastLoginBonusDate: dateKey,
+              updatedAt: serverTimestamp(),
+            });
+            const txId = `lgn_${dateKey.replace(/-/g, '')}_${Math.random().toString(16).slice(2, 8)}`;
+            trx.set(doc(db, 'coinHistory', txId), {
+              id: txId,
+              uid,
+              type: 'grant',
+              amount,
+              balanceAfter: nextCoins,
+              reason: `ログインボーナス (${dateKey})`,
+              orderCode: generateOrderCode('LGN'),
+              createdByUid: uid,
+              createdAt: serverTimestamp(),
+              expiresAt: createHistoryExpiresAt(),
+            });
+            granted = true;
+          });
+          return granted;
+        } catch (err) {
+          console.warn('Login bonus claim failed:', err);
+          return false;
+        }
+      }
+      const next = claimGuestLoginBonus(amount, dateKey);
+      setGuestState(next);
+      return next.lastLoginBonusDate === dateKey;
+    },
+    [firebaseUser, profile]
+  );
+
   return (
     <AppContext.Provider
       value={{
@@ -1085,6 +1329,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         pokedex,
         notices,
         settings,
+        activeSiteTheme,
+        previewSiteTheme,
+        setPreviewSiteTheme,
         registrationClosed,
         route,
         selectedBoothId,
@@ -1101,6 +1348,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         toasts,
         showToast,
         dismissToast,
+        rewardNotifications,
+        dismissRewardNotification,
+        loginBonusClaimedToday,
+        loginBonusModalOpen,
+        setLoginBonusModalOpen,
+        claimLoginBonus,
       }}
     >
       {children}

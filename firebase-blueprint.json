@@ -41,6 +41,7 @@
         "totalWonPoints": { "type": "number" },
         "lastRefundedPlayId": { "type": "string", "maxLength": 128 },
         "usedInventoryId": { "type": "string", "maxLength": 128 },
+        "lastLoginBonusDate": { "type": "string", "maxLength": 16 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -147,6 +148,7 @@
         "rewardCharacterId": { "type": "string", "maxLength": 64 },
         "isNew": { "type": "boolean" },
         "isFeatured": { "type": "boolean" },
+        "isOtoshidama": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -274,6 +276,12 @@
         "defaultTurnTimeSec": { "type": "number" },
         "defaultMaxMoveMs": { "type": "number" },
         "winRewardPoints": { "type": "number" },
+        "siteTheme": {
+          "type": "string",
+          "enum": ["default", "new_year", "setsubun", "valentine", "hinamatsuri", "white_day", "sakura", "golden_week", "rainy_season", "tanabata", "summer", "matsuri", "autumn", "moon_viewing", "halloween", "winter", "christmas", "cyber_neon", "sakura_gold", "anniversary", "strawberry", "space", "retro_arcade", "sunset"]
+        },
+        "themeBannerTitle": { "type": "string", "maxLength": 100 },
+        "themeBannerSubtitle": { "type": "string", "maxLength": 300 },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["maintenanceMode", "defaultTurnTimeSec", "defaultMaxMoveMs", "updatedAt"]

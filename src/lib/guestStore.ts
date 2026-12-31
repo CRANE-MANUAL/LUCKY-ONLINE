@@ -68,6 +68,7 @@ export interface GuestState {
   totalWins: number;
   initialBonusGranted?: boolean;
   transferredOut?: boolean;
+  lastLoginBonusDate?: string;
   assistCounts?: Record<string, number>;
   inventory?: GuestInventoryItem[];
   pokedex?: GuestPokedexEntry[];
@@ -200,6 +201,9 @@ export function loadGuestState(): GuestState {
         typeof parsed.totalWins === 'number' && parsed.totalWins >= 0 ? parsed.totalWins : 0,
       initialBonusGranted,
       ...(parsed.transferredOut ? { transferredOut: true } : {}),
+      ...(typeof parsed.lastLoginBonusDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(parsed.lastLoginBonusDate)
+        ? { lastLoginBonusDate: parsed.lastLoginBonusDate }
+        : {}),
       assistCounts:
         parsed.assistCounts && typeof parsed.assistCounts === 'object'
           ? Object.fromEntries(
@@ -704,6 +708,9 @@ export function restoreGuestStateFromTransfer(raw: unknown): GuestState | null {
         : 0,
     initialBonusGranted: true,
     transferredOut: false,
+    ...(typeof parsed.lastLoginBonusDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(parsed.lastLoginBonusDate)
+      ? { lastLoginBonusDate: parsed.lastLoginBonusDate }
+      : {}),
     assistCounts:
       parsed.assistCounts && typeof parsed.assistCounts === 'object'
         ? Object.fromEntries(
@@ -741,3 +748,33 @@ export function restoreGuestStateFromTransfer(raw: unknown): GuestState | null {
   };
   return saveGuestState(next);
 }
+
+export function claimGuestLoginBonus(amount: number, dateKey: string): GuestState {
+  const current = loadGuestState();
+  if (current.lastLoginBonusDate === dateKey) {
+    return current;
+  }
+  const reward = Math.max(1, Math.min(500, Math.round(amount)));
+  const now = Date.now();
+  const nextFree = current.freeCoins + reward;
+  const balanceAfter = nextFree + current.paidCoins;
+  return saveGuestState({
+    ...current,
+    freeCoins: nextFree,
+    coins: balanceAfter,
+    lastLoginBonusDate: dateKey,
+    coinHistory: [
+      {
+        id: `g_bonus_${now}_${Math.random().toString(16).slice(2, 6)}`,
+        type: 'grant',
+        amount: reward,
+        balanceAfter,
+        reason: `ログインボーナス (${dateKey})`,
+        orderCode: `LGN-${dateKey.replace(/-/g, '')}`,
+        createdAtMs: now,
+      },
+      ...current.coinHistory,
+    ],
+  });
+}
+

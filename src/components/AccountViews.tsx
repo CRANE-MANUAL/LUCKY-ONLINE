@@ -131,6 +131,8 @@ export function MyPageView() {
     isAdmin,
     isBroadcaster,
     registrationClosed,
+    loginBonusClaimedToday,
+    setLoginBonusModalOpen,
     loginWithGoogle,
     navigate,
     logout,
@@ -405,6 +407,29 @@ export function MyPageView() {
           </div>
         )}
       </div>
+
+      {!loginBonusClaimedToday && (
+        <button
+          type="button"
+          onClick={() => setLoginBonusModalOpen(true)}
+          className="w-full rounded-2xl border border-amber-400/50 bg-gradient-to-r from-amber-500/20 via-rose-500/20 to-amber-500/20 hover:brightness-110 px-4 py-3.5 flex items-center justify-between gap-3 text-left transition-all"
+        >
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-10 h-10 rounded-xl bg-amber-400/20 border border-amber-300/60 flex items-center justify-center shrink-0 text-amber-300">
+              <Gift className="w-5 h-5" />
+            </div>
+            <div className="min-w-0">
+              <p className="text-sm font-black text-amber-200 truncate">
+                本日のログインボーナス（ガラガラ）
+              </p>
+              <p className="text-[11px] text-amber-100/80 truncate">
+                ランダムで 1〜500 LP が当たる！
+              </p>
+            </div>
+          </div>
+          <ChevronRight className="w-5 h-5 text-amber-300 shrink-0" />
+        </button>
+      )}
 
       <PWAInstallButton
         onInstalled={() => showToast('LUCKY ONLINEをホーム画面に追加しました。', 'success')}

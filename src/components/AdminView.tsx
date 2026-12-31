@@ -12,6 +12,7 @@ import {
   MessageSquareWarning,
   OctagonAlert,
   Package,
+  Palette,
   Pencil,
   Play,
   Plus,
@@ -66,8 +67,9 @@ import { getAssistKey } from '../lib/assistKey';
 import { formatRewardRange, getPrizeRewardRange } from '../lib/rewardPoints';
 import { AssistMode, Booth, BoothStatus, NoticeCategory, Prize, PrizeType, SupportRequest, SupportRequestStatus, UserProfile } from '../types';
 import { AdminCharactersTab, AdminItemsTab } from './AdminCatalogTabs';
+import { AdminDesignTab } from './AdminDesignTab';
 
-type AdminTab = 'booths' | 'prizes' | 'items' | 'characters' | 'users' | 'support' | 'notices' | 'relay' | 'settings';
+type AdminTab = 'booths' | 'prizes' | 'items' | 'characters' | 'users' | 'support' | 'notices' | 'relay' | 'design' | 'settings';
 
 export function AdminView() {
   const {
@@ -123,6 +125,7 @@ export function AdminView() {
   const [pType, setPType] = useState<PrizeType>('physical');
   const [pRewardItemId, setPRewardItemId] = useState('');
   const [pRewardCharacterId, setPRewardCharacterId] = useState('');
+  const [pIsOtoshidama, setPIsOtoshidama] = useState(false);
   const [pDesc, setPDesc] = useState('');
 
   // Prize edit modal
@@ -137,6 +140,7 @@ export function AdminView() {
   const [editPrizeRewardItemId, setEditPrizeRewardItemId] = useState('');
   const [editPrizeRewardCharId, setEditPrizeRewardCharId] = useState('');
   const [editPrizeImageUrl, setEditPrizeImageUrl] = useState('');
+  const [editPrizeIsOtoshidama, setEditPrizeIsOtoshidama] = useState(false);
 
   // Notice creation form
   const [nTitle, setNTitle] = useState('');
@@ -490,6 +494,7 @@ export function AdminView() {
         rewardCharacterId: pType === 'character' ? pRewardCharacterId || null : null,
         isNew: true,
         isFeatured: false,
+        isOtoshidama: pIsOtoshidama,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
@@ -503,6 +508,7 @@ export function AdminView() {
       setPType('physical');
       setPRewardItemId('');
       setPRewardCharacterId('');
+      setPIsOtoshidama(false);
       setPDesc('');
       showToast('景品を登録しました。', 'success');
     } catch (err) {
@@ -522,6 +528,7 @@ export function AdminView() {
     setEditPrizeRewardItemId(p.rewardItemId || '');
     setEditPrizeRewardCharId(p.rewardCharacterId || '');
     setEditPrizeImageUrl(p.imageUrl || '');
+    setEditPrizeIsOtoshidama(Boolean(p.isOtoshidama));
   };
 
   const handleSaveEditPrize = async (e: React.FormEvent) => {
@@ -563,6 +570,7 @@ export function AdminView() {
         prizeType: editPrizeType,
         rewardItemId: editPrizeType === 'item' ? editPrizeRewardItemId || null : null,
         rewardCharacterId: editPrizeType === 'character' ? editPrizeRewardCharId || null : null,
+        isOtoshidama: editPrizeIsOtoshidama,
         updatedAt: serverTimestamp(),
       });
       setEditPrize(null);
@@ -681,6 +689,9 @@ export function AdminView() {
         defaultTurnTimeSec: Math.min(Math.max(15, Math.round(sDefaultTurn)), 180),
         defaultMaxMoveMs: Math.min(Math.max(500, Math.round(sDefaultMaxMove)), 15000),
         winRewardPoints: Math.min(Math.max(0, Math.round(sWinRewardPoints)), 100000),
+        siteTheme: settings?.siteTheme || 'default',
+        themeBannerTitle: settings?.themeBannerTitle || '',
+        themeBannerSubtitle: settings?.themeBannerSubtitle || '',
         updatedAt: serverTimestamp(),
       });
       showToast('全体設定を保存しました。', 'success');
@@ -864,6 +875,7 @@ export function AdminView() {
     { id: 'support', label: openSupportCount > 0 ? `サポート(${openSupportCount})` : 'サポート依頼', icon: MessageSquareWarning },
     { id: 'notices', label: 'お知らせ', icon: Megaphone },
     { id: 'relay', label: 'リレーテスト', icon: Zap },
+    { id: 'design', label: 'デザイン', icon: Palette },
     { id: 'settings', label: '全体設定', icon: Settings },
   ];
 
@@ -1359,6 +1371,20 @@ export function AdminView() {
               <span className="text-zinc-300">説明</span>
               <textarea value={pDesc} onChange={(e) => setPDesc(e.target.value)} rows={2} className="w-full p-2.5 rounded-xl bg-[#18181f] border border-white/10 text-white" />
             </label>
+            <label className="flex items-start gap-2.5 rounded-xl bg-red-950/30 border border-amber-400/30 px-3 py-2.5 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={pIsOtoshidama}
+                onChange={(e) => setPIsOtoshidama(e.target.checked)}
+                className="w-4 h-4 mt-0.5 rounded accent-red-500 shrink-0"
+              />
+              <span className="text-[11px] text-amber-100 leading-snug">
+                <strong className="text-amber-300">お年玉タグを付ける</strong>
+                <span className="block text-zinc-300/90 mt-0.5">
+                  獲得時に赤いポチ袋を開封するお年玉演出が表示されます。
+                </span>
+              </span>
+            </label>
             <button type="submit" className="w-full min-h-[44px] rounded-xl bg-violet-600 hover:bg-violet-500 text-white font-semibold">
               景品を登録
             </button>
@@ -1375,7 +1401,14 @@ export function AdminView() {
                 return (
                   <div key={p.id} className="bg-[#23232b] border border-white/10 rounded-xl p-4 flex items-center justify-between gap-3 text-xs">
                     <div className="space-y-1 min-w-0">
-                      <p className="text-sm font-bold text-white truncate">{p.title}</p>
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <p className="text-sm font-bold text-white truncate">{p.title}</p>
+                        {p.isOtoshidama && (
+                          <span className="px-1.5 py-0.5 rounded bg-red-700 border border-amber-300/80 text-[10px] font-black text-amber-100 leading-none shrink-0">
+                            お年玉
+                          </span>
+                        )}
+                      </div>
                       <p className="text-zinc-400 tabular-nums">
                         {p.category} · 在庫 {p.stock} {p.sizeText ? `· ${p.sizeText}` : ''}
                       </p>
@@ -1984,6 +2017,11 @@ export function AdminView() {
         </div>
       )}
 
+      {/* Seasonal Site Design Tab */}
+      {tab === 'design' && (
+        <AdminDesignTab settings={settings} showToast={showToast} />
+      )}
+
       {/* Global Settings Tab */}
       {tab === 'settings' && (
         <form onSubmit={handleSaveSettings} className="max-w-xl bg-[#23232b] border border-white/10 rounded-2xl p-5 space-y-4 text-xs">
@@ -2298,6 +2336,20 @@ export function AdminView() {
                 </span>
               </label>
             )}
+            <label className="flex items-start gap-2.5 rounded-xl bg-red-950/30 border border-amber-400/30 px-3 py-2.5 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={editPrizeIsOtoshidama}
+                onChange={(e) => setEditPrizeIsOtoshidama(e.target.checked)}
+                className="w-4 h-4 mt-0.5 rounded accent-red-500 shrink-0"
+              />
+              <span className="text-[11px] text-amber-100 leading-snug">
+                <strong className="text-amber-300">お年玉タグを付ける</strong>
+                <span className="block text-zinc-300/90 mt-0.5">
+                  獲得時に赤いポチ袋を開封するお年玉演出が表示されます。
+                </span>
+              </span>
+            </label>
             <p className="text-[11px] text-zinc-400">
               料金・獲得時LPを空欄にすると、それぞれブース標準・全体設定が適用されます。
             </p>

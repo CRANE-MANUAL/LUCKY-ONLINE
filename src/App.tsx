@@ -16,10 +16,13 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 import { HomeAndBoothsView } from './components/HomeAndBoothsView';
 import { ItemsView } from './components/ItemsView';
 import { PrivacyView, TermsView } from './components/LegalViews';
+import { LoginBonusModal } from './components/LoginBonusModal';
 import { Logo } from './components/Logo';
 import { PlayView } from './components/PlayView';
 import { PokedexView } from './components/PokedexView';
 import { RankingView } from './components/RankingView';
+import { RewardNoticeModal } from './components/RewardNoticeModal';
+import { SeasonalBackdrop } from './components/SeasonalBackdrop';
 import { WinView } from './components/WinView';
 import { AppProvider, useApp } from './context/AppContext';
 import { installAudioUnlockListeners, useSoundPreferences } from './lib/sound';
@@ -57,7 +60,7 @@ function ToastStack() {
 }
 
 function AppShell() {
-  const { route, navigate, firebaseUser, profile, isAdmin, authReady } = useApp();
+  const { route, navigate, firebaseUser, profile, isAdmin, authReady, activeSiteTheme } = useApp();
   const { prefs: soundPrefs, toggleAllSound } = useSoundPreferences();
   const isSoundEnabled = soundPrefs.bgmEnabled || soundPrefs.sfxEnabled;
 
@@ -83,6 +86,7 @@ function AppShell() {
         <PlayView />
         <AdMaxBanner slotKey="play" />
         <ToastStack />
+        <RewardNoticeModal />
       </div>
     );
   }
@@ -106,7 +110,8 @@ function AppShell() {
   ];
 
   return (
-    <div className="min-h-screen bg-[#18181c] text-[#f2f1f6] flex flex-col">
+    <div className="min-h-screen bg-[#18181c] text-[#f2f1f6] flex flex-col relative">
+      <SeasonalBackdrop themeId={activeSiteTheme} />
       {/* Top Bar Contract: 1-line brand | 4-5 concise links | 1 primary action */}
       <header className="sticky top-0 z-30 h-14 bg-[#1c1b22]/95 backdrop-blur-md border-b border-white/10">
         <div className="max-w-7xl mx-auto h-full px-4 flex items-center justify-between gap-6">
@@ -170,7 +175,7 @@ function AppShell() {
         </div>
       </header>
 
-      <main className="flex-1 w-full max-w-7xl mx-auto px-4 pt-5 pb-8 md:pb-12">
+      <main className="relative z-10 flex-1 w-full max-w-7xl mx-auto px-4 pt-5 pb-8 md:pb-12">
         {(route === 'home' || route === 'booths') && <HomeAndBoothsView mode={route} />}
         {route === 'mypage' && <MyPageView />}
         {route === 'items' && <ItemsView />}
@@ -187,7 +192,7 @@ function AppShell() {
         {route === 'login' && <LoginView />}
       </main>
 
-      <footer className="hidden md:block border-t border-white/10 py-6 text-center text-xs text-zinc-500 space-y-2">
+      <footer className="relative z-10 hidden md:block border-t border-white/10 py-6 text-center text-xs text-zinc-500 space-y-2">
         <div className="flex items-center justify-center gap-5">
           <button
             type="button"
@@ -218,6 +223,8 @@ function AppShell() {
 
       <BottomNav />
       <ToastStack />
+      <LoginBonusModal />
+      <RewardNoticeModal />
     </div>
   );
 }

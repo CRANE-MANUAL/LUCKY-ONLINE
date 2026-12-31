@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ChevronRight,
+  Gift,
   Lock,
   Package,
   Search,
@@ -13,6 +14,7 @@ import { buildOwnedCharacterIdSet, getPrizeCharacterUnlockInfo } from '../lib/ch
 import { isSafeHttpUrl } from '../lib/firebase';
 import { formatRewardRange, getPrizeRewardRange } from '../lib/rewardPoints';
 import { Booth, Prize } from '../types';
+import { SeasonalBanner } from './SeasonalBackdrop';
 
 interface PlayablePrizeItem {
   key: string;
@@ -34,6 +36,7 @@ interface PlayablePrizeItem {
   charOrderNumber?: number;
   charPrevName?: string;
   isRestocking?: boolean;
+  isOtoshidama?: boolean;
 }
 
 function isBoothOccupied(booth: Booth): boolean {
@@ -87,7 +90,13 @@ function PrizePlayCard({
           <Package className="w-8 h-8 text-violet-400/50" />
         )}
 
-        {typeof item.charOrderNumber === 'number' && item.charOrderNumber > 0 && (
+        {!locked && item.isOtoshidama && (
+          <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded bg-gradient-to-r from-red-700 to-red-600 border border-amber-300/80 text-[9px] sm:text-[10px] font-black text-amber-100 leading-none shadow">
+            お年玉
+          </span>
+        )}
+
+        {typeof item.charOrderNumber === 'number' && item.charOrderNumber > 0 && !item.isOtoshidama && (
           <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded bg-black/80 text-[9px] sm:text-[10px] font-mono font-bold text-amber-300 leading-none tabular-nums">
             No.{item.charOrderNumber}
           </span>
@@ -200,8 +209,11 @@ export function HomeAndBoothsView({ mode }: { mode: 'home' | 'booths' }) {
     pokedex,
     notices,
     settings,
+    activeSiteTheme,
     winRewardPoints,
     isAdmin,
+    loginBonusClaimedToday,
+    setLoginBonusModalOpen,
     navigate,
     showToast,
   } = useApp();
@@ -266,6 +278,7 @@ export function HomeAndBoothsView({ mode }: { mode: 'home' | 'booths' }) {
         hasEmptyBooth: !isBoothOccupied(booth),
         totalQueueCount: booth.queueCount || 0,
         isRestocking: Boolean(booth.restocking),
+        isOtoshidama: Boolean(prize.isOtoshidama),
         charLocked: unlockInfo?.locked ?? false,
         charOrderNumber: unlockInfo?.orderNumber || undefined,
         charPrevName: unlockInfo?.prevCharacter?.name || undefined,
@@ -381,6 +394,7 @@ export function HomeAndBoothsView({ mode }: { mode: 'home' | 'booths' }) {
         hasEmptyBooth,
         totalQueueCount,
         isRestocking: g.booths.length > 0 && g.booths.every((b) => Boolean(b.restocking)),
+        isOtoshidama: Boolean(matchedPrizeObj?.isOtoshidama),
         charLocked: unlockInfo?.locked ?? false,
         charOrderNumber: unlockInfo?.orderNumber || undefined,
         charPrevName: unlockInfo?.prevCharacter?.name || undefined,
@@ -425,6 +439,37 @@ export function HomeAndBoothsView({ mode }: { mode: 'home' | 'booths' }) {
             </p>
           </div>
         </div>
+      )}
+
+      {mode === 'home' && (
+        <SeasonalBanner
+          themeId={activeSiteTheme}
+          customTitle={settings?.themeBannerTitle}
+          customSubtitle={settings?.themeBannerSubtitle}
+        />
+      )}
+
+      {mode === 'home' && !loginBonusClaimedToday && (
+        <button
+          type="button"
+          onClick={() => setLoginBonusModalOpen(true)}
+          className="w-full rounded-2xl border border-amber-400/50 bg-gradient-to-r from-amber-500/20 via-rose-500/20 to-amber-500/20 hover:brightness-110 px-4 py-3 flex items-center justify-between gap-3 text-left transition-all"
+        >
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-10 h-10 rounded-xl bg-amber-400/20 border border-amber-300/60 flex items-center justify-center shrink-0 text-amber-300">
+              <Gift className="w-5 h-5" />
+            </div>
+            <div className="min-w-0">
+              <p className="text-xs sm:text-sm font-black text-amber-200 truncate">
+                本日のログインボーナス！ガラガラを回す
+              </p>
+              <p className="text-[11px] text-amber-100/80 truncate">
+                毎日1回・ランダムで 1〜500 LP が当たる！
+              </p>
+            </div>
+          </div>
+          <ChevronRight className="w-5 h-5 text-amber-300 shrink-0" />
+        </button>
       )}
 
       {/* Search & Category Tabs */}

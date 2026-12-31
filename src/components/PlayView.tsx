@@ -1527,9 +1527,11 @@ export function PlayView() {
         setLastPlayedInfo({
           boothId: booth.id,
           boothName: booth.name,
+          prizeId: effectivePrizeId,
           prizeName: effectivePrizeName,
           sessionId,
           rewardPoints: effectiveWinRewardPoints,
+          isOtoshidama: Boolean(selectedPrize?.isOtoshidama),
         });
         setTimeLeftSec(effectiveTurnTimeSec);
         setStage('right');
@@ -1793,9 +1795,11 @@ export function PlayView() {
       setLastPlayedInfo({
         boothId: booth.id,
         boothName: booth.name,
+        prizeId: effectivePrizeId,
         prizeName: effectivePrizeName,
         sessionId,
         rewardPoints: effectiveWinRewardPoints,
+        isOtoshidama: Boolean(selectedPrize?.isOtoshidama),
       });
       setTimeLeftSec(effectiveTurnTimeSec);
       setStage('right');
@@ -2259,8 +2263,15 @@ export function PlayView() {
           {isActivelyPlaying ? 'プレイ中' : '戻る'}
         </button>
         <div className="text-center min-w-0 flex-1">
-          <p className="text-sm font-bold truncate">
-            {isCharacterPrizeLocked ? `???（No.${prizeUnlockInfo?.orderNumber} 未解放）` : effectivePrizeName || booth.name}
+          <p className="text-sm font-bold truncate inline-flex items-center justify-center gap-1.5 max-w-full">
+            {!isCharacterPrizeLocked && selectedPrize?.isOtoshidama && (
+              <span className="px-1.5 py-0.5 rounded bg-red-700 border border-amber-300/80 text-[9px] font-black text-amber-100 leading-none shrink-0">
+                お年玉
+              </span>
+            )}
+            <span className="truncate">
+              {isCharacterPrizeLocked ? `???（No.${prizeUnlockInfo?.orderNumber} 未解放）` : effectivePrizeName || booth.name}
+            </span>
           </p>
           <p className="text-[10px] font-mono text-zinc-400 truncate">
             {booth.code} · 獲得 +{formatRewardRange(effectiveWinRewardRange)} LP

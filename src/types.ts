@@ -45,6 +45,7 @@ export interface UserProfile {
   totalWonPoints?: number;
   lastRefundedPlayId?: string;
   usedInventoryId?: string;
+  lastLoginBonusDate?: string;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
 }
@@ -115,6 +116,7 @@ export interface Prize {
   rewardCharacterId?: string | null;
   isNew: boolean;
   isFeatured: boolean;
+  isOtoshidama?: boolean;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
 }
@@ -322,6 +324,9 @@ export interface GlobalSettings {
   defaultTurnTimeSec: number;
   defaultMaxMoveMs: number;
   winRewardPoints?: number;
+  siteTheme?: string;
+  themeBannerTitle?: string;
+  themeBannerSubtitle?: string;
   updatedAt?: Timestamp;
 }
 
