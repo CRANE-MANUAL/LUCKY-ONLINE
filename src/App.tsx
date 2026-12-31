@@ -18,6 +18,8 @@ import { ItemsView } from './components/ItemsView';
 import { PrivacyView, TermsView } from './components/LegalViews';
 import { LoginBonusModal } from './components/LoginBonusModal';
 import { Logo } from './components/Logo';
+import { NewYear2027Countdown } from './components/NewYear2027Countdown';
+import { NewYearFireworks } from './components/NewYearFireworks';
 import { PlayView } from './components/PlayView';
 import { PokedexView } from './components/PokedexView';
 import { RankingView } from './components/RankingView';
@@ -60,9 +62,10 @@ function ToastStack() {
 }
 
 function AppShell() {
-  const { route, navigate, firebaseUser, profile, isAdmin, authReady, activeSiteTheme } = useApp();
+  const { route, navigate, firebaseUser, profile, isAdmin, authReady, activeSiteTheme, settings } = useApp();
   const { prefs: soundPrefs, toggleAllSound } = useSoundPreferences();
   const isSoundEnabled = soundPrefs.bgmEnabled || soundPrefs.sfxEnabled;
+  const fireworksEnabled = settings?.newYearFireworksEnabled !== false;
 
   useEffect(() => {
     return installAudioUnlockListeners();
@@ -83,19 +86,23 @@ function AppShell() {
   if (route === 'play') {
     return (
       <div className="min-h-screen bg-[#141418] flex flex-col">
+        <NewYearFireworks enabled={fireworksEnabled} zClass="z-[1]" />
         <PlayView />
         <AdMaxBanner slotKey="play" />
         <ToastStack />
         <RewardNoticeModal />
+        <NewYear2027Countdown />
       </div>
     );
   }
   if (route === 'camera') {
     return (
       <div className="min-h-screen bg-[#141418] flex flex-col">
+        <NewYearFireworks enabled={fireworksEnabled} zClass="z-[1]" />
         <CameraPublisherView />
         <AdMaxBanner slotKey="camera" />
         <ToastStack />
+        <NewYear2027Countdown />
       </div>
     );
   }
@@ -112,6 +119,7 @@ function AppShell() {
   return (
     <div className="min-h-screen bg-[#18181c] text-[#f2f1f6] flex flex-col relative">
       <SeasonalBackdrop themeId={activeSiteTheme} />
+      <NewYearFireworks enabled={fireworksEnabled} zClass="z-[2]" />
       {/* Top Bar Contract: 1-line brand | 4-5 concise links | 1 primary action */}
       <header className="sticky top-0 z-30 h-14 bg-[#1c1b22]/95 backdrop-blur-md border-b border-white/10">
         <div className="max-w-7xl mx-auto h-full px-4 flex items-center justify-between gap-6">
@@ -225,6 +233,7 @@ function AppShell() {
       <ToastStack />
       <LoginBonusModal />
       <RewardNoticeModal />
+      <NewYear2027Countdown hasBottomNav />
     </div>
   );
 }

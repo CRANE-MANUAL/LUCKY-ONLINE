@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Check, Eye, MessageSquareText, Palette, RotateCcw, Save } from 'lucide-react';
+import { Check, Eye, MessageSquareText, Palette, Play, RotateCcw, Save, Sparkles, Square } from 'lucide-react';
 import { doc, serverTimestamp, setDoc, updateDoc } from 'firebase/firestore';
 import { useApp } from '../context/AppContext';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
@@ -12,6 +12,7 @@ import {
   SiteThemeId,
 } from '../lib/siteThemes';
 import { GlobalSettings } from '../types';
+import { triggerFireworksTest } from './NewYearFireworks';
 import { SeasonalBanner, SeasonalIllustration } from './SeasonalBackdrop';
 
 export function AdminDesignTab({
@@ -28,6 +29,9 @@ export function AdminDesignTab({
   const [bannerTitle, setBannerTitle] = useState(settings?.themeBannerTitle || '');
   const [bannerSubtitle, setBannerSubtitle] = useState(settings?.themeBannerSubtitle || '');
   const [savingMsg, setSavingMsg] = useState(false);
+  const [savingFireworks, setSavingFireworks] = useState(false);
+  const [testingFireworks, setTestingFireworks] = useState(false);
+  const fireworksEnabled = settings?.newYearFireworksEnabled !== false;
 
   const savedThemeId: SiteThemeId = getSiteTheme(settings?.siteTheme).id;
   const savedTheme = getSiteTheme(savedThemeId);
@@ -38,10 +42,11 @@ export function AdminDesignTab({
     setBannerSubtitle(settings?.themeBannerSubtitle || '');
   }, [settings?.themeBannerTitle, settings?.themeBannerSubtitle]);
 
-  // Clear preview if admin navigates away from the design tab without applying
+  // Clear preview and stop local fireworks test if admin leaves the design tab
   useEffect(() => {
     return () => {
       setPreviewSiteTheme(null);
+      triggerFireworksTest(false);
     };
   }, [setPreviewSiteTheme]);
 
@@ -132,6 +137,36 @@ export function AdminDesignTab({
     }
   };
 
+  const handleToggleFireworks = async () => {
+    setSavingFireworks(true);
+    const nextEnabled = !fireworksEnabled;
+    try {
+      await writeGlobalSettings({ newYearFireworksEnabled: nextEnabled });
+      showToast(
+        nextEnabled
+          ? '2027年年越し花火をONにしました（0:00 JSTから全画面背景で打ち上がります）。'
+          : '2027年年越し花火をOFFにしました。',
+        nextEnabled ? 'success' : 'info'
+      );
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, 'settings/global');
+    } finally {
+      setSavingFireworks(false);
+    }
+  };
+
+  const handleToggleFireworksTest = () => {
+    const next = !testingFireworks;
+    setTestingFireworks(next);
+    triggerFireworksTest(next);
+    showToast(
+      next
+        ? '花火テスト再生を開始しました（25秒で自動停止）。'
+        : '花火テスト再生を停止しました。',
+      'info'
+    );
+  };
+
   const displayThemeId = previewTheme?.id || savedThemeId;
 
   return (
@@ -171,6 +206,58 @@ export function AdminDesignTab({
             通常デザインに戻す
           </button>
         )}
+      </div>
+
+      {/* 2027 New Year Background Fireworks Control */}
+      <div className="bg-[#23232b] border border-amber-400/30 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="flex items-start gap-3 min-w-0">
+          <div className="w-10 h-10 rounded-xl bg-amber-500/15 border border-amber-400/40 text-amber-300 flex items-center justify-center shrink-0">
+            <Sparkles className="w-5 h-5" />
+          </div>
+          <div className="min-w-0 space-y-0.5">
+            <div className="flex items-center gap-2 flex-wrap">
+              <p className="text-sm font-bold text-white">2027年 年越し花火（全画面背景）</p>
+              <span
+                className={`px-2 py-0.5 rounded text-[10px] font-bold leading-none ${
+                  fireworksEnabled
+                    ? 'bg-emerald-600/25 text-emerald-300 border border-emerald-500/40'
+                    : 'bg-zinc-700/60 text-zinc-300 border border-white/10'
+                }`}
+              >
+                {fireworksEnabled ? 'ON（0:00 JST自動開始）' : 'OFF'}
+              </span>
+            </div>
+            <p className="text-[11px] text-zinc-400 leading-relaxed">
+              2027年1月1日0:00（日本時間）になった瞬間、全ユーザーの背景で花火が打ち上がります。
+            </p>
+          </div>
+        </div>
+        <div className="flex items-center gap-2 shrink-0 flex-wrap">
+          <button
+            type="button"
+            onClick={handleToggleFireworksTest}
+            className={`min-h-[38px] px-3.5 rounded-xl font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors ${
+              testingFireworks
+                ? 'bg-rose-600 hover:bg-rose-500 text-white'
+                : 'bg-[#2f2f3b] hover:bg-[#3a3a48] text-amber-200 border border-amber-400/30'
+            }`}
+          >
+            {testingFireworks ? <Square className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+            {testingFireworks ? 'テスト停止' : '花火テスト'}
+          </button>
+          <button
+            type="button"
+            disabled={savingFireworks}
+            onClick={handleToggleFireworks}
+            className={`min-h-[38px] px-3.5 rounded-xl font-bold inline-flex items-center justify-center gap-1.5 whitespace-nowrap disabled:opacity-50 transition-colors ${
+              fireworksEnabled
+                ? 'bg-zinc-700 hover:bg-zinc-600 text-white'
+                : 'bg-emerald-600 hover:bg-emerald-500 text-white'
+            }`}
+          >
+            {savingFireworks ? '更新中...' : fireworksEnabled ? '花火をOFFにする' : '花火をONにする'}
+          </button>
+        </div>
       </div>
 
       {/* Live Preview Action Bar */}

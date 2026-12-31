@@ -41,6 +41,11 @@ import {
 } from '../lib/guestStore';
 import { cleanupExpiredHistory, createHistoryExpiresAt } from '../lib/historyCleanup';
 import { getTodayJstKey } from '../lib/loginBonus';
+import {
+  checkIsMyFirstWinner2027,
+  FIRST_WINNER_2027_START_MS,
+  hasSeenFirstWinner2027,
+} from '../lib/firstWinner2027';
 import { playGetSfx, setBgmSuppressed } from '../lib/sound';
 import { applySiteThemeToDocument, getSiteTheme, SiteThemeId } from '../lib/siteThemes';
 import {
@@ -74,6 +79,9 @@ export interface LastWinInfo {
   rewardPoints?: number;
   awardedAt?: number;
   isOtoshidama?: boolean;
+  isFirstWinner2027?: boolean;
+  winVideoUrl?: string;
+  isTestPreview?: boolean;
 }
 
 export interface LastPlayedInfo {
@@ -84,6 +92,7 @@ export interface LastPlayedInfo {
   sessionId: string;
   rewardPoints: number;
   isOtoshidama?: boolean;
+  winVideoUrl?: string;
 }
 
 export interface RewardNotification {
@@ -111,6 +120,7 @@ function loadLastPlayedInfo(): LastPlayedInfo | null {
       sessionId: parsed.sessionId,
       rewardPoints: typeof parsed.rewardPoints === 'number' ? parsed.rewardPoints : 0,
       isOtoshidama: Boolean(parsed.isOtoshidama),
+      winVideoUrl: typeof parsed.winVideoUrl === 'string' ? parsed.winVideoUrl : undefined,
     };
   } catch {
     return null;
@@ -295,6 +305,23 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         if (hit?.isOtoshidama) return true;
       }
       return false;
+    },
+    []
+  );
+
+  const resolveWinVideoUrl = useCallback(
+    (prizeId?: string | null, prizeName?: string | null, fallback?: string): string => {
+      const list = prizesRef.current;
+      if (prizeId) {
+        const hit = list.find((p) => p.id === prizeId);
+        if (hit?.winVideoUrl && hit.winVideoUrl.trim()) return hit.winVideoUrl.trim();
+      }
+      if (prizeName) {
+        const normalized = prizeName.trim().toLowerCase();
+        const hit = list.find((p) => p.title.trim().toLowerCase() === normalized);
+        if (hit?.winVideoUrl && hit.winVideoUrl.trim()) return hit.winVideoUrl.trim();
+      }
+      return typeof fallback === 'string' ? fallback.trim() : '';
     },
     []
   );
@@ -525,6 +552,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
               played?.prizeName,
               played?.isOtoshidama
             );
+            const winVideoUrl = resolveWinVideoUrl(
+              played?.prizeId,
+              played?.prizeName,
+              played?.winVideoUrl
+            );
             const winPayload: LastWinInfo = {
               boothName: played?.boothName || '',
               prizeName: played?.prizeName || '獲得した景品',
@@ -532,13 +564,25 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
               rewardPoints: deltaPts > 0 ? deltaPts : played?.rewardPoints || 0,
               awardedAt: Date.now(),
               isOtoshidama: isOtoshi,
+              isFirstWinner2027: false,
+              ...(winVideoUrl ? { winVideoUrl } : {}),
             };
-            setLastWinInfo(winPayload);
-            if (routeRef.current === 'camera') {
-              playGetSfx();
-              showToast('景品を獲得しました！', 'success');
+            const finishWin = (isFirst2027: boolean) => {
+              setLastWinInfo({ ...winPayload, isFirstWinner2027: isFirst2027 });
+              if (routeRef.current === 'camera') {
+                playGetSfx();
+                showToast(
+                  isFirst2027 ? '2027年初獲得おめでとうございます！' : '景品を獲得しました！',
+                  'success'
+                );
+              } else {
+                navigate('win');
+              }
+            };
+            if (!hasSeenFirstWinner2027() && Date.now() >= FIRST_WINNER_2027_START_MS - 10_000) {
+              void checkIsMyFirstWinner2027(uid, played?.sessionId, false).then(finishWin);
             } else {
-              navigate('win');
+              finishWin(false);
             }
           }
 
@@ -795,6 +839,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             prizeId?: string;
             points?: number;
             refundCoins?: number;
+            isFirstWinner2027?: boolean;
             rewardItem?: {
               itemId: string;
               name: string;
@@ -900,6 +945,21 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
                   ? played.isOtoshidama
                   : false
               );
+              const serverClaimsFirst2027 = json.awards.some(
+                (a) => a.type !== 'refund' && a.type !== 'assist_reset' && a.isFirstWinner2027 === true
+              );
+              const verifiedFirst2027 =
+                serverClaimsFirst2027 && !hasSeenFirstWinner2027()
+                  ? await checkIsMyFirstWinner2027(latest.uid, winSessionId, true)
+                  : false;
+              if (cancelled) return;
+              const winVideoUrl = resolveWinVideoUrl(
+                json.awards.find((a) => a.prizeId)?.prizeId || played?.prizeId,
+                resolvedPrizeName,
+                played && (!winSessionId || played.sessionId === winSessionId)
+                  ? played.winVideoUrl
+                  : undefined
+              );
               setLastWinInfo({
                 boothName:
                   (played && (!winSessionId || played.sessionId === winSessionId)
@@ -912,13 +972,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
                 rewardPoints: totalPts,
                 awardedAt: Date.now(),
                 isOtoshidama: isOtoshi,
+                isFirstWinner2027: verifiedFirst2027,
+                ...(winVideoUrl ? { winVideoUrl } : {}),
               });
               if (routeRef.current === 'camera') {
                 playGetSfx();
                 showToast(
-                  totalPts > 0
-                    ? `景品を獲得しました！（+${totalPts} LP）`
-                    : '景品を獲得しました！',
+                  verifiedFirst2027
+                    ? '2027年初獲得おめでとうございます！'
+                    : totalPts > 0
+                      ? `景品を獲得しました！（+${totalPts} LP）`
+                      : '景品を獲得しました！',
                   'success'
                 );
               } else {

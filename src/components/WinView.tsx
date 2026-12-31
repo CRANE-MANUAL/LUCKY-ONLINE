@@ -2,7 +2,10 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { Award, ChevronRight, Coins, Home, Share2, Sparkles, Trophy } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { playGetSfx } from '../lib/sound';
+import { markFirstWinner2027Seen } from '../lib/firstWinner2027';
 import { ADMAX_WIN_DEX_URL, AdMaxBanner } from './AdMaxBanner';
+import { FirstWinner2027Overlay } from './FirstWinner2027Overlay';
+import { PrizeWinVideoOverlay, sanitizeWinVideoUrl } from './PrizeWinVideoOverlay';
 
 const COIN_BURST_SPECS = [
   { tx: -95, ty: -120, delay: 0.02, color: '#fde047' },
@@ -21,17 +24,46 @@ const COIN_BURST_SPECS = [
 export function WinView() {
   const { lastWinInfo, navigate } = useApp();
   const isOtoshidama = Boolean(lastWinInfo?.isOtoshidama);
+  const isFirstWinner2027 = Boolean(lastWinInfo?.isFirstWinner2027);
+  const isTestPreview = Boolean(lastWinInfo?.isTestPreview);
+  const prizeVideoUrl = sanitizeWinVideoUrl(lastWinInfo?.winVideoUrl);
+  const hasPrizeVideo = Boolean(prizeVideoUrl);
+  const [showFirstWinnerVideo, setShowFirstWinnerVideo] = useState(isFirstWinner2027);
+  const [showPrizeVideo, setShowPrizeVideo] = useState(!isFirstWinner2027 && hasPrizeVideo);
   const [opening, setOpening] = useState(false);
   const [envelopeOpened, setEnvelopeOpened] = useState(!isOtoshidama);
 
   useEffect(() => {
     const nextIsOtoshi = Boolean(lastWinInfo?.isOtoshidama);
+    const nextIsFirst2027 = Boolean(lastWinInfo?.isFirstWinner2027);
+    const nextHasPrizeVideo = Boolean(sanitizeWinVideoUrl(lastWinInfo?.winVideoUrl));
+    setShowFirstWinnerVideo(nextIsFirst2027);
+    setShowPrizeVideo(!nextIsFirst2027 && nextHasPrizeVideo);
     setOpening(false);
     setEnvelopeOpened(!nextIsOtoshi);
-    if (!nextIsOtoshi) {
+    if (!nextIsFirst2027 && !nextHasPrizeVideo && !nextIsOtoshi) {
       playGetSfx();
     }
-  }, [lastWinInfo?.awardedAt, lastWinInfo?.isOtoshidama]);
+  }, [lastWinInfo?.awardedAt, lastWinInfo?.isOtoshidama, lastWinInfo?.isFirstWinner2027, lastWinInfo?.winVideoUrl]);
+
+  const handleCloseFirstWinnerVideo = () => {
+    if (!isTestPreview) {
+      markFirstWinner2027Seen();
+    }
+    setShowFirstWinnerVideo(false);
+    if (hasPrizeVideo) {
+      setShowPrizeVideo(true);
+    } else if (!isOtoshidama) {
+      playGetSfx();
+    }
+  };
+
+  const handleClosePrizeVideo = () => {
+    setShowPrizeVideo(false);
+    if (!isOtoshidama) {
+      playGetSfx();
+    }
+  };
 
   const handleOpenEnvelope = () => {
     if (opening || envelopeOpened) return;
@@ -50,16 +82,46 @@ export function WinView() {
   );
   const rewardText = rewardNum > 0 ? `（+${rewardNum.toLocaleString()} LP獲得）` : '';
   const shareUrl = typeof window !== 'undefined' ? window.location.origin : '';
-  const shareText = isOtoshidama
-    ? `LUCKY ONLINEでお年玉景品「${prizeLabel}」を開封しました！${rewardText}\n#LUCKYONLINE #お年玉 #オンラインクレーンゲーム`
-    : `LUCKY ONLINEで「${prizeLabel}」を獲得しました！${rewardText}\n#LUCKYONLINE #オンラインクレーンゲーム`;
+  const shareText = isFirstWinner2027
+    ? `LUCKY ONLINEで【2027年初獲得者】を達成しました！！✨\n「${prizeLabel}」を獲得！${rewardText}\n#LUCKYONLINE #2027年初獲得 #初獲得 #オンラインクレーンゲーム`
+    : isOtoshidama
+      ? `LUCKY ONLINEでお年玉景品「${prizeLabel}」を開封しました！${rewardText}\n#LUCKYONLINE #お年玉 #オンラインクレーンゲーム`
+      : `LUCKY ONLINEで「${prizeLabel}」を獲得しました！${rewardText}\n#LUCKYONLINE #オンラインクレーンゲーム`;
   const xShareHref = `https://twitter.com/intent/tweet?text=${encodeURIComponent(shareText)}${
     shareUrl ? `&url=${encodeURIComponent(shareUrl)}` : ''
   }`;
 
+  if (showFirstWinnerVideo && isFirstWinner2027) {
+    return (
+      <FirstWinner2027Overlay
+        prizeName={prizeLabel}
+        rewardPoints={rewardNum}
+        onContinue={handleCloseFirstWinnerVideo}
+      />
+    );
+  }
+
+  if (showPrizeVideo && hasPrizeVideo) {
+    return (
+      <PrizeWinVideoOverlay
+        videoUrl={prizeVideoUrl}
+        prizeName={prizeLabel}
+        rewardPoints={rewardNum}
+        isOtoshidama={isOtoshidama}
+        isTestPreview={isTestPreview}
+        onContinue={handleClosePrizeVideo}
+      />
+    );
+  }
+
   if (isOtoshidama && !envelopeOpened) {
     return (
       <div className="max-w-lg mx-auto py-8 px-4 space-y-6 text-center">
+        {isTestPreview && (
+          <div className="px-3 py-2 rounded-xl bg-amber-500/20 border border-amber-400/50 text-amber-200 text-xs font-bold">
+            テスト獲得画面プレビュー中（実データの獲得回数やLPは変動しません）
+          </div>
+        )}
         <div className="relative overflow-hidden bg-gradient-to-b from-[#450a0a] via-[#2b1114] to-[#1a1014] border-2 border-amber-400/60 rounded-3xl p-8 space-y-6 shadow-2xl shadow-red-950/60">
           <div className="pointer-events-none absolute -top-20 left-1/2 -translate-x-1/2 w-64 h-64 rounded-full bg-amber-400/20 blur-3xl" />
 
@@ -157,6 +219,11 @@ export function WinView() {
 
   return (
     <div className="max-w-lg mx-auto py-8 px-4 space-y-6 text-center">
+      {isTestPreview && (
+        <div className="px-3 py-2 rounded-xl bg-amber-500/20 border border-amber-400/50 text-amber-200 text-xs font-bold">
+          テスト獲得画面プレビュー中（実データの獲得回数やLPは変動しません）
+        </div>
+      )}
       <div
         className={`relative overflow-hidden rounded-3xl p-8 space-y-6 shadow-2xl border ${
           isOtoshidama
@@ -209,6 +276,12 @@ export function WinView() {
           </div>
 
           <div className="space-y-2">
+            {isFirstWinner2027 && (
+              <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-gradient-to-r from-amber-500/30 via-yellow-400/35 to-amber-500/30 border border-amber-300/70 text-amber-200 text-[11px] font-black tracking-wider">
+                <Sparkles className="w-3.5 h-3.5" />
+                2027年初獲得者
+              </div>
+            )}
             <p className="text-xs font-bold tracking-[0.2em] text-amber-300">
               {isOtoshidama ? 'お年玉 開封完了！' : 'CONGRATULATIONS!'}
             </p>
@@ -247,6 +320,16 @@ export function WinView() {
         </div>
 
         <div className="relative space-y-2.5 pt-2">
+          {isTestPreview && (
+            <button
+              type="button"
+              onClick={() => navigate('admin')}
+              className="w-full min-h-[48px] px-4 py-3 rounded-xl bg-amber-500 hover:bg-amber-400 text-[#231405] text-sm font-black inline-flex items-center justify-center gap-1.5 transition-colors"
+            >
+              管理者画面へ戻る
+              <ChevronRight className="w-4 h-4" />
+            </button>
+          )}
           <a
             href={xShareHref}
             target="_blank"

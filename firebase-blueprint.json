@@ -149,6 +149,7 @@
         "isNew": { "type": "boolean" },
         "isFeatured": { "type": "boolean" },
         "isOtoshidama": { "type": "boolean" },
+        "winVideoUrl": { "type": "string", "maxLength": 500 },
         "sortOrder": { "type": "number" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -283,6 +284,7 @@
         },
         "themeBannerTitle": { "type": "string", "maxLength": 100 },
         "themeBannerSubtitle": { "type": "string", "maxLength": 300 },
+        "newYearFireworksEnabled": { "type": "boolean" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["maintenanceMode", "defaultTurnTimeSec", "defaultMaxMoveMs", "updatedAt"]
@@ -398,6 +400,22 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["characterId", "name", "rarity", "obtainCount", "updatedAt"]
+    },
+    "FirstWinnerEvent": {
+      "title": "FirstWinnerEvent",
+      "description": "Immutable write-once record of the sole first winner for special timed events such as 2027 First Winner.",
+      "type": "object",
+      "properties": {
+        "winnerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "winnerDisplayName": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "isGuest": { "type": "boolean" },
+        "sessionId": { "type": "string", "maxLength": 128 },
+        "boothId": { "type": "string", "maxLength": 64 },
+        "boothName": { "type": "string", "maxLength": 80 },
+        "prizeName": { "type": "string", "maxLength": 100 },
+        "claimedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["winnerUid", "winnerDisplayName", "isGuest", "claimedAt"]
     }
   },
   "firestore": {
@@ -484,6 +502,10 @@
     "/transferCodes/{code}": {
       "schema": { "$ref": "#/entities/TransferCode" },
       "description": "10-minute one-time transfer codes for moving local guest data between devices."
+    },
+    "/events/{eventId}": {
+      "schema": { "$ref": "#/entities/FirstWinnerEvent" },
+      "description": "Write-once special event locks such as /events/first_winner_2027 enforced by server time."
     }
   }
 }

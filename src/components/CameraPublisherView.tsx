@@ -22,6 +22,7 @@ import {
   collection,
   deleteDoc,
   doc,
+  getDoc,
   limit,
   onSnapshot,
   orderBy,
@@ -51,6 +52,7 @@ import {
 import { isWinJudgmentExpired } from '../lib/winJudgmentCleanup';
 import { getAssistKey } from '../lib/assistKey';
 import { formatRewardRange, getPrizeRewardRange, rollRewardPoints } from '../lib/rewardPoints';
+import { isAfter2027StartJst, tryClaimFirstWinner2027 } from '../lib/firstWinner2027';
 import { AssistAlert, AssistExclusiveLock, Booth, InventoryItem, PokedexEntry, QueueEntry, SupportRequest, SupportRequestStatus, UserProfile, WinJudgment } from '../types';
 import { BoothChat } from './BoothChat';
 
@@ -645,6 +647,21 @@ export function CameraPublisherView() {
         const rewardCharDef = matchedPrize?.rewardCharacterId
           ? characters.find((c) => c.id === matchedPrize.rewardCharacterId)
           : undefined;
+        // Attempt write-once 2027 First Winner claim only for valid pending judgments on/after 2027-01-01 00:00 JST
+        if (isAfter2027StartJst()) {
+          const preSnap = await getDoc(doc(db, 'winJudgments', item.id)).catch(() => null);
+          if (preSnap?.exists() && (preSnap.data() as WinJudgment).status === 'pending') {
+            await tryClaimFirstWinner2027({
+              winnerUid: item.uid,
+              winnerDisplayName: item.displayName || 'user',
+              isGuest: false,
+              sessionId: item.sessionId,
+              boothId: item.boothId,
+              boothName: item.boothName,
+              prizeName: item.prizeName || matchedPrize?.title || '',
+            });
+          }
+        }
         await runTransaction(db, async (trx) => {
           const jRef = doc(db, 'winJudgments', item.id);
           const uRef = doc(db, 'users', item.uid);
@@ -834,6 +851,18 @@ export function CameraPublisherView() {
       ? characters.find((c) => c.id === matchedPrize.rewardCharacterId)
       : undefined;
     try {
+      let isFirstWinner2027 = false;
+      if (outcome === 'won' && item.expiresAtMs > Date.now() && isAfter2027StartJst()) {
+        isFirstWinner2027 = await tryClaimFirstWinner2027({
+          winnerUid: item.uid,
+          winnerDisplayName: item.displayName || 'ゲスト',
+          isGuest: true,
+          sessionId: item.sessionId,
+          boothId: item.boothId,
+          boothName: item.boothName,
+          prizeName: item.prizeName || matchedPrize?.title || '',
+        });
+      }
       const token = await firebaseUser.getIdToken();
       const res = await fetch(apiUrl('/api/win-judgment'), {
         method: 'POST',
@@ -847,6 +876,7 @@ export function CameraPublisherView() {
           outcome,
           won: outcome === 'won',
           rewardPoints: pts,
+          ...(isFirstWinner2027 ? { isFirstWinner2027: true } : {}),
           ...(rewardItemDef
             ? {
                 rewardItem: {

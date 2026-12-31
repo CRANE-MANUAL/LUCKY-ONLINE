@@ -1532,6 +1532,7 @@ export function PlayView() {
           sessionId,
           rewardPoints: effectiveWinRewardPoints,
           isOtoshidama: Boolean(selectedPrize?.isOtoshidama),
+          winVideoUrl: selectedPrize?.winVideoUrl || undefined,
         });
         setTimeLeftSec(effectiveTurnTimeSec);
         setStage('right');
@@ -1800,6 +1801,7 @@ export function PlayView() {
         sessionId,
         rewardPoints: effectiveWinRewardPoints,
         isOtoshidama: Boolean(selectedPrize?.isOtoshidama),
+        winVideoUrl: selectedPrize?.winVideoUrl || undefined,
       });
       setTimeLeftSec(effectiveTurnTimeSec);
       setStage('right');

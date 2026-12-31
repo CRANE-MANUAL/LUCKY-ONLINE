@@ -171,7 +171,7 @@ service cloud.firestore {
 
     function isValidPrize(data, prizeId) {
       return data.keys().hasAll(['id', 'title', 'category', 'stock', 'isNew', 'isFeatured', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'title', 'category', 'sizeText', 'imageUrl', 'stock', 'description', 'boothId', 'priceCoins', 'winRewardPoints', 'winRewardPointsMax', 'prizeType', 'rewardItemId', 'rewardCharacterId', 'isNew', 'isFeatured', 'isOtoshidama', 'sortOrder', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'title', 'category', 'sizeText', 'imageUrl', 'stock', 'description', 'boothId', 'priceCoins', 'winRewardPoints', 'winRewardPointsMax', 'prizeType', 'rewardItemId', 'rewardCharacterId', 'isNew', 'isFeatured', 'isOtoshidama', 'winVideoUrl', 'sortOrder', 'createdAt', 'updatedAt'])
         && data.id is string && data.id == prizeId && isValidId(data.id)
         && data.title is string && data.title.size() >= 1 && data.title.size() <= 100
         && data.category is string && data.category.size() <= 40
@@ -189,6 +189,7 @@ service cloud.firestore {
         && data.isNew is bool
         && data.isFeatured is bool
         && (!('isOtoshidama' in data) || data.isOtoshidama == null || data.isOtoshidama is bool)
+        && isValidOptionalString(data, 'winVideoUrl', 500)
         && (!('sortOrder' in data) || data.sortOrder == null || (data.sortOrder is number && data.sortOrder >= 0 && data.sortOrder <= 1000000))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
@@ -356,7 +357,7 @@ service cloud.firestore {
 
     function isValidSettings(data) {
       return data.keys().hasAll(['maintenanceMode', 'defaultTurnTimeSec', 'defaultMaxMoveMs', 'updatedAt'])
-        && data.keys().hasOnly(['maintenanceMode', 'maintenanceMessage', 'registrationClosed', 'mqttBrokerWssUrl', 'mqttTopicRoot', 'stunUrls', 'defaultTurnTimeSec', 'defaultMaxMoveMs', 'winRewardPoints', 'siteTheme', 'themeBannerTitle', 'themeBannerSubtitle', 'updatedAt'])
+        && data.keys().hasOnly(['maintenanceMode', 'maintenanceMessage', 'registrationClosed', 'mqttBrokerWssUrl', 'mqttTopicRoot', 'stunUrls', 'defaultTurnTimeSec', 'defaultMaxMoveMs', 'winRewardPoints', 'siteTheme', 'themeBannerTitle', 'themeBannerSubtitle', 'newYearFireworksEnabled', 'updatedAt'])
         && data.maintenanceMode is bool
         && isValidOptionalString(data, 'maintenanceMessage', 400)
         && (!('registrationClosed' in data) || data.registrationClosed is bool)
@@ -369,6 +370,7 @@ service cloud.firestore {
         && (!('siteTheme' in data) || data.siteTheme == null || data.siteTheme in ['default', 'new_year', 'setsubun', 'valentine', 'hinamatsuri', 'white_day', 'sakura', 'golden_week', 'rainy_season', 'tanabata', 'summer', 'matsuri', 'autumn', 'moon_viewing', 'halloween', 'winter', 'christmas', 'cyber_neon', 'sakura_gold', 'anniversary', 'strawberry', 'space', 'retro_arcade', 'sunset'])
         && isValidOptionalString(data, 'themeBannerTitle', 100)
         && isValidOptionalString(data, 'themeBannerSubtitle', 300)
+        && (!('newYearFireworksEnabled' in data) || data.newYearFireworksEnabled is bool)
         && data.updatedAt is timestamp;
     }
 
@@ -402,6 +404,19 @@ service cloud.firestore {
         && data.createdAt is timestamp
         && data.expiresAtMs is number
         && (!('usedAt' in data) || data.usedAt == null || data.usedAt is timestamp);
+    }
+
+    function isValidFirstWinnerEvent(data) {
+      return data.keys().hasAll(['winnerUid', 'winnerDisplayName', 'isGuest', 'claimedAt'])
+        && data.keys().hasOnly(['winnerUid', 'winnerDisplayName', 'isGuest', 'sessionId', 'boothId', 'boothName', 'prizeName', 'claimedAt'])
+        && data.winnerUid is string && isValidId(data.winnerUid)
+        && data.winnerDisplayName is string && data.winnerDisplayName.size() >= 1 && data.winnerDisplayName.size() <= 64
+        && data.isGuest is bool
+        && isValidOptionalString(data, 'sessionId', 128)
+        && isValidOptionalString(data, 'boothId', 64)
+        && isValidOptionalString(data, 'boothName', 80)
+        && isValidOptionalString(data, 'prizeName', 100)
+        && data.claimedAt is timestamp;
     }
 
     // ---------- /admins ----------
@@ -1063,6 +1078,18 @@ service cloud.firestore {
           || existing().status == 'used'
           || existing().expiresAtMs <= request.time.toMillis()
         );
+    }
+
+    // ---------- /events (write-once special event locks; 2027 First Winner strictly server-time gated) ----------
+    match /events/{eventId} {
+      allow get: if isValidId(eventId);
+      allow list: if false;
+      allow create: if eventId == 'first_winner_2027'
+        && isBroadcaster()
+        && request.time >= timestamp.date(2026, 12, 31) + duration.value(15, 'h')
+        && isValidFirstWinnerEvent(incoming())
+        && incoming().claimedAt == request.time;
+      allow update, delete: if false;
     }
   }
 }

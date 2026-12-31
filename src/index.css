@@ -249,4 +249,121 @@ html[data-site-theme]:not([data-site-theme="default"]) .border-white\/10 {
   animation: pochy-coin-pop 1.15s cubic-bezier(0.18, 0.85, 0.35, 1) forwards;
 }
 
+/* 2027 New Year escalating countdown animations */
+@keyframes ny27-badge-beat {
+  0% { transform: scale(1.16); filter: brightness(1.35); }
+  55% { transform: scale(0.98); filter: brightness(1.05); }
+  100% { transform: scale(1); filter: brightness(1); }
+}
+
+@keyframes ny27-num-pop {
+  0% {
+    transform: scale(1.75) translate3d(0, 0, 0);
+    opacity: 0;
+    filter: blur(6px) brightness(1.8);
+  }
+  28% {
+    transform: scale(0.94) translate3d(0, 0, 0);
+    opacity: 1;
+    filter: blur(0px) brightness(1.25);
+  }
+  45% {
+    transform: scale(1.04) translate3d(0, 0, 0);
+    opacity: 1;
+    filter: brightness(1.05);
+  }
+  100% {
+    transform: scale(1) translate3d(0, 0, 0);
+    opacity: 0.96;
+    filter: brightness(1);
+  }
+}
+
+@keyframes ny27-shockwave {
+  0% {
+    transform: scale(0.32);
+    opacity: 0.95;
+  }
+  100% {
+    transform: scale(2.35);
+    opacity: 0;
+  }
+}
+
+@keyframes ny27-rays-spin {
+  0% { transform: rotate(0deg); }
+  100% { transform: rotate(360deg); }
+}
+
+@keyframes ny27-spark-burst {
+  0% {
+    transform: translate3d(0, 0, 0) scale(0.4) rotate(0deg);
+    opacity: 0;
+  }
+  18% {
+    opacity: 1;
+  }
+  100% {
+    transform: translate3d(var(--sx, 0px), var(--sy, -140px), 0) scale(1.15) rotate(260deg);
+    opacity: 0;
+  }
+}
+
+@keyframes ny27-border-shimmer {
+  0% { transform: rotate(0deg); }
+  100% { transform: rotate(360deg); }
+}
+
+@keyframes ny27-corner-spark {
+  0% {
+    transform: translate3d(0, 8px, 0) scale(0.4);
+    opacity: 0;
+  }
+  30% {
+    opacity: 1;
+  }
+  100% {
+    transform: translate3d(var(--cx, 0px), var(--cy, -64px), 0) scale(1);
+    opacity: 0;
+  }
+}
+
+.ny27-badge-beat {
+  animation: ny27-badge-beat 0.55s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.ny27-num-pop {
+  animation: ny27-num-pop 0.65s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.ny27-shockwave {
+  animation: ny27-shockwave 0.95s cubic-bezier(0.16, 0.85, 0.35, 1) forwards;
+}
+
+.ny27-rays-spin {
+  animation: ny27-rays-spin 18s linear infinite;
+}
+
+.ny27-spark-burst {
+  animation: ny27-spark-burst 0.92s cubic-bezier(0.15, 0.85, 0.35, 1) forwards;
+}
+
+.ny27-border-shimmer {
+  animation: ny27-border-shimmer 2.2s linear infinite;
+}
+
+.ny27-corner-spark {
+  animation: ny27-corner-spark 1.2s ease-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ny27-rays-spin,
+  .ny27-border-shimmer,
+  .ny27-corner-spark,
+  .ny27-spark-burst {
+    animation: none;
+  }
+}
+
+
 

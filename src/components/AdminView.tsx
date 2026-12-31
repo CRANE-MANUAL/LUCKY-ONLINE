@@ -66,6 +66,7 @@ import {
 } from '../lib/supportStatus';
 import { getAssistKey } from '../lib/assistKey';
 import { formatRewardRange, getPrizeRewardRange } from '../lib/rewardPoints';
+import { isAfter2027StartJst, tryClaimFirstWinner2027 } from '../lib/firstWinner2027';
 import { AssistMode, Booth, BoothStatus, NoticeCategory, Prize, PrizeType, SupportRequest, SupportRequestStatus, UserProfile } from '../types';
 import { AdminCharactersTab, AdminItemsTab } from './AdminCatalogTabs';
 import { AdminDesignTab } from './AdminDesignTab';
@@ -82,6 +83,7 @@ export function AdminView() {
     characters,
     notices,
     settings,
+    setLastWinInfo,
     navigate,
     showToast,
   } = useApp();
@@ -127,6 +129,7 @@ export function AdminView() {
   const [pRewardItemId, setPRewardItemId] = useState('');
   const [pRewardCharacterId, setPRewardCharacterId] = useState('');
   const [pIsOtoshidama, setPIsOtoshidama] = useState(false);
+  const [pWinVideoUrl, setPWinVideoUrl] = useState('');
   const [pDesc, setPDesc] = useState('');
 
   // Prize edit modal
@@ -142,6 +145,7 @@ export function AdminView() {
   const [editPrizeRewardCharId, setEditPrizeRewardCharId] = useState('');
   const [editPrizeImageUrl, setEditPrizeImageUrl] = useState('');
   const [editPrizeIsOtoshidama, setEditPrizeIsOtoshidama] = useState(false);
+  const [editPrizeWinVideoUrl, setEditPrizeWinVideoUrl] = useState('');
   const [editPrizeSortOrder, setEditPrizeSortOrder] = useState('');
   const [reorderingPrize, setReorderingPrize] = useState(false);
 
@@ -498,6 +502,7 @@ export function AdminView() {
         isNew: true,
         isFeatured: false,
         isOtoshidama: pIsOtoshidama,
+        winVideoUrl: pWinVideoUrl.trim().slice(0, 500),
         sortOrder: prizes.reduce((max, item, idx) => {
           const val = typeof item.sortOrder === 'number' && Number.isFinite(item.sortOrder) ? item.sortOrder : idx;
           return Math.max(max, val);
@@ -516,6 +521,7 @@ export function AdminView() {
       setPRewardItemId('');
       setPRewardCharacterId('');
       setPIsOtoshidama(false);
+      setPWinVideoUrl('');
       setPDesc('');
       showToast('景品を登録しました。', 'success');
     } catch (err) {
@@ -536,9 +542,35 @@ export function AdminView() {
     setEditPrizeRewardCharId(p.rewardCharacterId || '');
     setEditPrizeImageUrl(p.imageUrl || '');
     setEditPrizeIsOtoshidama(Boolean(p.isOtoshidama));
+    setEditPrizeWinVideoUrl(p.winVideoUrl || '');
     setEditPrizeSortOrder(
       typeof p.sortOrder === 'number' && Number.isFinite(p.sortOrder) ? String(p.sortOrder) : ''
     );
+  };
+
+  const handleTestPrizeWin = (opts: {
+    prizeName: string;
+    boothId?: string;
+    rewardPoints?: number;
+    isOtoshidama?: boolean;
+    winVideoUrl?: string;
+  }) => {
+    const linked = opts.boothId ? booths.find((b) => b.id === opts.boothId) : undefined;
+    setEditPrize(null);
+    setLastWinInfo({
+      boothName: linked?.name || 'テストブース',
+      prizeName: opts.prizeName.trim() || 'テスト景品',
+      sessionId: 'TEST-PREVIEW',
+      rewardPoints:
+        typeof opts.rewardPoints === 'number' && Number.isFinite(opts.rewardPoints)
+          ? Math.max(0, Math.round(opts.rewardPoints))
+          : 100,
+      awardedAt: Date.now(),
+      isOtoshidama: Boolean(opts.isOtoshidama),
+      winVideoUrl: opts.winVideoUrl?.trim() || undefined,
+      isTestPreview: true,
+    });
+    navigate('win');
   };
 
   const handleMovePrize = async (index: number, direction: -1 | 1) => {
@@ -612,6 +644,7 @@ export function AdminView() {
         rewardItemId: editPrizeType === 'item' ? editPrizeRewardItemId || null : null,
         rewardCharacterId: editPrizeType === 'character' ? editPrizeRewardCharId || null : null,
         isOtoshidama: editPrizeIsOtoshidama,
+        winVideoUrl: editPrizeWinVideoUrl.trim().slice(0, 500),
         sortOrder:
           editPrizeSortOrder.trim() === ''
             ? editPrize.sortOrder ?? null
@@ -737,6 +770,7 @@ export function AdminView() {
         siteTheme: settings?.siteTheme || 'default',
         themeBannerTitle: settings?.themeBannerTitle || '',
         themeBannerSubtitle: settings?.themeBannerSubtitle || '',
+        newYearFireworksEnabled: settings?.newYearFireworksEnabled !== false,
         updatedAt: serverTimestamp(),
       });
       showToast('全体設定を保存しました。', 'success');
@@ -778,8 +812,21 @@ export function AdminView() {
 
   const handleConfirmWin = async (req: SupportRequest) => {
     try {
+      if (normalizeSupportStatus(req.status) === 'resolved') return;
       const isGuestReq = req.uid.startsWith('guest_');
       if (isGuestReq) {
+        let isFirstWinner2027 = false;
+        if (isAfter2027StartJst()) {
+          isFirstWinner2027 = await tryClaimFirstWinner2027({
+            winnerUid: req.uid,
+            winnerDisplayName: req.displayName || 'ゲスト',
+            isGuest: true,
+            sessionId: req.sessionId || undefined,
+            boothId: req.boothId,
+            boothName: req.boothName,
+            prizeName: req.prizeName || '',
+          });
+        }
         await updateDoc(doc(db, 'supportRequests', req.id), {
           status: 'resolved',
           updatedAt: serverTimestamp(),
@@ -806,6 +853,7 @@ export function AdminView() {
                 prizeId: req.prizeId || undefined,
                 sessionId: req.sessionId || undefined,
                 points: 0,
+                ...(isFirstWinner2027 ? { isFirstWinner2027: true } : {}),
               }),
             }),
             fetch(apiUrl(`/api/booths/${encodeURIComponent(req.boothId)}/support-notice/resolve`), {
@@ -820,6 +868,17 @@ export function AdminView() {
         }
         showToast(`${req.displayName}（ゲスト）の獲得を確定しました。`, 'success');
         return;
+      }
+      if (isAfter2027StartJst()) {
+        await tryClaimFirstWinner2027({
+          winnerUid: req.uid,
+          winnerDisplayName: req.displayName || 'user',
+          isGuest: false,
+          sessionId: req.sessionId || undefined,
+          boothId: req.boothId,
+          boothName: req.boothName,
+          prizeName: req.prizeName || '',
+        });
       }
       await runTransaction(db, async (trx) => {
         const userRef = doc(db, 'users', req.uid);
@@ -1430,9 +1489,40 @@ export function AdminView() {
                 </span>
               </span>
             </label>
-            <button type="submit" className="w-full min-h-[44px] rounded-xl bg-violet-600 hover:bg-violet-500 text-white font-semibold">
-              景品を登録
-            </button>
+            <label className="block space-y-1">
+              <span className="text-zinc-300">獲得時動画URL（任意・MP4等の直リンク）</span>
+              <input
+                type="url"
+                value={pWinVideoUrl}
+                onChange={(e) => setPWinVideoUrl(e.target.value)}
+                placeholder="https://.../win.mp4"
+                className="w-full min-h-[40px] px-3 rounded-xl bg-[#18181f] border border-white/10 text-white"
+              />
+              <span className="block text-[10px] text-zinc-400">
+                ※ 設定すると、この景品を獲得したときに動画が全画面再生されます（スキップ可）。
+              </span>
+            </label>
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={() =>
+                  handleTestPrizeWin({
+                    prizeName: pTitle || 'テスト景品',
+                    boothId: pBoothId,
+                    rewardPoints: Number(pWinRewardPoints) || settings?.winRewardPoints || 100,
+                    isOtoshidama: pIsOtoshidama,
+                    winVideoUrl: pWinVideoUrl,
+                  })
+                }
+                className="flex-1 min-h-[42px] px-3 rounded-xl bg-[#2f2f3b] hover:bg-[#3a3a48] border border-amber-400/30 text-amber-200 font-semibold inline-flex items-center justify-center gap-1.5"
+              >
+                <Play className="w-3.5 h-3.5" />
+                テスト獲得画面
+              </button>
+              <button type="submit" className="flex-1 min-h-[42px] rounded-xl bg-violet-600 hover:bg-violet-500 text-white font-semibold">
+                景品を登録
+              </button>
+            </div>
           </form>
 
           <div className="space-y-3">
@@ -1477,6 +1567,12 @@ export function AdminView() {
                               お年玉
                             </span>
                           )}
+                          {p.winVideoUrl && (
+                            <span className="px-1.5 py-0.5 rounded bg-violet-700/80 border border-violet-300/50 text-[10px] font-bold text-violet-100 leading-none shrink-0 inline-flex items-center gap-0.5">
+                              <Video className="w-2.5 h-2.5" />
+                              動画
+                            </span>
+                          )}
                         </div>
                         <p className="text-zinc-400 tabular-nums">
                           {p.category} · 在庫 {p.stock} {p.sizeText ? `· ${p.sizeText}` : ''}
@@ -1513,6 +1609,23 @@ export function AdminView() {
                       </div>
                     </div>
                     <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handleTestPrizeWin({
+                            prizeName: p.title,
+                            boothId: p.boothId,
+                            rewardPoints: getPrizeRewardRange(p, settings?.winRewardPoints ?? 100).min,
+                            isOtoshidama: p.isOtoshidama,
+                            winVideoUrl: p.winVideoUrl,
+                          })
+                        }
+                        className="min-h-[36px] px-2.5 rounded-lg bg-[#2f2f3b] hover:bg-[#3a3a48] border border-amber-400/25 text-amber-200 font-semibold inline-flex items-center gap-1"
+                        title="テスト獲得画面を表示"
+                      >
+                        <Play className="w-3.5 h-3.5" />
+                        テスト
+                      </button>
                       <button
                         type="button"
                         onClick={() => openEditPrize(p)}
@@ -2421,6 +2534,19 @@ export function AdminView() {
               </span>
             </label>
             <label className="block space-y-1">
+              <span className="text-zinc-300">獲得時動画URL（任意・MP4等の直リンク）</span>
+              <input
+                type="url"
+                value={editPrizeWinVideoUrl}
+                onChange={(e) => setEditPrizeWinVideoUrl(e.target.value)}
+                placeholder="https://.../win.mp4"
+                className="w-full min-h-[42px] px-3 rounded-xl bg-[#18181f] border border-white/10 text-white"
+              />
+              <span className="block text-[10px] text-zinc-400">
+                ※ 獲得時に全画面再生されます（スキップボタン付き）。空欄で無効になります。
+              </span>
+            </label>
+            <label className="block space-y-1">
               <span className="text-zinc-300">表示順（小さい数字ほど上に表示）</span>
               <input
                 type="number"
@@ -2435,20 +2561,38 @@ export function AdminView() {
             <p className="text-[11px] text-zinc-400">
               料金・獲得時LPを空欄にすると、それぞれブース標準・全体設定が適用されます。
             </p>
-            <div className="flex justify-end gap-2">
+            <div className="flex flex-wrap justify-between gap-2 pt-1">
               <button
                 type="button"
-                onClick={() => setEditPrize(null)}
-                className="min-h-[40px] px-4 rounded-xl bg-zinc-700 hover:bg-zinc-600 text-white font-semibold"
+                onClick={() =>
+                  handleTestPrizeWin({
+                    prizeName: editPrizeTitle || editPrize.title,
+                    boothId: editPrizeBoothId,
+                    rewardPoints: Number(editPrizeReward) || settings?.winRewardPoints || 100,
+                    isOtoshidama: editPrizeIsOtoshidama,
+                    winVideoUrl: editPrizeWinVideoUrl,
+                  })
+                }
+                className="min-h-[40px] px-3.5 rounded-xl bg-[#2f2f3b] hover:bg-[#3a3a48] border border-amber-400/35 text-amber-200 font-semibold inline-flex items-center gap-1.5"
               >
-                キャンセル
+                <Play className="w-3.5 h-3.5" />
+                テスト獲得画面を表示
               </button>
-              <button
-                type="submit"
-                className="min-h-[40px] px-5 rounded-xl bg-violet-600 hover:bg-violet-500 text-white font-semibold"
-              >
-                保存
-              </button>
+              <div className="flex gap-2 ml-auto">
+                <button
+                  type="button"
+                  onClick={() => setEditPrize(null)}
+                  className="min-h-[40px] px-4 rounded-xl bg-zinc-700 hover:bg-zinc-600 text-white font-semibold"
+                >
+                  キャンセル
+                </button>
+                <button
+                  type="submit"
+                  className="min-h-[40px] px-5 rounded-xl bg-violet-600 hover:bg-violet-500 text-white font-semibold"
+                >
+                  保存
+                </button>
+              </div>
             </div>
           </form>
         </div>

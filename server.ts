@@ -237,6 +237,7 @@ interface GuestPendingAward {
   prizeId?: string;
   points?: number;
   refundCoins?: number;
+  isFirstWinner2027?: boolean;
   rewardItem?: {
     itemId: string;
     name: string;
@@ -2360,6 +2361,7 @@ async function startServer() {
       outcome?: unknown;
       won?: unknown;
       rewardPoints?: unknown;
+      isFirstWinner2027?: unknown;
       rewardItem?: Record<string, unknown>;
       rewardCharacter?: Record<string, unknown>;
     };
@@ -2434,6 +2436,7 @@ async function startServer() {
           };
         }
       }
+      const isFirstWinner2027 = body.isFirstWinner2027 === true;
       const list = guestPendingAwards.get(record.uid) || [];
       list.push({
         id: `awd_${now}_${crypto.randomBytes(4).toString('hex')}`,
@@ -2442,13 +2445,14 @@ async function startServer() {
         boothId: record.boothId,
         ...(record.prizeId ? { prizeId: record.prizeId } : {}),
         points: pts,
+        ...(isFirstWinner2027 ? { isFirstWinner2027: true } : {}),
         ...(rewardItem ? { rewardItem } : {}),
         ...(rewardCharacter ? { rewardCharacter } : {}),
         expiresAtMs: now + GUEST_JUDGMENT_TTL_MS,
       });
       guestPendingAwards.set(record.uid, list);
       releaseAssistLock(record.boothId, record.uid);
-      res.json({ ok: true, outcome: 'won', rewardPoints: pts });
+      res.json({ ok: true, outcome: 'won', rewardPoints: pts, isFirstWinner2027 });
       return;
     }
 
@@ -2490,6 +2494,7 @@ async function startServer() {
       prizeId?: unknown;
       sessionId?: unknown;
       points?: unknown;
+      isFirstWinner2027?: unknown;
     };
     const guestId = sanitizeGuestId(body.uid);
     const boothId = sanitizeBoothId(body.boothId);
@@ -2502,6 +2507,7 @@ async function startServer() {
     const pts = Math.max(0, Math.min(100_000, Math.round(Number(body.points) || 0)));
     const prizeId = typeof body.prizeId === 'string' && body.prizeId.trim() ? body.prizeId.trim().slice(0, 64) : undefined;
     const sessionId = typeof body.sessionId === 'string' && body.sessionId.trim() ? body.sessionId.trim().slice(0, 128) : undefined;
+    const isFirstWinner2027 = body.isFirstWinner2027 === true;
     const list = guestPendingAwards.get(guestId) || [];
     list.push({
       id: `mawd_${now}_${crypto.randomBytes(4).toString('hex')}`,
@@ -2510,6 +2516,7 @@ async function startServer() {
       boothId,
       ...(prizeId ? { prizeId } : {}),
       points: pts,
+      ...(isFirstWinner2027 ? { isFirstWinner2027: true } : {}),
       expiresAtMs: now + GUEST_JUDGMENT_TTL_MS,
     });
     guestPendingAwards.set(guestId, list);

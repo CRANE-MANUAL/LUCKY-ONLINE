@@ -117,6 +117,7 @@ export interface Prize {
   isNew: boolean;
   isFeatured: boolean;
   isOtoshidama?: boolean;
+  winVideoUrl?: string;
   sortOrder?: number;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
@@ -328,6 +329,7 @@ export interface GlobalSettings {
   siteTheme?: string;
   themeBannerTitle?: string;
   themeBannerSubtitle?: string;
+  newYearFireworksEnabled?: boolean;
   updatedAt?: Timestamp;
 }
 
