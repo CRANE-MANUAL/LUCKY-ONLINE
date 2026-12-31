@@ -149,6 +149,7 @@
         "isNew": { "type": "boolean" },
         "isFeatured": { "type": "boolean" },
         "isOtoshidama": { "type": "boolean" },
+        "sortOrder": { "type": "number" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },

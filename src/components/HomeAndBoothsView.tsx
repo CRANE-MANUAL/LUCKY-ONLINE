@@ -404,6 +404,14 @@ export function HomeAndBoothsView({ mode }: { mode: 'home' | 'booths' }) {
       });
     }
 
+    const prizeOrderIndex = new Map<string, number>();
+    prizes.forEach((p, idx) => prizeOrderIndex.set(p.id, idx));
+    items.sort((a, b) => {
+      const ai = a.prizeId !== undefined ? (prizeOrderIndex.get(a.prizeId) ?? Number.MAX_SAFE_INTEGER) : Number.MAX_SAFE_INTEGER;
+      const bi = b.prizeId !== undefined ? (prizeOrderIndex.get(b.prizeId) ?? Number.MAX_SAFE_INTEGER) : Number.MAX_SAFE_INTEGER;
+      return ai - bi;
+    });
+
     return items;
   }, [liveBooths, prizes, winRewardPoints, characters, ownedCharIds]);
 

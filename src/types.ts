@@ -117,6 +117,7 @@ export interface Prize {
   isNew: boolean;
   isFeatured: boolean;
   isOtoshidama?: boolean;
+  sortOrder?: number;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
 }

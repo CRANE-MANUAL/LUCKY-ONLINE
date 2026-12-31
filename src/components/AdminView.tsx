@@ -40,6 +40,7 @@ import {
   serverTimestamp,
   setDoc,
   updateDoc,
+  writeBatch,
 } from 'firebase/firestore';
 import { useApp } from '../context/AppContext';
 import { apiUrl } from '../lib/api';
@@ -141,6 +142,8 @@ export function AdminView() {
   const [editPrizeRewardCharId, setEditPrizeRewardCharId] = useState('');
   const [editPrizeImageUrl, setEditPrizeImageUrl] = useState('');
   const [editPrizeIsOtoshidama, setEditPrizeIsOtoshidama] = useState(false);
+  const [editPrizeSortOrder, setEditPrizeSortOrder] = useState('');
+  const [reorderingPrize, setReorderingPrize] = useState(false);
 
   // Notice creation form
   const [nTitle, setNTitle] = useState('');
@@ -495,6 +498,10 @@ export function AdminView() {
         isNew: true,
         isFeatured: false,
         isOtoshidama: pIsOtoshidama,
+        sortOrder: prizes.reduce((max, item, idx) => {
+          const val = typeof item.sortOrder === 'number' && Number.isFinite(item.sortOrder) ? item.sortOrder : idx;
+          return Math.max(max, val);
+        }, -1) + 1,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
@@ -529,6 +536,40 @@ export function AdminView() {
     setEditPrizeRewardCharId(p.rewardCharacterId || '');
     setEditPrizeImageUrl(p.imageUrl || '');
     setEditPrizeIsOtoshidama(Boolean(p.isOtoshidama));
+    setEditPrizeSortOrder(
+      typeof p.sortOrder === 'number' && Number.isFinite(p.sortOrder) ? String(p.sortOrder) : ''
+    );
+  };
+
+  const handleMovePrize = async (index: number, direction: -1 | 1) => {
+    const targetIndex = index + direction;
+    if (reorderingPrize || targetIndex < 0 || targetIndex >= prizes.length) return;
+    setReorderingPrize(true);
+    try {
+      const nextList = [...prizes];
+      const temp = nextList[index];
+      nextList[index] = nextList[targetIndex];
+      nextList[targetIndex] = temp;
+
+      const batch = writeBatch(db);
+      let updates = 0;
+      nextList.forEach((item, idx) => {
+        if (item.sortOrder !== idx) {
+          batch.update(doc(db, 'prizes', item.id), {
+            sortOrder: idx,
+            updatedAt: serverTimestamp(),
+          });
+          updates += 1;
+        }
+      });
+      if (updates > 0) {
+        await batch.commit();
+      }
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, 'prizes');
+    } finally {
+      setReorderingPrize(false);
+    }
   };
 
   const handleSaveEditPrize = async (e: React.FormEvent) => {
@@ -571,6 +612,10 @@ export function AdminView() {
         rewardItemId: editPrizeType === 'item' ? editPrizeRewardItemId || null : null,
         rewardCharacterId: editPrizeType === 'character' ? editPrizeRewardCharId || null : null,
         isOtoshidama: editPrizeIsOtoshidama,
+        sortOrder:
+          editPrizeSortOrder.trim() === ''
+            ? editPrize.sortOrder ?? null
+            : Math.max(0, Math.min(1000000, Math.round(Number(editPrizeSortOrder) || 0))),
         updatedAt: serverTimestamp(),
       });
       setEditPrize(null);
@@ -1396,50 +1441,75 @@ export function AdminView() {
                 登録された景品はありません。
               </div>
             ) : (
-              prizes.map((p) => {
+              prizes.map((p, idx) => {
                 const linkedBooth = p.boothId ? booths.find((b) => b.id === p.boothId) : null;
                 return (
                   <div key={p.id} className="bg-[#23232b] border border-white/10 rounded-xl p-4 flex items-center justify-between gap-3 text-xs">
-                    <div className="space-y-1 min-w-0">
-                      <div className="flex items-center gap-1.5 min-w-0">
-                        <p className="text-sm font-bold text-white truncate">{p.title}</p>
-                        {p.isOtoshidama && (
-                          <span className="px-1.5 py-0.5 rounded bg-red-700 border border-amber-300/80 text-[10px] font-black text-amber-100 leading-none shrink-0">
-                            お年玉
-                          </span>
-                        )}
+                    <div className="flex items-start gap-2.5 min-w-0">
+                      <div className="flex flex-col items-center gap-1 shrink-0 pt-0.5">
+                        <span className="text-[10px] font-mono font-bold text-zinc-400 tabular-nums">
+                          #{idx + 1}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={idx === 0 || reorderingPrize}
+                          onClick={() => handleMovePrize(idx, -1)}
+                          aria-label={`${p.title} を上へ移動`}
+                          className="w-7 h-7 rounded-md bg-[#2f2f3b] hover:bg-[#3a3a48] disabled:opacity-30 text-zinc-200 flex items-center justify-center transition-colors"
+                        >
+                          <ArrowUp className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={idx === prizes.length - 1 || reorderingPrize}
+                          onClick={() => handleMovePrize(idx, 1)}
+                          aria-label={`${p.title} を下へ移動`}
+                          className="w-7 h-7 rounded-md bg-[#2f2f3b] hover:bg-[#3a3a48] disabled:opacity-30 text-zinc-200 flex items-center justify-center transition-colors"
+                        >
+                          <ArrowDown className="w-3.5 h-3.5" />
+                        </button>
                       </div>
-                      <p className="text-zinc-400 tabular-nums">
-                        {p.category} · 在庫 {p.stock} {p.sizeText ? `· ${p.sizeText}` : ''}
-                      </p>
-                      <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-[11px] tabular-nums">
-                        <span className="text-zinc-300">
-                          ブース: <strong className={linkedBooth ? 'text-emerald-400' : 'text-zinc-400'}>{linkedBooth ? `${linkedBooth.name} (${linkedBooth.code})` : '未指定'}</strong>
-                        </span>
-                        <span className="text-violet-300">
-                          料金: <strong>{typeof p.priceCoins === 'number' ? `${p.priceCoins} LP` : 'ブース標準'}</strong>
-                        </span>
-                        <span className="text-amber-300">
-                          獲得時:{' '}
-                          <strong>
-                            {typeof p.winRewardPoints === 'number'
-                              ? (() => {
-                                  const r = getPrizeRewardRange(p, 0);
-                                  return `+${formatRewardRange(r)} LP${r.isRange ? '（ランダム）' : ''}`;
-                                })()
-                              : '全体設定'}
-                          </strong>
-                        </span>
-                        {p.prizeType === 'item' && p.rewardItemId && (
-                          <span className="text-emerald-300">
-                            付与アイテム: <strong>{items.find((i) => i.id === p.rewardItemId)?.name || p.rewardItemId}</strong>
+                      <div className="space-y-1 min-w-0">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <p className="text-sm font-bold text-white truncate">{p.title}</p>
+                          {p.isOtoshidama && (
+                            <span className="px-1.5 py-0.5 rounded bg-red-700 border border-amber-300/80 text-[10px] font-black text-amber-100 leading-none shrink-0">
+                              お年玉
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-zinc-400 tabular-nums">
+                          {p.category} · 在庫 {p.stock} {p.sizeText ? `· ${p.sizeText}` : ''}
+                        </p>
+                        <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-[11px] tabular-nums">
+                          <span className="text-zinc-300">
+                            ブース: <strong className={linkedBooth ? 'text-emerald-400' : 'text-zinc-400'}>{linkedBooth ? `${linkedBooth.name} (${linkedBooth.code})` : '未指定'}</strong>
                           </span>
-                        )}
-                        {p.prizeType === 'character' && p.rewardCharacterId && (
-                          <span className="text-sky-300">
-                            解放キャラ: <strong>{characters.find((c) => c.id === p.rewardCharacterId)?.name || p.rewardCharacterId}</strong>
+                          <span className="text-violet-300">
+                            料金: <strong>{typeof p.priceCoins === 'number' ? `${p.priceCoins} LP` : 'ブース標準'}</strong>
                           </span>
-                        )}
+                          <span className="text-amber-300">
+                            獲得時:{' '}
+                            <strong>
+                              {typeof p.winRewardPoints === 'number'
+                                ? (() => {
+                                    const r = getPrizeRewardRange(p, 0);
+                                    return `+${formatRewardRange(r)} LP${r.isRange ? '（ランダム）' : ''}`;
+                                  })()
+                                : '全体設定'}
+                            </strong>
+                          </span>
+                          {p.prizeType === 'item' && p.rewardItemId && (
+                            <span className="text-emerald-300">
+                              付与アイテム: <strong>{items.find((i) => i.id === p.rewardItemId)?.name || p.rewardItemId}</strong>
+                            </span>
+                          )}
+                          {p.prizeType === 'character' && p.rewardCharacterId && (
+                            <span className="text-sky-300">
+                              解放キャラ: <strong>{characters.find((c) => c.id === p.rewardCharacterId)?.name || p.rewardCharacterId}</strong>
+                            </span>
+                          )}
+                        </div>
                       </div>
                     </div>
                     <div className="flex items-center gap-1.5 shrink-0">
@@ -2349,6 +2419,18 @@ export function AdminView() {
                   獲得時に赤いポチ袋を開封するお年玉演出が表示されます。
                 </span>
               </span>
+            </label>
+            <label className="block space-y-1">
+              <span className="text-zinc-300">表示順（小さい数字ほど上に表示）</span>
+              <input
+                type="number"
+                min={0}
+                max={1000000}
+                value={editPrizeSortOrder}
+                onChange={(e) => setEditPrizeSortOrder(e.target.value)}
+                placeholder="例: 0, 1, 2..."
+                className="w-full min-h-[42px] px-3 rounded-xl bg-[#18181f] border border-white/10 text-white tabular-nums"
+              />
             </label>
             <p className="text-[11px] text-zinc-400">
               料金・獲得時LPを空欄にすると、それぞれブース標準・全体設定が適用されます。

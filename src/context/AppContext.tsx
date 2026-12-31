@@ -974,6 +974,21 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       q,
       (snap) => {
         const rows = snap.docs.map((d) => ({ ...(d.data() as Prize), id: d.id }));
+        rows.sort((a, b) => {
+          const ao =
+            typeof a.sortOrder === 'number' && Number.isFinite(a.sortOrder)
+              ? a.sortOrder
+              : Number.MAX_SAFE_INTEGER;
+          const bo =
+            typeof b.sortOrder === 'number' && Number.isFinite(b.sortOrder)
+              ? b.sortOrder
+              : Number.MAX_SAFE_INTEGER;
+          if (ao !== bo) return ao - bo;
+          const at = a.createdAt?.toMillis?.() || 0;
+          const bt = b.createdAt?.toMillis?.() || 0;
+          if (at !== bt) return at - bt;
+          return a.id.localeCompare(b.id);
+        });
         prizesRef.current = rows;
         setPrizes(rows);
       },

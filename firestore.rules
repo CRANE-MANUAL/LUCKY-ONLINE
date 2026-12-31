@@ -171,7 +171,7 @@ service cloud.firestore {
 
     function isValidPrize(data, prizeId) {
       return data.keys().hasAll(['id', 'title', 'category', 'stock', 'isNew', 'isFeatured', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'title', 'category', 'sizeText', 'imageUrl', 'stock', 'description', 'boothId', 'priceCoins', 'winRewardPoints', 'winRewardPointsMax', 'prizeType', 'rewardItemId', 'rewardCharacterId', 'isNew', 'isFeatured', 'isOtoshidama', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'title', 'category', 'sizeText', 'imageUrl', 'stock', 'description', 'boothId', 'priceCoins', 'winRewardPoints', 'winRewardPointsMax', 'prizeType', 'rewardItemId', 'rewardCharacterId', 'isNew', 'isFeatured', 'isOtoshidama', 'sortOrder', 'createdAt', 'updatedAt'])
         && data.id is string && data.id == prizeId && isValidId(data.id)
         && data.title is string && data.title.size() >= 1 && data.title.size() <= 100
         && data.category is string && data.category.size() <= 40
@@ -189,6 +189,7 @@ service cloud.firestore {
         && data.isNew is bool
         && data.isFeatured is bool
         && (!('isOtoshidama' in data) || data.isOtoshidama == null || data.isOtoshidama is bool)
+        && (!('sortOrder' in data) || data.sortOrder == null || (data.sortOrder is number && data.sortOrder >= 0 && data.sortOrder <= 1000000))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
