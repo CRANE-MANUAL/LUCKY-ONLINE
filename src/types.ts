@@ -46,8 +46,35 @@ export interface UserProfile {
   lastRefundedPlayId?: string;
   usedInventoryId?: string;
   lastLoginBonusDate?: string;
+  lastCompensationId?: string;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
+}
+
+export interface GuestProfile {
+  uid: string;
+  displayName: string;
+  coins: number;
+  freeCoins: number;
+  paidCoins: number;
+  tickets: number;
+  totalPlays: number;
+  totalWins: number;
+  totalWonPoints: number;
+  lastCompensationId?: string;
+  lastSeenAt?: number;
+  updatedAt?: Timestamp;
+}
+
+export interface GuestGrant {
+  id: string;
+  guestId: string;
+  kind: 'free' | 'paid';
+  amount: number;
+  reason: string;
+  orderCode: string;
+  createdByUid: string;
+  createdAt?: Timestamp;
 }
 
 export interface LeaderboardEntry {

@@ -69,6 +69,7 @@ export interface GuestState {
   initialBonusGranted?: boolean;
   transferredOut?: boolean;
   lastLoginBonusDate?: string;
+  claimedCompensationIds?: string[];
   assistCounts?: Record<string, number>;
   inventory?: GuestInventoryItem[];
   pokedex?: GuestPokedexEntry[];
@@ -203,6 +204,13 @@ export function loadGuestState(): GuestState {
       ...(parsed.transferredOut ? { transferredOut: true } : {}),
       ...(typeof parsed.lastLoginBonusDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(parsed.lastLoginBonusDate)
         ? { lastLoginBonusDate: parsed.lastLoginBonusDate }
+        : {}),
+      ...(Array.isArray(parsed.claimedCompensationIds)
+        ? {
+            claimedCompensationIds: parsed.claimedCompensationIds.filter(
+              (id): id is string => typeof id === 'string' && id.length > 0 && id.length <= 64
+            ),
+          }
         : {}),
       assistCounts:
         parsed.assistCounts && typeof parsed.assistCounts === 'object'
@@ -711,6 +719,13 @@ export function restoreGuestStateFromTransfer(raw: unknown): GuestState | null {
     ...(typeof parsed.lastLoginBonusDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(parsed.lastLoginBonusDate)
       ? { lastLoginBonusDate: parsed.lastLoginBonusDate }
       : {}),
+    ...(Array.isArray(parsed.claimedCompensationIds)
+      ? {
+          claimedCompensationIds: parsed.claimedCompensationIds.filter(
+            (id): id is string => typeof id === 'string' && id.length > 0 && id.length <= 64
+          ),
+        }
+      : {}),
     assistCounts:
       parsed.assistCounts && typeof parsed.assistCounts === 'object'
         ? Object.fromEntries(
@@ -777,4 +792,91 @@ export function claimGuestLoginBonus(amount: number, dateKey: string): GuestStat
     ],
   });
 }
+
+export function claimGuestCompensation(
+  compensationId: string,
+  amount: number,
+  reason: string
+): { granted: boolean; state: GuestState } {
+  const current = loadGuestState();
+  if (current.transferredOut) {
+    return { granted: false, state: current };
+  }
+  const claimed = Array.isArray(current.claimedCompensationIds)
+    ? current.claimedCompensationIds
+    : [];
+  if (claimed.includes(compensationId)) {
+    return { granted: false, state: current };
+  }
+  const reward = Math.max(0, Math.min(1_000_000, Math.round(amount)));
+  if (reward <= 0) {
+    return { granted: false, state: current };
+  }
+  const now = Date.now();
+  const nextFree = current.freeCoins + reward;
+  const balanceAfter = nextFree + current.paidCoins;
+  const next = saveGuestState({
+    ...current,
+    freeCoins: nextFree,
+    coins: balanceAfter,
+    claimedCompensationIds: [...claimed, compensationId].slice(-20),
+    coinHistory: [
+      {
+        id: `g_cmp_${now}_${Math.random().toString(16).slice(2, 6)}`,
+        type: 'grant',
+        amount: reward,
+        balanceAfter,
+        reason: reason.slice(0, 160),
+        orderCode: `CMP-${compensationId.slice(0, 18).toUpperCase()}`,
+        createdAtMs: now,
+      },
+      ...current.coinHistory,
+    ],
+  });
+  return { granted: true, state: next };
+}
+
+export function applyGuestAdminGrant(params: {
+  id: string;
+  kind: 'free' | 'paid';
+  amount: number;
+  reason: string;
+  orderCode: string;
+}): { applied: boolean; state: GuestState } {
+  const current = loadGuestState();
+  const delta = Math.round(params.amount);
+  if (!Number.isFinite(delta) || delta === 0) {
+    return { applied: false, state: current };
+  }
+  if (
+    params.orderCode &&
+    current.coinHistory.some((c) => c.orderCode === params.orderCode)
+  ) {
+    return { applied: false, state: current };
+  }
+  const now = Date.now();
+  const nextFree = params.kind === 'free' ? Math.max(0, current.freeCoins + delta) : current.freeCoins;
+  const nextPaid = params.kind === 'paid' ? Math.max(0, current.paidCoins + delta) : current.paidCoins;
+  const balanceAfter = nextFree + nextPaid;
+  const next = saveGuestState({
+    ...current,
+    freeCoins: nextFree,
+    paidCoins: nextPaid,
+    coins: balanceAfter,
+    coinHistory: [
+      {
+        id: `g_adm_${params.id.slice(-12)}_${now}`,
+        type: delta >= 0 ? 'grant' : 'adjust',
+        amount: delta,
+        balanceAfter,
+        reason: (params.reason || '管理者調整').slice(0, 160),
+        orderCode: params.orderCode.slice(0, 64),
+        createdAtMs: now,
+      },
+      ...current.coinHistory,
+    ],
+  });
+  return { applied: true, state: next };
+}
+
 

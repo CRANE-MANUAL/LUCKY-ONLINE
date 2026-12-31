@@ -81,7 +81,7 @@ service cloud.firestore {
 
     function isValidUserProfile(data, uid) {
       return data.keys().hasAll(['uid', 'displayName', 'shortId', 'coins', 'freeCoins', 'paidCoins', 'tickets', 'totalPlays', 'totalWins', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['uid', 'displayName', 'email', 'shortId', 'coins', 'freeCoins', 'paidCoins', 'tickets', 'totalPlays', 'totalWins', 'rewardPoints', 'totalWonPoints', 'lastRefundedPlayId', 'usedInventoryId', 'lastLoginBonusDate', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'email', 'shortId', 'coins', 'freeCoins', 'paidCoins', 'tickets', 'totalPlays', 'totalWins', 'rewardPoints', 'totalWonPoints', 'lastRefundedPlayId', 'usedInventoryId', 'lastLoginBonusDate', 'lastCompensationId', 'createdAt', 'updatedAt'])
         && data.uid is string && data.uid == uid && isValidId(data.uid)
         && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 64
         && isValidOptionalString(data, 'email', 200)
@@ -97,8 +97,39 @@ service cloud.firestore {
         && isValidOptionalString(data, 'lastRefundedPlayId', 128)
         && isValidOptionalString(data, 'usedInventoryId', 128)
         && isValidOptionalString(data, 'lastLoginBonusDate', 16)
+        && isValidOptionalString(data, 'lastCompensationId', 64)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
+    }
+
+    function isValidGuestProfile(data, guestId) {
+      return data.keys().hasAll(['uid', 'displayName', 'coins', 'freeCoins', 'paidCoins', 'tickets', 'totalPlays', 'totalWins', 'totalWonPoints', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'coins', 'freeCoins', 'paidCoins', 'tickets', 'totalPlays', 'totalWins', 'totalWonPoints', 'lastCompensationId', 'lastSeenAt', 'updatedAt'])
+        && data.uid is string && data.uid == guestId && isGuestId(data.uid)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 64
+        && data.coins is number && data.coins >= 0 && data.coins <= 100000000
+        && data.freeCoins is number && data.freeCoins >= 0 && data.freeCoins <= 100000000
+        && data.paidCoins is number && data.paidCoins >= 0 && data.paidCoins <= 100000000
+        && data.tickets is number && data.tickets >= 0 && data.tickets <= 1000000
+        && data.totalPlays is number && data.totalPlays >= 0 && data.totalPlays <= 10000000
+        && data.totalWins is number && data.totalWins >= 0 && data.totalWins <= 10000000
+        && data.totalWonPoints is number && data.totalWonPoints >= 0 && data.totalWonPoints <= 100000000
+        && isValidOptionalString(data, 'lastCompensationId', 64)
+        && isValidOptionalNumber(data, 'lastSeenAt')
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidGuestGrant(data, grantId) {
+      return data.keys().hasAll(['id', 'guestId', 'kind', 'amount', 'reason', 'orderCode', 'createdByUid', 'createdAt'])
+        && data.keys().hasOnly(['id', 'guestId', 'kind', 'amount', 'reason', 'orderCode', 'createdByUid', 'createdAt'])
+        && data.id is string && data.id == grantId && isValidId(data.id)
+        && data.guestId is string && isGuestId(data.guestId)
+        && data.kind in ['free', 'paid']
+        && data.amount is number && data.amount != 0 && data.amount >= -1000000 && data.amount <= 1000000
+        && data.reason is string && data.reason.size() >= 1 && data.reason.size() <= 160
+        && data.orderCode is string && data.orderCode.size() >= 1 && data.orderCode.size() <= 64
+        && data.createdByUid is string && isValidId(data.createdByUid)
+        && data.createdAt is timestamp;
     }
 
     function isValidBooth(data, boothId) {
@@ -576,6 +607,15 @@ service cloud.firestore {
             && incoming().freeCoins - existing().freeCoins <= 500
             && incoming().coins == incoming().freeCoins + incoming().paidCoins
           )
+          || (
+            // Owner claiming one-time apology compensation (+100,000 LP)
+            isOwner(uid)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['coins', 'freeCoins', 'lastCompensationId', 'updatedAt'])
+            && incoming().lastCompensationId == 'apology_20261231_100k'
+            && existing().get('lastCompensationId', '') != 'apology_20261231_100k'
+            && incoming().freeCoins == existing().freeCoins + 100000
+            && incoming().coins == incoming().freeCoins + incoming().paidCoins
+          )
         );
 
       allow delete: if isValidId(uid) && (isAdmin() || isOwner(uid));
@@ -893,6 +933,19 @@ service cloud.firestore {
                == incoming().amount
           )
           || (
+            // Ledger entry matching the one-time apology compensation (+100,000 LP)
+            incoming().uid == request.auth.uid
+            && incoming().createdByUid == request.auth.uid
+            && incoming().type == 'grant'
+            && incoming().amount == 100000
+            && incoming().orderCode.matches('^CMP-.*')
+            && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('lastCompensationId', '') != 'apology_20261231_100k'
+            && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.lastCompensationId == 'apology_20261231_100k'
+            && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.freeCoins
+               - get(/databases/$(database)/documents/users/$(request.auth.uid)).data.freeCoins
+               == 100000
+          )
+          || (
             isBroadcaster()
             && incoming().createdByUid == request.auth.uid
             && incoming().type in ['refund', 'grant']
@@ -1090,6 +1143,33 @@ service cloud.firestore {
         && isValidFirstWinnerEvent(incoming())
         && incoming().claimedAt == request.time;
       allow update, delete: if false;
+    }
+
+    // ---------- /guests (PII-free presence snapshots for unauthenticated guest players) ----------
+    match /guests/{guestId} {
+      allow get: if isGuestId(guestId) && (isAdmin() || !isSignedIn());
+      allow list: if isAdmin();
+      allow create, update: if isGuestId(guestId)
+        && !isSignedIn()
+        && isValidGuestProfile(incoming(), guestId)
+        && incoming().updatedAt == request.time;
+      allow delete: if isGuestId(guestId) && isAdmin();
+    }
+
+    // ---------- /guestGrants (pending admin LP grants delivered to unauthenticated guest devices) ----------
+    match /guestGrants/{grantId} {
+      allow get: if isValidId(grantId)
+        && (isAdmin() || (!isSignedIn() && isGuestId(existing().guestId)));
+      allow list: if isAdmin()
+        || (!isSignedIn() && isGuestId(resource.data.guestId));
+      allow create: if isValidId(grantId)
+        && isAdmin()
+        && isValidGuestGrant(incoming(), grantId)
+        && incoming().createdByUid == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isValidId(grantId)
+        && (isAdmin() || (!isSignedIn() && isGuestId(existing().guestId)));
     }
   }
 }

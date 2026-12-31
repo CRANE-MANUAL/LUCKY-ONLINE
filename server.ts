@@ -208,7 +208,7 @@ const webrtcTickets = new Map<string, WebRtcTicket>();
 const webrtcRooms = new Map<string, WebRtcBoothRoom>();
 
 const MAX_VIEWERS_PER_BOOTH = 15;
-const GUEST_JUDGMENT_TTL_MS = 5 * 60 * 1000;
+const GUEST_JUDGMENT_TTL_MS = 30 * 60 * 1000;
 
 interface GuestJudgmentRecord {
   id: string;

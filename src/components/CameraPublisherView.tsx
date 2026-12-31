@@ -64,12 +64,37 @@ interface WakeLockSentinelLike {
 export function CameraPublisherView() {
   const { firebaseUser, isAdmin, isBroadcaster, booths, prizes, items, characters, settings, winRewardPoints, navigate, showToast } = useApp();
 
-  const getAuthoritativeRewardRange = useCallback(
-    (prizeId?: string | null) => {
-      const matched = prizeId ? prizes.find((p) => p.id === prizeId) : undefined;
-      return getPrizeRewardRange(matched, winRewardPoints);
+  const resolvePrizeForJudgment = useCallback(
+    (prizeId?: string | null, prizeName?: string | null) => {
+      if (prizeId) {
+        const byId = prizes.find((p) => p.id === prizeId);
+        if (byId) return byId;
+      }
+      const cleanName = (prizeName || '').trim();
+      if (cleanName) {
+        const byName = prizes.find((p) => p.title.trim() === cleanName);
+        if (byName) return byName;
+      }
+      return undefined;
     },
-    [prizes, winRewardPoints]
+    [prizes]
+  );
+
+  const getAuthoritativeRewardRange = useCallback(
+    (prizeId?: string | null, prizeName?: string | null, fallbackRewardPoints?: number | null) => {
+      const matched = resolvePrizeForJudgment(prizeId, prizeName);
+      if (matched) {
+        return getPrizeRewardRange(matched, winRewardPoints);
+      }
+      const safeGlobal =
+        typeof winRewardPoints === 'number' && winRewardPoints > 0
+          ? winRewardPoints
+          : typeof fallbackRewardPoints === 'number' && fallbackRewardPoints > 0
+            ? fallbackRewardPoints
+            : winRewardPoints;
+      return getPrizeRewardRange(undefined, safeGlobal);
+    },
+    [resolvePrizeForJudgment, winRewardPoints]
   );
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
@@ -559,7 +584,7 @@ export function CameraPublisherView() {
   ) => {
     if (!firebaseUser) return;
     setJudgingId(item.id);
-    const rewardRange = getAuthoritativeRewardRange(item.prizeId);
+    const rewardRange = getAuthoritativeRewardRange(item.prizeId, item.prizeName, item.rewardPoints);
     const pts = outcome === 'won' ? rollRewardPoints(rewardRange) : rewardRange.min;
     try {
       if (outcome === 'refund') {
@@ -640,7 +665,7 @@ export function CameraPublisherView() {
       const won = outcome === 'won';
       if (won) {
         const awardPts = Math.max(0, Math.min(100_000, Math.round(pts)));
-        const matchedPrize = item.prizeId ? prizes.find((p) => p.id === item.prizeId) : undefined;
+        const matchedPrize = resolvePrizeForJudgment(item.prizeId, item.prizeName);
         const rewardItemDef = matchedPrize?.rewardItemId
           ? items.find((i) => i.id === matchedPrize.rewardItemId)
           : undefined;
@@ -841,9 +866,9 @@ export function CameraPublisherView() {
   ) => {
     if (!firebaseUser) return;
     setJudgingId(item.id);
-    const rewardRange = getAuthoritativeRewardRange(item.prizeId);
+    const rewardRange = getAuthoritativeRewardRange(item.prizeId, item.prizeName, item.rewardPoints);
     const pts = outcome === 'won' ? rollRewardPoints(rewardRange) : rewardRange.min;
-    const matchedPrize = item.prizeId ? prizes.find((p) => p.id === item.prizeId) : undefined;
+    const matchedPrize = resolvePrizeForJudgment(item.prizeId, item.prizeName);
     const rewardItemDef = outcome === 'won' && matchedPrize?.rewardItemId
       ? items.find((i) => i.id === matchedPrize.rewardItemId)
       : undefined;

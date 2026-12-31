@@ -33,6 +33,7 @@ import {
   collection,
   deleteDoc,
   doc,
+  getDocs,
   limit,
   onSnapshot,
   query,
@@ -65,9 +66,10 @@ import {
   SUPPORT_STATUS_OPTIONS,
 } from '../lib/supportStatus';
 import { getAssistKey } from '../lib/assistKey';
-import { formatRewardRange, getPrizeRewardRange } from '../lib/rewardPoints';
+import { formatRewardRange, getPrizeRewardRange, rollRewardPoints } from '../lib/rewardPoints';
+import { APOLOGY_COMPENSATION_ID } from '../lib/compensation';
 import { isAfter2027StartJst, tryClaimFirstWinner2027 } from '../lib/firstWinner2027';
-import { AssistMode, Booth, BoothStatus, NoticeCategory, Prize, PrizeType, SupportRequest, SupportRequestStatus, UserProfile } from '../types';
+import { AssistMode, Booth, BoothStatus, GuestProfile, LeaderboardEntry, NoticeCategory, Prize, PrizeType, SupportRequest, SupportRequestStatus, UserProfile } from '../types';
 import { AdminCharactersTab, AdminItemsTab } from './AdminCatalogTabs';
 import { AdminDesignTab } from './AdminDesignTab';
 
@@ -83,6 +85,7 @@ export function AdminView() {
     characters,
     notices,
     settings,
+    winRewardPoints,
     setLastWinInfo,
     navigate,
     showToast,
@@ -90,6 +93,9 @@ export function AdminView() {
 
   const [tab, setTab] = useState<AdminTab>('booths');
   const [users, setUsers] = useState<UserProfile[]>([]);
+  const [guests, setGuests] = useState<GuestProfile[]>([]);
+  const [historicalGuestRankings, setHistoricalGuestRankings] = useState<LeaderboardEntry[]>([]);
+  const [userTypeFilter, setUserTypeFilter] = useState<'all' | 'member' | 'guest'>('all');
   const [userSearch, setUserSearch] = useState('');
   const [usersError, setUsersError] = useState('');
   const [broadcasterIds, setBroadcasterIds] = useState<Set<string>>(new Set());
@@ -215,6 +221,39 @@ export function AdminView() {
       }
     );
     return unsub;
+  }, [isAdmin]);
+
+  useEffect(() => {
+    if (!isAdmin) return;
+    const unsub = onSnapshot(
+      query(collection(db, 'guests'), limit(200)),
+      (snap) => {
+        const list = snap.docs.map((d) => ({ ...(d.data() as GuestProfile), uid: d.id }));
+        list.sort((a, b) => (b.lastSeenAt || b.updatedAt?.toMillis?.() || 0) - (a.lastSeenAt || a.updatedAt?.toMillis?.() || 0));
+        setGuests(list);
+      },
+      (err) => {
+        console.warn('Admin guests listener error:', err.message);
+      }
+    );
+    return unsub;
+  }, [isAdmin]);
+
+  useEffect(() => {
+    if (!isAdmin) return;
+    let cancelled = false;
+    getDocs(query(collection(db, 'rankings'), limit(200)))
+      .then((snap) => {
+        if (cancelled) return;
+        const guestRows = snap.docs
+          .map((d) => ({ ...(d.data() as LeaderboardEntry), uid: d.id }))
+          .filter((r) => r.uid.startsWith('guest_'));
+        setHistoricalGuestRankings(guestRows);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
   }, [isAdmin]);
 
   useEffect(() => {
@@ -658,14 +697,40 @@ export function AdminView() {
     }
   };
 
-  // Grant Coins atomically
+  // Grant Coins atomically (supports both signed-in members and unauthenticated guests)
   const handleGrantCoins = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!grantUid || !grantAmount) {
+    if (!grantUid || !grantAmount || !firebaseUser) {
       showToast('対象ユーザーと付与コイン数を入力してください。', 'error');
       return;
     }
     const delta = Math.round(grantAmount);
+    if (delta === 0) {
+      showToast('0 以外の増減数を入力してください。', 'error');
+      return;
+    }
+    if (grantUid.startsWith('guest_')) {
+      const grantId = `gg_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`;
+      try {
+        await setDoc(doc(db, 'guestGrants', grantId), {
+          id: grantId,
+          guestId: grantUid,
+          kind: grantKind,
+          amount: Math.max(-1_000_000, Math.min(1_000_000, delta)),
+          reason: (grantReason.trim() || '管理者調整').slice(0, 160),
+          orderCode: generateOrderCode('ADM'),
+          createdByUid: firebaseUser.uid,
+          createdAt: serverTimestamp(),
+        });
+        showToast(
+          `ゲストへの ${delta >= 0 ? '+' : ''}${delta.toLocaleString()} LP 付与を予約しました（次回アクセス時に自動反映）。`,
+          'success'
+        );
+      } catch (err) {
+        handleFirestoreError(err, OperationType.WRITE, `guestGrants/${grantId}`);
+      }
+      return;
+    }
     const txId = `tx_${Date.now()}_${Math.random().toString(16).slice(2, 6)}`;
     try {
       await runTransaction(db, async (trx) => {
@@ -813,6 +878,11 @@ export function AdminView() {
   const handleConfirmWin = async (req: SupportRequest) => {
     try {
       if (normalizeSupportStatus(req.status) === 'resolved') return;
+      const matchedPrize =
+        (req.prizeId ? prizes.find((p) => p.id === req.prizeId) : undefined) ||
+        (req.prizeName ? prizes.find((p) => p.title.trim() === req.prizeName!.trim()) : undefined);
+      const rewardRange = getPrizeRewardRange(matchedPrize, winRewardPoints);
+      const awardPts = Math.max(0, Math.min(100_000, rollRewardPoints(rewardRange)));
       const isGuestReq = req.uid.startsWith('guest_');
       if (isGuestReq) {
         let isFirstWinner2027 = false;
@@ -824,7 +894,7 @@ export function AdminView() {
             sessionId: req.sessionId || undefined,
             boothId: req.boothId,
             boothName: req.boothName,
-            prizeName: req.prizeName || '',
+            prizeName: req.prizeName || matchedPrize?.title || '',
           });
         }
         await updateDoc(doc(db, 'supportRequests', req.id), {
@@ -850,9 +920,9 @@ export function AdminView() {
               body: JSON.stringify({
                 uid: req.uid,
                 boothId: req.boothId,
-                prizeId: req.prizeId || undefined,
+                prizeId: req.prizeId || matchedPrize?.id || undefined,
                 sessionId: req.sessionId || undefined,
-                points: 0,
+                points: awardPts,
                 ...(isFirstWinner2027 ? { isFirstWinner2027: true } : {}),
               }),
             }),
@@ -866,7 +936,10 @@ export function AdminView() {
             }),
           ]).catch(() => {});
         }
-        showToast(`${req.displayName}（ゲスト）の獲得を確定しました。`, 'success');
+        showToast(
+          `${req.displayName}（ゲスト）の獲得を確定しました（+${awardPts.toLocaleString()} LP）。`,
+          'success'
+        );
         return;
       }
       if (isAfter2027StartJst()) {
@@ -877,7 +950,7 @@ export function AdminView() {
           sessionId: req.sessionId || undefined,
           boothId: req.boothId,
           boothName: req.boothName,
-          prizeName: req.prizeName || '',
+          prizeName: req.prizeName || matchedPrize?.title || '',
         });
       }
       await runTransaction(db, async (trx) => {
@@ -887,9 +960,7 @@ export function AdminView() {
         const [userSnap, rankSnap] = await Promise.all([trx.get(userRef), trx.get(rankRef)]);
         const histRef = req.historyId ? doc(db, 'playHistory', req.historyId) : null;
         const histSnap = histRef ? await trx.get(histRef) : null;
-        const matchedPrizeId =
-          req.prizeId ||
-          (req.prizeName ? prizes.find((p) => p.title === req.prizeName)?.id : undefined);
+        const matchedPrizeId = req.prizeId || matchedPrize?.id;
         const assistDocKey = getAssistKey(req.boothId, matchedPrizeId);
         const assistRef = assistDocKey ? doc(db, 'users', req.uid, 'assistProgress', assistDocKey) : null;
         const assistSnap = assistRef ? await trx.get(assistRef) : null;
@@ -897,11 +968,33 @@ export function AdminView() {
         if (userSnap.exists()) {
           const u = userSnap.data() as UserProfile;
           const nextWins = (u.totalWins || 0) + 1;
-          const nextWonPoints = u.totalWonPoints || 0;
+          const nextFree = (u.freeCoins || 0) + awardPts;
+          const nextPaid = u.paidCoins || 0;
+          const nextCoins = nextFree + nextPaid;
+          const nextWonPoints = (u.totalWonPoints || 0) + awardPts;
           trx.update(userRef, {
             totalWins: nextWins,
+            totalWonPoints: nextWonPoints,
+            freeCoins: nextFree,
+            coins: nextCoins,
             updatedAt: serverTimestamp(),
           });
+          if (awardPts > 0 && firebaseUser) {
+            const txId = `win_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`;
+            trx.set(doc(db, 'coinHistory', txId), {
+              id: txId,
+              uid: req.uid,
+              type: 'grant',
+              amount: awardPts,
+              balanceAfter: nextCoins,
+              reason: `${req.prizeName || matchedPrize?.title || req.boothName} 獲得報酬`.slice(0, 160),
+              orderCode: generateOrderCode('WIN'),
+              boothId: req.boothId,
+              createdByUid: firebaseUser.uid,
+              createdAt: serverTimestamp(),
+              expiresAt: createHistoryExpiresAt(),
+            });
+          }
           const rankingPayload = {
             uid: req.uid,
             displayName: (u.displayName || req.displayName || 'user').slice(0, 64),
@@ -964,7 +1057,10 @@ export function AdminView() {
           // ignore non-critical sync error
         }
       }
-      showToast(`${req.displayName} の獲得を確定しました。`, 'success');
+      showToast(
+        `${req.displayName} の獲得を確定しました（+${awardPts.toLocaleString()} LP）。`,
+        'success'
+      );
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, `supportRequests/${req.id}`);
     }
@@ -1662,111 +1758,211 @@ export function AdminView() {
       )}
 
       {/* Users & Coin Grant Tab */}
-      {tab === 'users' && (
-        <div className="grid grid-cols-1 lg:grid-cols-[360px_minmax(0,1fr)] gap-5">
-          <form onSubmit={handleGrantCoins} className="order-2 lg:order-1 bg-[#23232b] border border-white/10 rounded-2xl p-4 space-y-3 text-xs h-fit">
-            <h2 className="text-sm font-bold text-white flex items-center gap-1.5">
-              <Coins className="w-4 h-4 text-violet-400" />
-              ユーザーへのコイン付与・調整
-            </h2>
-            <label className="block space-y-1">
-              <span className="text-zinc-300">対象ユーザー</span>
-              <select
-                value={grantUid}
-                onChange={(e) => setGrantUid(e.target.value)}
-                required
-                className="w-full min-h-[40px] px-3 rounded-xl bg-[#18181f] border border-white/10 text-white"
-              >
-                <option value="">選択してください</option>
-                {users.map((u) => (
-                  <option key={u.uid} value={u.uid}>
-                    {u.displayName} ({u.shortId}) — {u.coins} LP
-                  </option>
-                ))}
-              </select>
-            </label>
-            <div className="grid grid-cols-2 gap-2.5">
-              <label className="space-y-1">
-                <span className="text-zinc-300">種別</span>
+      {tab === 'users' && (() => {
+        const guestIdsSeen = new Set(guests.map((g) => g.uid));
+        type UnifiedRow =
+          | { kind: 'member'; uid: string; displayName: string; email?: string; shortId: string; coins: number; freeCoins: number; paidCoins: number; totalPlays: number; totalWins: number; lastCompensationId?: string; memberRef: UserProfile }
+          | { kind: 'guest'; uid: string; displayName: string; email?: string; shortId: string; coins: number; freeCoins: number; paidCoins: number; totalPlays: number; totalWins: number; lastCompensationId?: string; lastSeenAt?: number }
+          | { kind: 'guest_history'; uid: string; displayName: string; email?: string; shortId: string; coins: number; freeCoins: number; paidCoins: number; totalPlays: number; totalWins: number; lastCompensationId?: string; lastSeenAt?: number };
+
+        const memberRows: UnifiedRow[] = users.map((u) => ({
+          kind: 'member',
+          uid: u.uid,
+          displayName: u.displayName,
+          email: u.email,
+          shortId: u.shortId,
+          coins: u.coins,
+          freeCoins: u.freeCoins,
+          paidCoins: u.paidCoins,
+          totalPlays: u.totalPlays || 0,
+          totalWins: u.totalWins || 0,
+          lastCompensationId: u.lastCompensationId,
+          memberRef: u,
+        }));
+        const guestRows: UnifiedRow[] = guests.map((g) => ({
+          kind: 'guest',
+          uid: g.uid,
+          displayName: g.displayName,
+          shortId: g.uid.replace(/^guest_/, '').slice(0, 6).toUpperCase(),
+          coins: g.coins,
+          freeCoins: g.freeCoins,
+          paidCoins: g.paidCoins,
+          totalPlays: g.totalPlays || 0,
+          totalWins: g.totalWins || 0,
+          lastCompensationId: g.lastCompensationId,
+          lastSeenAt: g.lastSeenAt || g.updatedAt?.toMillis?.() || 0,
+        }));
+        const historyGuestRows: UnifiedRow[] = historicalGuestRankings
+          .filter((r) => !guestIdsSeen.has(r.uid))
+          .map((r) => ({
+            kind: 'guest_history',
+            uid: r.uid,
+            displayName: r.displayName,
+            shortId: r.uid.replace(/^guest_/, '').slice(0, 6).toUpperCase(),
+            coins: 0,
+            freeCoins: 0,
+            paidCoins: 0,
+            totalPlays: 0,
+            totalWins: r.totalWins || 0,
+            lastSeenAt: r.updatedAt?.toMillis?.() || 0,
+          }));
+        const allRows: UnifiedRow[] = [...memberRows, ...guestRows, ...historyGuestRows];
+        const totalGuestCount = guestRows.length + historyGuestRows.length;
+        const kw = userSearch.trim().toLowerCase();
+        const filteredRows = allRows.filter((row) => {
+          if (userTypeFilter === 'member' && row.kind !== 'member') return false;
+          if (userTypeFilter === 'guest' && row.kind === 'member') return false;
+          if (!kw) return true;
+          return (
+            (row.displayName || '').toLowerCase().includes(kw) ||
+            (row.email || '').toLowerCase().includes(kw) ||
+            (row.shortId || '').toLowerCase().includes(kw) ||
+            row.uid.toLowerCase().includes(kw)
+          );
+        });
+
+        return (
+          <div className="grid grid-cols-1 lg:grid-cols-[360px_minmax(0,1fr)] gap-5">
+            <form onSubmit={handleGrantCoins} className="order-2 lg:order-1 bg-[#23232b] border border-white/10 rounded-2xl p-4 space-y-3 text-xs h-fit">
+              <h2 className="text-sm font-bold text-white flex items-center gap-1.5">
+                <Coins className="w-4 h-4 text-violet-400" />
+                ユーザーへのコイン付与・調整
+              </h2>
+              <label className="block space-y-1">
+                <span className="text-zinc-300">対象ユーザー（会員・ゲスト）</span>
                 <select
-                  value={grantKind}
-                  onChange={(e) => setGrantKind(e.target.value as 'free' | 'paid')}
+                  value={grantUid}
+                  onChange={(e) => setGrantUid(e.target.value)}
+                  required
                   className="w-full min-h-[40px] px-3 rounded-xl bg-[#18181f] border border-white/10 text-white"
                 >
-                  <option value="free">無償LP</option>
-                  <option value="paid">有償LP</option>
+                  <option value="">選択してください</option>
+                  {allRows.map((u) => (
+                    <option key={u.uid} value={u.uid}>
+                      {u.kind === 'member' ? '[会員]' : '[ゲスト]'} {u.displayName} ({u.shortId})
+                      {u.kind === 'guest_history' ? ' — 履歴のみ' : ` — ${u.coins.toLocaleString()} LP`}
+                    </option>
+                  ))}
                 </select>
               </label>
-              <label className="space-y-1">
-                <span className="text-zinc-300">増減数（LP）</span>
+              <div className="grid grid-cols-2 gap-2.5">
+                <label className="space-y-1">
+                  <span className="text-zinc-300">種別</span>
+                  <select
+                    value={grantKind}
+                    onChange={(e) => setGrantKind(e.target.value as 'free' | 'paid')}
+                    className="w-full min-h-[40px] px-3 rounded-xl bg-[#18181f] border border-white/10 text-white"
+                  >
+                    <option value="free">無償LP</option>
+                    <option value="paid">有償LP</option>
+                  </select>
+                </label>
+                <label className="space-y-1">
+                  <span className="text-zinc-300">増減数（LP）</span>
+                  <input
+                    type="number"
+                    value={grantAmount}
+                    onChange={(e) => setGrantAmount(Number(e.target.value))}
+                    required
+                    className="w-full min-h-[40px] px-3 rounded-xl bg-[#18181f] border border-white/10 text-white tabular-nums"
+                  />
+                </label>
+              </div>
+              <label className="block space-y-1">
+                <span className="text-zinc-300">理由</span>
                 <input
-                  type="number"
-                  value={grantAmount}
-                  onChange={(e) => setGrantAmount(Number(e.target.value))}
-                  required
-                  className="w-full min-h-[40px] px-3 rounded-xl bg-[#18181f] border border-white/10 text-white tabular-nums"
+                  value={grantReason}
+                  onChange={(e) => setGrantReason(e.target.value)}
+                  className="w-full min-h-[40px] px-3 rounded-xl bg-[#18181f] border border-white/10 text-white"
                 />
               </label>
-            </div>
-            <label className="block space-y-1">
-              <span className="text-zinc-300">理由</span>
-              <input
-                value={grantReason}
-                onChange={(e) => setGrantReason(e.target.value)}
-                className="w-full min-h-[40px] px-3 rounded-xl bg-[#18181f] border border-white/10 text-white"
-              />
-            </label>
-            <button type="submit" className="w-full min-h-[44px] rounded-xl bg-violet-600 hover:bg-violet-500 text-white font-semibold">
-              コイン残高を更新
-            </button>
-          </form>
+              <button type="submit" className="w-full min-h-[44px] rounded-xl bg-violet-600 hover:bg-violet-500 text-white font-semibold">
+                {grantUid.startsWith('guest_') ? 'ゲストへ付与を予約' : 'コイン残高を更新'}
+              </button>
+              {grantUid.startsWith('guest_') && (
+                <p className="text-[11px] text-amber-200/90 leading-relaxed">
+                  ゲストユーザーへの付与は、対象端末が次にサイトを開くか再読み込みしたタイミングで自動反映されます。
+                </p>
+              )}
+            </form>
 
-          <div className="order-1 lg:order-2 space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <h2 className="text-sm font-bold text-white flex items-center gap-1.5">
-                <Users className="w-4 h-4 text-violet-400" />
-                ユーザー一覧（{users.length}人）
-              </h2>
-              <input
-                type="search"
-                value={userSearch}
-                onChange={(e) => setUserSearch(e.target.value)}
-                placeholder="名前・メールで検索"
-                className="min-h-[36px] px-3 rounded-lg bg-[#23232b] border border-white/10 text-xs text-white placeholder:text-zinc-500 focus:outline-none focus:border-violet-500"
-              />
-            </div>
-
-            {usersError && (
-              <p className="text-xs text-red-300 bg-red-500/10 border border-red-500/30 rounded-xl p-3">
-                {usersError}
-              </p>
-            )}
-
-            {users.length === 0 && !usersError ? (
-              <div className="bg-[#23232b] border border-white/10 rounded-xl p-6 text-center text-xs text-zinc-400">
-                登録されているユーザーはまだいません。
+            <div className="order-1 lg:order-2 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="text-sm font-bold text-white flex items-center gap-1.5">
+                  <Users className="w-4 h-4 text-violet-400" />
+                  ユーザー一覧（全{allRows.length}人 / 会員{memberRows.length}・ゲスト{totalGuestCount}）
+                </h2>
+                <input
+                  type="search"
+                  value={userSearch}
+                  onChange={(e) => setUserSearch(e.target.value)}
+                  placeholder="名前・ID・メールで検索"
+                  className="min-h-[36px] px-3 rounded-lg bg-[#23232b] border border-white/10 text-xs text-white placeholder:text-zinc-500 focus:outline-none focus:border-violet-500"
+                />
               </div>
-            ) : (
-              <div className="space-y-2.5">
-                {users
-                  .filter((u) => {
-                    const kw = userSearch.trim().toLowerCase();
-                    if (!kw) return true;
-                    return (
-                      (u.displayName || '').toLowerCase().includes(kw) ||
-                      (u.email || '').toLowerCase().includes(kw) ||
-                      (u.shortId || '').toLowerCase().includes(kw)
-                    );
-                  })
-                  .map((u) => {
-                    const hasBroadcaster = broadcasterIds.has(u.uid);
+
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                {(
+                  [
+                    { id: 'all', label: `すべて (${allRows.length})` },
+                    { id: 'member', label: `会員 (${memberRows.length})` },
+                    { id: 'guest', label: `ゲスト (${totalGuestCount})` },
+                  ] as const
+                ).map((f) => (
+                  <button
+                    key={f.id}
+                    type="button"
+                    onClick={() => setUserTypeFilter(f.id)}
+                    className={`min-h-[32px] px-3 rounded-lg font-semibold transition-colors ${
+                      userTypeFilter === f.id
+                        ? 'bg-violet-600 text-white'
+                        : 'bg-[#23232b] border border-white/10 text-zinc-300 hover:bg-white/10'
+                    }`}
+                  >
+                    {f.label}
+                  </button>
+                ))}
+              </div>
+
+              {usersError && (
+                <p className="text-xs text-red-300 bg-red-500/10 border border-red-500/30 rounded-xl p-3">
+                  {usersError}
+                </p>
+              )}
+
+              {filteredRows.length === 0 && !usersError ? (
+                <div className="bg-[#23232b] border border-white/10 rounded-xl p-6 text-center text-xs text-zinc-400">
+                  該当するユーザーはまだいません。
+                </div>
+              ) : (
+                <div className="space-y-2.5">
+                  {filteredRows.map((u) => {
+                    const isMember = u.kind === 'member';
+                    const hasBroadcaster = isMember && broadcasterIds.has(u.uid);
+                    const hasComp = u.lastCompensationId === APOLOGY_COMPENSATION_ID;
                     return (
                       <div key={u.uid} className="bg-[#23232b] border border-white/10 rounded-xl p-3.5 flex flex-wrap items-center justify-between gap-3 text-xs">
-                        <div className="min-w-0 flex-1">
+                        <div className="min-w-0 flex-1 space-y-0.5">
                           <p className="font-bold text-white flex flex-wrap items-center gap-2">
-                            <Users className="w-3.5 h-3.5 text-violet-400 shrink-0" />
+                            <Users className={`w-3.5 h-3.5 shrink-0 ${isMember ? 'text-violet-400' : 'text-amber-300'}`} />
                             <span className="truncate">{u.displayName}</span>
                             <span className="font-mono text-zinc-500">{u.shortId}</span>
+                            <span
+                              className={`text-[10px] font-semibold px-1.5 py-0.5 rounded ${
+                                u.kind === 'member'
+                                  ? 'bg-violet-500/20 text-violet-200'
+                                  : u.kind === 'guest'
+                                    ? 'bg-amber-500/20 text-amber-200'
+                                    : 'bg-zinc-600/40 text-zinc-300'
+                              }`}
+                            >
+                              {u.kind === 'member' ? '会員' : u.kind === 'guest' ? 'ゲスト' : 'ゲスト（履歴）'}
+                            </span>
+                            {hasComp && (
+                              <span className="text-[10px] font-semibold text-emerald-300 bg-emerald-500/15 px-1.5 py-0.5 rounded">
+                                お詫び補填済
+                              </span>
+                            )}
                             {hasBroadcaster && (
                               <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-300">
                                 <Video className="w-3 h-3" />
@@ -1774,35 +1970,50 @@ export function AdminView() {
                               </span>
                             )}
                           </p>
-                          <p className="text-zinc-400 truncate">{u.email}</p>
+                          <p className="text-zinc-400 truncate">
+                            {isMember
+                              ? u.email
+                              : u.kind === 'guest'
+                                ? `ID: ${u.uid} ・ 獲得 ${u.totalWins} 回${u.lastSeenAt ? ` ・ 最終更新 ${new Date(u.lastSeenAt).toLocaleString('ja-JP')}` : ''}`
+                                : `ID: ${u.uid} ・ 獲得 ${u.totalWins} 回（ランキング履歴）`}
+                          </p>
                         </div>
                         <div className="flex items-center gap-3 shrink-0">
-                          <button
-                            type="button"
-                            disabled={togglingBroadcasterUid === u.uid}
-                            onClick={() => handleToggleBroadcaster(u)}
-                            className={`min-h-[36px] px-3 rounded-lg text-[11px] font-semibold inline-flex items-center gap-1.5 transition-colors disabled:opacity-50 whitespace-nowrap ${
-                              hasBroadcaster
-                                ? 'bg-emerald-500/15 hover:bg-red-500/20 text-emerald-300 hover:text-red-300 border border-emerald-500/30 hover:border-red-500/30'
-                                : 'bg-[#2f2f3b] hover:bg-violet-600 text-zinc-200 hover:text-white border border-white/10'
-                            }`}
-                          >
-                            <Video className="w-3.5 h-3.5" />
-                            {hasBroadcaster ? '配信権限を解除' : '配信権限を付与'}
-                          </button>
+                          {isMember && (
+                            <button
+                              type="button"
+                              disabled={togglingBroadcasterUid === u.uid}
+                              onClick={() => handleToggleBroadcaster(u.memberRef)}
+                              className={`min-h-[36px] px-3 rounded-lg text-[11px] font-semibold inline-flex items-center gap-1.5 transition-colors disabled:opacity-50 whitespace-nowrap ${
+                                hasBroadcaster
+                                  ? 'bg-emerald-500/15 hover:bg-red-500/20 text-emerald-300 hover:text-red-300 border border-emerald-500/30 hover:border-red-500/30'
+                                  : 'bg-[#2f2f3b] hover:bg-violet-600 text-zinc-200 hover:text-white border border-white/10'
+                              }`}
+                            >
+                              <Video className="w-3.5 h-3.5" />
+                              {hasBroadcaster ? '配信権限を解除' : '配信権限を付与'}
+                            </button>
+                          )}
                           <div className="text-right tabular-nums">
-                            <p className="font-mono font-bold text-violet-300">{u.coins} LP</p>
-                            <p className="text-[10px] text-zinc-500">有償:{u.paidCoins} / 無償:{u.freeCoins}</p>
+                            {u.kind === 'guest_history' ? (
+                              <p className="text-[11px] text-zinc-400">残高同期待ち</p>
+                            ) : (
+                              <>
+                                <p className="font-mono font-bold text-violet-300">{u.coins.toLocaleString()} LP</p>
+                                <p className="text-[10px] text-zinc-500">有償:{u.paidCoins.toLocaleString()} / 無償:{u.freeCoins.toLocaleString()}</p>
+                              </>
+                            )}
                           </div>
                         </div>
                       </div>
                     );
                   })}
-              </div>
-            )}
+                </div>
+              )}
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* Support Requests Tab */}
       {tab === 'support' && (

@@ -42,10 +42,47 @@
         "lastRefundedPlayId": { "type": "string", "maxLength": 128 },
         "usedInventoryId": { "type": "string", "maxLength": 128 },
         "lastLoginBonusDate": { "type": "string", "maxLength": 16 },
+        "lastCompensationId": { "type": "string", "maxLength": 64 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "displayName", "shortId", "coins", "freeCoins", "paidCoins", "tickets", "totalPlays", "totalWins", "createdAt", "updatedAt"]
+    },
+    "GuestProfile": {
+      "title": "GuestProfile",
+      "description": "PII-free presence and balance snapshot for unauthenticated guest players so admins can list and support them.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 14, "maxLength": 70, "pattern": "^guest_[a-zA-Z0-9_\\-]{8,64}$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "coins": { "type": "number" },
+        "freeCoins": { "type": "number" },
+        "paidCoins": { "type": "number" },
+        "tickets": { "type": "number" },
+        "totalPlays": { "type": "number" },
+        "totalWins": { "type": "number" },
+        "totalWonPoints": { "type": "number" },
+        "lastCompensationId": { "type": "string", "maxLength": 64 },
+        "lastSeenAt": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "coins", "freeCoins", "paidCoins", "tickets", "totalPlays", "totalWins", "totalWonPoints", "updatedAt"]
+    },
+    "GuestGrant": {
+      "title": "GuestGrant",
+      "description": "Pending admin LP grant or adjustment delivered to an unauthenticated guest device.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "guestId": { "type": "string", "minLength": 14, "maxLength": 70, "pattern": "^guest_[a-zA-Z0-9_\\-]{8,64}$" },
+        "kind": { "type": "string", "enum": ["free", "paid"] },
+        "amount": { "type": "number" },
+        "reason": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "orderCode": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "createdByUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "guestId", "kind", "amount", "reason", "orderCode", "createdByUid", "createdAt"]
     },
     "Booth": {
       "title": "Booth",
@@ -506,6 +543,14 @@
     "/events/{eventId}": {
       "schema": { "$ref": "#/entities/FirstWinnerEvent" },
       "description": "Write-once special event locks such as /events/first_winner_2027 enforced by server time."
+    },
+    "/guests/{guestId}": {
+      "schema": { "$ref": "#/entities/GuestProfile" },
+      "description": "PII-free unauthenticated guest profiles synced for admin visibility."
+    },
+    "/guestGrants/{grantId}": {
+      "schema": { "$ref": "#/entities/GuestGrant" },
+      "description": "Pending admin LP grant/adjustment records delivered to guest devices."
     }
   }
 }

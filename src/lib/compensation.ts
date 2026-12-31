@@ -1,0 +1,3 @@
+export const APOLOGY_COMPENSATION_ID = 'apology_20261231_100k';
+export const APOLOGY_COMPENSATION_AMOUNT = 100_000;
+export const APOLOGY_COMPENSATION_REASON = '不具合のお詫び補填（100,000 LP）';

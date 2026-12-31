@@ -5,6 +5,7 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  getDocs,
   limit,
   onSnapshot,
   orderBy,
@@ -29,8 +30,10 @@ import {
 } from '../lib/firebase';
 import {
   addGuestInventoryItem,
+  applyGuestAdminGrant,
   applyGuestRefund,
   applyGuestWinReward,
+  claimGuestCompensation,
   claimGuestLoginBonus,
   clearGuestDataAfterTransfer,
   generateDefaultUserName,
@@ -39,6 +42,11 @@ import {
   resetGuestAssistCount,
   unlockGuestCharacter,
 } from '../lib/guestStore';
+import {
+  APOLOGY_COMPENSATION_AMOUNT,
+  APOLOGY_COMPENSATION_ID,
+  APOLOGY_COMPENSATION_REASON,
+} from '../lib/compensation';
 import { cleanupExpiredHistory, createHistoryExpiresAt } from '../lib/historyCleanup';
 import { getTodayJstKey } from '../lib/loginBonus';
 import {
@@ -61,6 +69,7 @@ import {
   CharacterDefinition,
   CoinHistory,
   GlobalSettings,
+  GuestGrant,
   InventoryItem,
   ItemDefinition,
   ItemRarity,
@@ -275,6 +284,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const prevInvMapRef = useRef<Map<string, number>>(new Map());
   const coinTxInitializedRef = useRef<string | null>(null);
   const seenCoinTxRef = useRef<Set<string>>(new Set());
+  const claimedCompensationUidRef = useRef<string | null>(null);
+  const claimedGuestCompRef = useRef<string | null>(null);
+  const syncedGuestProfileRef = useRef<string>('');
   const autoOpenedBonusRef = useRef(false);
   const routeRef = useRef<RouteId>(route);
   const playLockedRef = useRef(false);
@@ -703,6 +715,196 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     void syncGuestRanking(guestState);
   }, [authReady, firebaseUser, guestState.uid, guestState.displayName, guestState.totalWins, guestState.totalWonPoints]);
 
+  // One-time apology compensation (+100,000 LP) for signed-in members
+  useEffect(() => {
+    if (!authReady || !firebaseUser || !profile) return;
+    if ((profile.rewardPoints || 0) > 0) return; // wait for legacy migration first
+    const uid = firebaseUser.uid;
+    if (profile.lastCompensationId === APOLOGY_COMPENSATION_ID) {
+      claimedCompensationUidRef.current = uid;
+      return;
+    }
+    if (claimedCompensationUidRef.current === uid) return;
+    claimedCompensationUidRef.current = uid;
+
+    const grantCompensation = async () => {
+      try {
+        let granted = false;
+        await runTransaction(db, async (trx) => {
+          const userRef = doc(db, 'users', uid);
+          const snap = await trx.get(userRef);
+          if (!snap.exists()) return;
+          const u = snap.data() as UserProfile;
+          if (u.lastCompensationId === APOLOGY_COMPENSATION_ID) return;
+          const nextFree = (u.freeCoins || 0) + APOLOGY_COMPENSATION_AMOUNT;
+          const nextPaid = u.paidCoins || 0;
+          const nextCoins = nextFree + nextPaid;
+          trx.update(userRef, {
+            freeCoins: nextFree,
+            coins: nextCoins,
+            lastCompensationId: APOLOGY_COMPENSATION_ID,
+            updatedAt: serverTimestamp(),
+          });
+          const txId = `cmp_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`;
+          trx.set(doc(db, 'coinHistory', txId), {
+            id: txId,
+            uid,
+            type: 'grant',
+            amount: APOLOGY_COMPENSATION_AMOUNT,
+            balanceAfter: nextCoins,
+            reason: APOLOGY_COMPENSATION_REASON,
+            orderCode: generateOrderCode('CMP'),
+            createdByUid: uid,
+            createdAt: serverTimestamp(),
+            expiresAt: createHistoryExpiresAt(),
+          });
+          granted = true;
+        });
+        if (granted) {
+          pushRewardNotification({
+            kind: 'lp_grant',
+            title: '不具合のお詫びポイント',
+            subtitle: '不具合のお詫びとして100,000 LPを付与しました。',
+            amountText: `+${APOLOGY_COMPENSATION_AMOUNT.toLocaleString()} LP`,
+          });
+        }
+      } catch (err) {
+        console.warn('Apology compensation claim skipped:', err);
+        claimedCompensationUidRef.current = null;
+      }
+    };
+
+    void grantCompensation();
+  }, [authReady, firebaseUser, profile?.lastCompensationId, profile?.rewardPoints, pushRewardNotification]);
+
+  // One-time apology compensation (+100,000 LP) for unauthenticated guests
+  useEffect(() => {
+    if (!authReady || firebaseUser) return;
+    if (guestState.transferredOut) return;
+    if (claimedGuestCompRef.current === guestState.uid) return;
+    claimedGuestCompRef.current = guestState.uid;
+    const res = claimGuestCompensation(
+      APOLOGY_COMPENSATION_ID,
+      APOLOGY_COMPENSATION_AMOUNT,
+      APOLOGY_COMPENSATION_REASON
+    );
+    if (res.granted) {
+      setGuestState(res.state);
+      pushRewardNotification({
+        kind: 'lp_grant',
+        title: '不具合のお詫びポイント',
+        subtitle: '不具合のお詫びとして100,000 LPを付与しました。',
+        amountText: `+${APOLOGY_COMPENSATION_AMOUNT.toLocaleString()} LP`,
+      });
+    }
+  }, [authReady, firebaseUser, guestState.uid, guestState.transferredOut, pushRewardNotification]);
+
+  // Sync PII-free guest presence & balance snapshot into /guests/{guestId} for admin visibility (debounced)
+  useEffect(() => {
+    if (!authReady || firebaseUser) return;
+    if (guestState.transferredOut) return;
+    if (!/^guest_[a-zA-Z0-9_-]{8,64}$/.test(guestState.uid)) return;
+    const lastCompId = (guestState.claimedCompensationIds || []).includes(APOLOGY_COMPENSATION_ID)
+      ? APOLOGY_COMPENSATION_ID
+      : '';
+    const sig = `${guestState.uid}:${guestState.displayName}:${guestState.coins}:${guestState.freeCoins}:${guestState.paidCoins}:${guestState.totalPlays}:${guestState.totalWins}:${guestState.totalWonPoints}:${lastCompId}`;
+    if (syncedGuestProfileRef.current === sig) return;
+
+    const timer = window.setTimeout(() => {
+      syncedGuestProfileRef.current = sig;
+      const payload = {
+        uid: guestState.uid,
+        displayName: (guestState.displayName || 'ゲスト').trim().slice(0, 64) || 'ゲスト',
+        coins: Math.max(0, Math.min(100_000_000, Math.round(guestState.coins || 0))),
+        freeCoins: Math.max(0, Math.min(100_000_000, Math.round(guestState.freeCoins || 0))),
+        paidCoins: Math.max(0, Math.min(100_000_000, Math.round(guestState.paidCoins || 0))),
+        tickets: 0,
+        totalPlays: Math.max(0, Math.min(10_000_000, Math.round(guestState.totalPlays || 0))),
+        totalWins: Math.max(0, Math.min(10_000_000, Math.round(guestState.totalWins || 0))),
+        totalWonPoints: Math.max(0, Math.min(100_000_000, Math.round(guestState.totalWonPoints || 0))),
+        ...(lastCompId ? { lastCompensationId: lastCompId } : {}),
+        lastSeenAt: Date.now(),
+        updatedAt: serverTimestamp(),
+      };
+      void setDoc(doc(db, 'guests', guestState.uid), payload, { merge: true }).catch(() => {
+        syncedGuestProfileRef.current = '';
+      });
+    }, 2500);
+
+    return () => window.clearTimeout(timer);
+  }, [
+    authReady,
+    firebaseUser,
+    guestState.uid,
+    guestState.displayName,
+    guestState.coins,
+    guestState.freeCoins,
+    guestState.paidCoins,
+    guestState.totalPlays,
+    guestState.totalWins,
+    guestState.totalWonPoints,
+    guestState.claimedCompensationIds,
+    guestState.transferredOut,
+  ]);
+
+  // Check pending admin LP grants queued in /guestGrants for unauthenticated guests
+  useEffect(() => {
+    if (!authReady || firebaseUser) return;
+    if (guestState.transferredOut) return;
+    if (!/^guest_[a-zA-Z0-9_-]{8,64}$/.test(guestState.uid)) return;
+    let cancelled = false;
+
+    const checkGuestGrants = async () => {
+      if (cancelled || (typeof document !== 'undefined' && document.visibilityState !== 'visible')) return;
+      try {
+        const snap = await getDocs(
+          query(collection(db, 'guestGrants'), where('guestId', '==', guestState.uid), limit(20))
+        );
+        if (cancelled || snap.empty) return;
+        let latest = loadGuestState();
+        for (const d of snap.docs) {
+          const g = d.data() as GuestGrant;
+          const res = applyGuestAdminGrant({
+            id: d.id,
+            kind: g.kind === 'paid' ? 'paid' : 'free',
+            amount: g.amount,
+            reason: g.reason,
+            orderCode: g.orderCode,
+          });
+          latest = res.state;
+          await deleteDoc(d.ref).catch(() => {});
+          if (res.applied && !cancelled) {
+            const delta = Math.round(g.amount);
+            pushRewardNotification({
+              kind: 'lp_grant',
+              title: delta > 0 ? 'LPが付与されました！' : 'LP残高が調整されました',
+              subtitle: g.reason || '管理者により残高が更新されました。',
+              amountText: `${delta > 0 ? '+' : ''}${delta.toLocaleString()} LP`,
+            });
+          }
+        }
+        if (!cancelled) {
+          setGuestState(latest);
+        }
+      } catch {
+        // ignore transient network or rule errors
+      }
+    };
+
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') {
+        void checkGuestGrants();
+      }
+    };
+
+    void checkGuestGrants();
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      cancelled = true;
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, [authReady, firebaseUser, guestState.uid, guestState.transferredOut, pushRewardNotification]);
+
   // Watch active transfer code in Firestore so redeeming on an unauthenticated device wipes the source account/data immediately
   const wipingTransferRef = useRef<string | null>(null);
   useEffect(() => {
@@ -1004,13 +1206,20 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         // ignore transient network errors
       }
     };
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') {
+        void checkAwards();
+      }
+    };
     const timer = window.setInterval(checkAwards, 8_000);
+    document.addEventListener('visibilitychange', onVisible);
     checkAwards();
     return () => {
       cancelled = true;
       window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisible);
     };
-  }, [authReady, firebaseUser, navigate, showToast]);
+  }, [authReady, firebaseUser, navigate, showToast, pushRewardNotification]);
 
   // Live listener for database-backed booths (NO hardcoded fallback!)
   useEffect(() => {
